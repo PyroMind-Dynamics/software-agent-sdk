@@ -16,7 +16,7 @@ jobs:
             - name: Send a private Feishu card
               shell: python
               env:
-                  FEISHU_APP_ID: ${{ secrets.ECHOMIND_FEISHU_APP_ID }}
+                  FEISHU_APP_ID: cli_ab87872156b85ce3
                   FEISHU_APP_SECRET: ${{ secrets.ECHOMIND_FEISHU_APP_SECRET }}
                   FEISHU_RECIPIENT_EMAIL: ${{ secrets.ECHOMIND_FEISHU_RECIPIENT_EMAIL }}
               run: |
@@ -44,7 +44,7 @@ jobs:
                   secret = os.environ["FEISHU_APP_SECRET"]
                   email = os.environ["FEISHU_RECIPIENT_EMAIL"]
                   if not all((app_id, secret, email)):
-                      raise SystemExit("Configure the three ECHOMIND_FEISHU repository secrets.")
+                      raise SystemExit("Configure ECHOMIND_FEISHU_APP_SECRET and ECHOMIND_FEISHU_RECIPIENT_EMAIL.")
 
                   event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
                   branch = event["ref"].removeprefix("refs/heads/")
