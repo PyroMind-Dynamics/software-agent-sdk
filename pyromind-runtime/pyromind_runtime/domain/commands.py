@@ -18,6 +18,8 @@ class UserMessageCommand(ContractModel):
     type: Literal["user_message"] = "user_message"
     content: tuple[ContentBlock, ...] = Field(min_length=1)
     workflow_xyflow: JsonObject | None = None
+    # Preserve fingerprints of previously recorded ordinary messages.
+    immediate: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class EnqueueTaskCommand(ContractModel):

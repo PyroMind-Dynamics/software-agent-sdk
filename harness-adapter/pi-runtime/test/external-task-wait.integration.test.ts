@@ -17,7 +17,7 @@ function commands(response: ServerResponse, ...values: string[]): void {
   response.end("data: [DONE]\n\n");
 }
 
-async function setup(t: TestContext, respond: (count: number, response: ServerResponse) => void, enabled = true) {
+async function setup(t: TestContext, respond: (count: number, response: ServerResponse) => void, enabled = true, project = false) {
   t.mock.method(process, "exit", () => undefined);
   let count = 0;
   const f = await fixture(t, (_body, response) => respond(++count, response));
@@ -36,6 +36,7 @@ async function setup(t: TestContext, respond: (count: number, response: ServerRe
   });
   await runtime.handle("start", {
     ...f.config, await_external_tasks: enabled, tool_allowlist: ["terminal"],
+    queue_user_messages: project, project_dialogue: project,
   });
   const session = (runtime as unknown as { session: AgentSession }).session;
   const terminal = session.agent.state.tools.find(tool => tool.name === "terminal")!;
@@ -138,6 +139,33 @@ test("queued user progress requests bypass the wait without losing the user turn
   assert.deepEqual(f.state.executed, ["submit-sdk", "inspect-progress"]);
   assert.equal(f.requests.length, 3);
   assert.match(JSON.stringify(f.requests[1]), /Show progress/);
+});
+
+test("immediate project guidance overtakes follow-ups and skips unstarted tools from the old decision", { timeout: 15_000 }, async t => {
+  const f = await setup(t, (count, response) => {
+    if (count === 1) commands(response, "check-config", "submit-with-old-config");
+    else text(response, "Processed.");
+  }, true, true);
+  const content = [{ type: "text", text: "Use corrected configuration." }];
+  const terminal = f.session.agent.state.tools.find(tool => tool.name === "terminal")!;
+  t.mock.method(terminal, "execute", async (_id: string, args: { command: string }) => {
+    f.state.executed.push(args.command);
+    await f.runtime.handle("prompt", { run_id: "ordinary", content });
+    await f.runtime.handle("prompt", { run_id: "urgent", immediate: true, content });
+    assert.ok(!f.events.some(e => e.payload.command_id === "urgent"));
+    return { content: [{ type: "text" as const, text: "Checked." }], details: {} };
+  });
+  await f.run("main");
+  assert.deepEqual(f.state.executed, ["check-config"]);
+  assert.match(JSON.stringify(f.requests[1]), /Use corrected configuration/);
+  const received = () => f.events.filter(e => e.kind === "message.started" && e.payload.role === "user")
+    .map(e => e.payload.command_id);
+  assert.deepEqual(received(), ["main", "urgent", "ordinary"]);
+  assert.deepEqual(f.events.filter(e => e.payload.command_id === "urgent").map(e => e.payload.message_id),
+    ["immediate:urgent", "immediate:urgent"]);
+  await f.runtime.handle("prompt", { run_id: "idle", immediate: true, content });
+  await eventually(() => f.events.some(e => e.kind === "run.finished" && e.runId === "idle"));
+  assert.deepEqual(received(), ["main", "urgent", "ordinary", "idle"]);
 });
 
 test("without the opt-in native tool continuations never query external waits", { timeout: 15_000 }, async t => {

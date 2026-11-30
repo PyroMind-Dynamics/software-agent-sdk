@@ -1466,7 +1466,10 @@ class PiAdapter:
                 await self._sync_xyflow(session, dict(command.workflow_xyflow))
             await self._ensure_runner(session)
             return await self._prompt(
-                session, command.command_id, _runner_content(command.content)
+                session,
+                command.command_id,
+                _runner_content(command.content),
+                immediate=command.immediate,
             )
         async with session.message_lock:
             if session.pending_user_inputs.keys() - session.delegated_input_ids:
@@ -1488,7 +1491,9 @@ class PiAdapter:
                     )
                 if command.workflow_xyflow is not None:
                     await self._sync_xyflow(session, dict(command.workflow_xyflow))
-                result = await self._prompt(session, command.command_id, content)
+                result = await self._prompt(
+                    session, command.command_id, content, immediate=command.immediate
+                )
                 accepted = True
                 if session.attach_recovery is not None:
                     session.attach_recovery = session.attach_recovery.model_copy(
@@ -2245,7 +2250,12 @@ class PiAdapter:
         await self._start_runner(session, _api_key(session.model_configuration))
 
     async def _prompt(
-        self, session: _PiSession, run_id: str, content: list[dict[str, Any]]
+        self,
+        session: _PiSession,
+        run_id: str,
+        content: list[dict[str, Any]],
+        *,
+        immediate: bool = False,
     ) -> JsonObject:
         assert session.runner is not None
         result = await session.runner.request(
@@ -2253,6 +2263,7 @@ class PiAdapter:
             {
                 "run_id": run_id,
                 "content": content,
+                **({"immediate": True} if immediate else {}),
                 **(
                     {
                         "trace_context": {

@@ -6145,6 +6145,24 @@ class ConversationRuntime:
         self._adapter(store.harness_id())
         context = await self._project_context(conversation_id, store, context)
         store.require_command(command.type)
+        immediate = isinstance(command, UserMessageCommand) and command.immediate
+        if isinstance(command, UserMessageCommand) and immediate:
+            if (
+                context.profile_id != MANAGER_PROFILE
+                or await self.get_project(conversation_id, context) is None
+            ):
+                raise ProductRuntimeError(
+                    "capability_not_supported",
+                    "Immediate messages require an active EchoMind project.",
+                )
+            if command.workflow_xyflow is not None or any(
+                part.type != "text" for part in command.content
+            ):
+                raise ValueError("Immediate messages require text only")
+            if not any(
+                part.text.strip() for part in command.content if part.type == "text"
+            ):
+                raise ValueError("Immediate messages require non-blank text")
         if (
             isinstance(command, UserMessageCommand)
             and context.profile_id == CHAT_PROFILE
@@ -6168,7 +6186,9 @@ class ConversationRuntime:
         )
         snapshot = (
             store.load_snapshot()
-            if queue_enabled and isinstance(command, UserMessageCommand)
+            if queue_enabled
+            and isinstance(command, UserMessageCommand)
+            and not immediate
             else None
         )
         queued_message = (
@@ -6250,6 +6270,7 @@ class ConversationRuntime:
             return receipt
         if (
             isinstance(command, (UserMessageCommand, InputResponseCommand))
+            and not immediate
             and store.preparation_policy() is not None
         ):
             if self._preparations is None:
@@ -6322,6 +6343,10 @@ class ConversationRuntime:
                     # Reject before workflow sync or other side effects.
                     pre_send = store.load_snapshot()
                     self._user_input.require_no_pending_input(pre_send)
+                    if command.immediate and pre_send.pending_permissions:
+                        raise ProductRuntimeError(
+                            "input_pending", "请先处理 Main Agent 的待授权事项。"
+                        )
                 except ProductRuntimeError as error:
                     self._first_delta_started_at.pop(
                         (conversation_id, command.command_id), None
@@ -6388,6 +6413,37 @@ class ConversationRuntime:
                 update={"status": "completed", "response": response}
             )
             receipt = store.complete_command(completed)
+            if (
+                isinstance(command, UserMessageCommand)
+                and command.immediate
+                and response.get("steered")
+                and isinstance(run_id := response.get("run_id"), str)
+            ):
+                self._first_delta_started_at.pop(
+                    (conversation_id, command.command_id), None
+                )
+                self._finish_observation(
+                    conversation_id, command.command_id, "completed"
+                )
+                # The runner completes this message when it consumes the instruction.
+                pending, _ = store.append(
+                    ProductEvent(
+                        conversation_id=conversation_id,
+                        type="message.started",
+                        event_id=f"immediate-admitted:{command.command_id}",
+                        run_id=run_id,
+                        turn_id=command.command_id,
+                        payload={
+                            "message_id": f"immediate:{command.command_id}",
+                            "role": "user",
+                            "command_id": command.command_id,
+                            "content": [
+                                part.model_dump(mode="json") for part in command.content
+                            ],
+                        },
+                    )
+                )
+                self._publish(pending)
             if isinstance(command, UserMessageCommand):
                 await self._deliver_backlog_after_message(
                     active, store, conversation_id

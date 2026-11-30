@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setImmediate } from "node:timers";
+import type { UserMessage } from "@earendil-works/pi-ai";
 import type { AgentSession, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { PiEventNormalizer } from "./pi-events.js";
@@ -59,6 +60,7 @@ export class PiAgentRuntime {
   private latestUserCommandId: string | undefined;
   private readonly cancelledRuns = new Set<string>();
   private readonly pendingCommandIds: string[] = [];
+  private readonly immediateCommands = new WeakMap<UserMessage, string>();
   private readonly subagentWakeTexts = new Set<string>();
   private readonly subagentWakeMessages = new WeakSet<object>();
   private readonly notificationIds = new Set<string>();
@@ -155,6 +157,18 @@ export class PiAgentRuntime {
     const preparation = params.preparation_dialogue === true;
     const projectDialogue = params.project_dialogue === true;
     if (params.await_external_tasks === true) this.installExternalTaskWaitBoundary(session);
+    if (projectDialogue) {
+      const beforeToolCall = session.agent.beforeToolCall;
+      session.agent.beforeToolCall = async (call, signal) => {
+        const decision = await beforeToolCall?.(call, signal);
+        if (!decision?.block && !signal?.aborted && session.agent.peekQueuedMessages().some(
+          message => message.role === "user" && this.immediateCommands.has(message),
+        )) {
+          return { block: true, reason: "A new user instruction is pending. Reconsider this tool call after reading it." };
+        }
+        return decision;
+      };
+    }
     const publicUpdates = Array.isArray(params.tools) && params.tools.some(tool => isObject(tool) && tool.name === "publish_echomind_update");
     session.subscribe((event) => {
       if (event.type === "agent_start" && !this.normalizer) {
@@ -184,15 +198,23 @@ export class PiAgentRuntime {
         const { content } = event.message;
         const text = typeof content === "string" ? content
           : content.length === 1 && content[0].type === "text" ? content[0].text : undefined;
-        if (event.type === "message_start" && text !== undefined && this.subagentWakeTexts.delete(text)) {
+        if (event.type === "message_start" && !this.immediateCommands.has(event.message)
+          && text !== undefined && this.subagentWakeTexts.delete(text)) {
           this.subagentWakeMessages.add(event.message);
         }
         if (this.subagentWakeMessages.has(event.message)) return;
         if (event.type === "message_start") {
+          // Steering can overtake follow-ups, even when both have identical text.
+          const immediateId = this.immediateCommands.get(event.message);
+          if (immediateId) this.pendingCommandIds.unshift(immediateId);
           this.latestUserCommandId = this.pendingCommandIds[0];
         }
       }
       for (const translated of this.normalizer.translate(event, publicUpdates, preparation, projectDialogue)) {
+        if ((event.type === "message_start" || event.type === "message_end") && event.message.role === "user") {
+          const commandId = this.immediateCommands.get(event.message);
+          if (commandId) translated.payload.message_id = `immediate:${commandId}`;
+        }
         if (translated.kind !== "usage.updated") this.peer.emit(translated);
       }
     });
@@ -366,6 +388,17 @@ export class PiAgentRuntime {
     const runId = requiredString(params, "run_id");
     try {
       const prompt = parsePromptContent(params.content);
+      if (params.immediate === true && this.cancelling) throw conversationBusyError();
+      if (params.immediate === true && (session.isStreaming || this.normalizer)) {
+        const message: UserMessage = {
+          role: "user", timestamp: Date.now(), content: [{ type: "text", text: prompt.text }],
+        };
+        this.immediateCommands.set(message, runId);
+        session.agent.steer(message);
+        this.externalTaskWaitBypassed = true;
+        this.executionSuspended = false;
+        return { accepted: true, steered: true, run_id: this.normalizer?.runId ?? runId };
+      }
       if (forceSteer || session.isStreaming || (this.queueUserMessages && this.normalizer)) {
         const suspensionRevision = this.suspensionRevision;
         this.pendingCommandIds.push(runId);

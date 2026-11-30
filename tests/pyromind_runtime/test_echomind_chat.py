@@ -286,6 +286,79 @@ async def test_bound_report_delivery_stays_in_main_agent(
         await server.close()
 
 
+async def test_immediate_project_message_bypasses_queue_and_retry_is_idempotent(
+    preparation_setup, ready_request, tmp_path
+):
+    preparation, owner, policy = preparation_setup
+    owner = owner.model_copy(update={"profile_id": MANAGER_PROFILE})
+    cid = owner.conversation_id
+    ctx = RequestContext(user_id=owner.user_id, profile_id=MANAGER_PROFILE)
+    adapter = FakeAdapter()
+    runtime = ConversationRuntime(tmp_path, adapter, preparation_store=preparation)
+    command = UserMessageCommand(
+        command_id="correction",
+        immediate=True,
+        content=(TextContent(text="Use the corrected configuration"),),
+    )
+    try:
+        await runtime.create_conversation(
+            SessionSpec(
+                conversation_id=cid,
+                user_id=ctx.user_id,
+                profile_id=MANAGER_PROFILE,
+                workspace_root=str(tmp_path / cid),
+                preparation_policy=policy,
+                command_allowlist=("user_message", "enqueue_task"),
+                delegated_roles=(DelegatedRole(name="eval"),),
+            ),
+            ctx,
+        )
+        with pytest.raises(ProductRuntimeError, match="active EchoMind project"):
+            await runtime.submit_command(cid, command, ctx)
+        plan = Preparations(preparation).set_plan(owner, ready_request, policy, 0)
+        preparation.activate(owner, plan.revision, "activate", cluster="test")
+        with pytest.raises(ValueError, match="non-blank"):
+            await runtime.submit_command(
+                cid,
+                command.model_copy(update={"content": (TextContent(text=" \n "),)}),
+                ctx,
+            )
+        store = runtime._store(cid)
+        store.append(
+            ProductEvent(
+                conversation_id=cid,
+                type="status.changed",
+                run_id="running",
+                payload={"status": "running"},
+            )
+        )
+        ordinary = command.model_copy(
+            update={"immediate": False, "command_id": "later"}
+        )
+        assert "immediate" not in ordinary.model_dump()
+        queued = await runtime.submit_command(cid, ordinary, ctx)
+        assert queued.response["task_id"] == "requirement:later"
+
+        async def steer(handle, command, context):
+            adapter.sent.append((handle.session_id, command, context))
+            return {"accepted": True, "steered": True, "run_id": "running"}
+
+        adapter.send = steer
+        receipt = await runtime.submit_command(cid, command, ctx)
+        pending = next(
+            item
+            for item in store.load_snapshot().timeline
+            if item.item_id == "immediate:correction"
+        )
+        assert isinstance(pending, TimelineMessage)
+        assert pending.status == "streaming" and pending.run_id == "running"
+        assert receipt.response["accepted"] is True
+        assert await runtime.submit_command(cid, command, ctx) == receipt
+        assert [sent for _, sent, _ in adapter.sent] == [command]
+    finally:
+        await runtime.close()
+
+
 async def test_saved_report_remains_readable_without_chat_delivery(
     preparation_setup, tmp_path
 ):
