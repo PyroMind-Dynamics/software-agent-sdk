@@ -22,7 +22,6 @@ from harness_adapter.pi_adapter.platform_helper_bundle import prepare_host_sdk
 from pyromind_agent_server.workflow_status_dispatcher import WorkflowStatusDispatcher
 from pyromind_common.tools.utils import pyromind_api_client
 from pyromind_common.tools.workflow import (
-    task_submission,
     validate_workflow_dsl as validation_module,
 )
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
@@ -35,6 +34,8 @@ from pyromind_runtime.ports.harness import SessionSpec
 
 from .test_native_preparation import stream
 
+
+pytestmark = pytest.mark.usefixtures("isolated_sdk_access_key_cache")
 
 SDK_KEY = "direct-submission-sdk-access-key"
 REQUEST_TOKEN = "direct-submission-request-token"
@@ -151,7 +152,7 @@ async def test_sdk_submission_adopts_early_callback_and_resumes_original_main(
     app.router.add_post("/v1/chat/completions", model)
     app.router.add_post("/api/v1/studio/tasks", create)
     monkeypatch.setenv("LLM_API_KEY", "local-sdk-model-key")
-    monkeypatch.setattr(task_submission, "get_api_key", access_key)
+    monkeypatch.setattr(pyromind_api_client, "get_api_key", access_key)
     context = RequestContext(
         user_id="42",
         profile_id=profile,
@@ -374,7 +375,7 @@ async def test_sdk_debug_budget_survives_new_processes_and_legacy_rollback(
     app.router.add_post("/v1/chat/completions", model)
     app.router.add_post("/api/v1/studio/tasks", create)
     monkeypatch.setenv("LLM_API_KEY", "local-sdk-model-key")
-    monkeypatch.setattr(task_submission, "get_api_key", lambda **kwargs: SDK_KEY)
+    monkeypatch.setattr(pyromind_api_client, "get_api_key", lambda **kwargs: SDK_KEY)
     context = RequestContext(
         user_id="42", cookie=f"auth_token={REQUEST_TOKEN}", x_cluster=CLUSTER
     )
@@ -662,7 +663,7 @@ async def test_staged_evaluation_validates_with_host_identity_then_submits_sdk_g
     app.router.add_post("/workflows/resources/validate", resources)
     app.router.add_post("/api/v1/studio/tasks", create)
     monkeypatch.setenv("LLM_API_KEY", "local-sdk-model-key")
-    monkeypatch.setattr(task_submission, "get_api_key", lambda **kwargs: SDK_KEY)
+    monkeypatch.setattr(pyromind_api_client, "get_api_key", lambda **kwargs: SDK_KEY)
     context = RequestContext(
         user_id="42", cookie=f"auth_token={REQUEST_TOKEN}", x_cluster=CLUSTER
     )

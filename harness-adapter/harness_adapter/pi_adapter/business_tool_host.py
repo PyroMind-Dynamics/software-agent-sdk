@@ -680,6 +680,7 @@ class PyromindBusinessToolHost:
                 cluster=cluster,
                 auth_token=auth_token,
                 headers=_forward_headers(context.request_context, include_cookie=True),
+                cache_access_key=True,
             ) as client:
                 configured_image = context.extra.get("sandbox_default_image")
                 default_image = (

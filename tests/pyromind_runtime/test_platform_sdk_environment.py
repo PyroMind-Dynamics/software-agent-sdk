@@ -26,6 +26,7 @@ from pyromind_common.tools.data_preparation.platform_submit import (
     DataPreparationTaskStore,
 )
 from pyromind_common.tools.sandbox.definition import default_sandbox_image
+from pyromind_common.tools.utils import pyromind_api_client
 from pyromind_runtime.application.pipeline_runs import PipelineRuns
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, ExternalTaskState
@@ -173,6 +174,7 @@ async def test_sdk_environment_uses_request_identity_and_explicit_route(
                 "cookie": "auth_token=request-token",
                 "x-cluster": route or "us-west-1",
             },
+            "cache_access_key": True,
         }
     ]
 
@@ -201,6 +203,34 @@ async def test_sdk_environment_exports_configured_image_and_current_task_snapsho
     assert json.loads(environment["PYROMIND_TASK_ASSOCIATIONS"]) == records
     provider.assert_called_once_with(session.session_id)
     runs.task_associations.assert_called_once_with()
+
+
+async def test_sdk_environment_reuses_key_without_caching_task_associations(
+    monkeypatch, sdk_session
+):
+    adapter, session, host = sdk_session
+    context = adapter._control_tool_context(session)
+    context = replace(
+        context,
+        request_context=replace(
+            context.request_context, cookie="auth_token=sdk-cache-integration-token"
+        ),
+    )
+    exchange = Mock(return_value="cached-sdk-key")
+    monkeypatch.setattr(pyromind_api_client, "get_api_key", exchange)
+    runs = Mock(spec=PipelineRuns)
+    runs.task_associations.return_value = []
+    monkeypatch.setattr(host, "_pipeline_runs", Mock(return_value=runs))
+
+    first = await host.sdk_environment(context)
+    records = [{"task_id": "123", "run_id": "run-1", "output_dir": "/workspace/run-1"}]
+    runs.task_associations.return_value = records
+    second = await host.sdk_environment(context)
+
+    assert first["PYROMIND_API_KEY"] == second["PYROMIND_API_KEY"] == "cached-sdk-key"
+    assert json.loads(first["PYROMIND_TASK_ASSOCIATIONS"]) == []
+    assert json.loads(second["PYROMIND_TASK_ASSOCIATIONS"]) == records
+    assert exchange.call_count == 1
 
 
 @pytest.mark.parametrize("configured", [True, False])
