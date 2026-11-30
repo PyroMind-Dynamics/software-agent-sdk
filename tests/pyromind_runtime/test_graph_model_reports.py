@@ -21,6 +21,11 @@ from pyromind_agent_server.echomind_publication import (
 from pyromind_agent_server.echomind_run_lineage import get_lineage_run
 from pyromind_agent_server.echomind_stage_executors import StageArtifactPayload
 from pyromind_agent_server.echomind_stage_runs import ProjectRunStore, StageRun
+from pyromind_agent_server.echomind_storage import project_directory, write_model
+from pyromind_runtime.domain.batch_schedule import BatchReceipt, BatchScheduleState
+from pyromind_runtime.infrastructure.file_batch_schedule_store import (
+    FileBatchScheduleStore,
+)
 
 
 @pytest.fixture
@@ -199,6 +204,57 @@ def test_lineage_projects_ready_eval_report_in_the_observation_shape(
             {"label": "OK_recall", "value": 0.5, "unit": "ratio"},
         ],
     }
+
+
+@pytest.mark.parametrize("storage", ["acquisition", "schedule", "other_round"])
+def test_lineage_projects_only_the_rounds_tracer_receipt(archived_candidate, storage):
+    root, project_id, old_run_id, _ = archived_candidate
+    runs = GraphRunStore(root)
+    old = runs.load(project_id=project_id, run_id=old_run_id)
+    run = runs.create(
+        project_id=project_id,
+        release_id=old.release_id,
+        release_digest=old.release_digest,
+        request_id="tracer-round",
+        trigger="tracer_batch",
+        source_tracer_resource_id="tracer-1",
+        source_batch_id="batch-2",
+        inputs={},
+    )
+    receipt = BatchReceipt(
+        batch_id="batch-2",
+        batch_index=2,
+        tracer_resource_id="tracer-1",
+        release_id=run.release_id,
+        run_id=old_run_id if storage == "other_round" else run.run_id,
+        status="released",
+        created_at=run.created_at,
+        released_at=run.created_at,
+    )
+    if storage == "acquisition":
+        write_model(
+            project_directory(root, project_id)
+            / "acquisition_archives"
+            / f"{run.run_id}.json",
+            receipt,
+        )
+    else:
+        FileBatchScheduleStore(root).save(
+            BatchScheduleState(
+                project_id=project_id, owner_user_id="owner", receipts=(receipt,)
+            )
+        )
+
+    result = get_lineage_run(root, project_id, run.run_id)
+
+    assert result["run"]["source_tracer_resource_id"] == "tracer-1"
+    assert result["run"]["source_batch_id"] == "batch-2"
+    if storage == "other_round":
+        assert result["tracer_batch"] is None
+    else:
+        assert result["tracer_batch"] == receipt.model_dump(
+            mode="json", include={"batch_index", "status", "released_at"}
+        )
 
 
 @pytest.mark.parametrize("selection", ["latest_lora_checkpoint", "merged_model"])

@@ -9,6 +9,11 @@ from pyromind_agent_server.api.echomind_projects import _load_project
 from pyromind_agent_server.api.router import get_product_runtime
 from pyromind_agent_server.dependencies import check_session_api_key
 from pyromind_agent_server.echomind_dataset_observations import flywheel_dataset_details
+from pyromind_agent_server.echomind_runtime_access import build_runtime_credential_store
+from pyromind_agent_server.echomind_tracer_observations import (
+    TracerObservation,
+    TracerObservationReader,
+)
 from pyromind_agent_server.echomind_training_observations import graph_training_binding
 from pyromind_runtime.application.project_observations import TRAINING_METRICS
 from pyromind_runtime.domain.observations import (
@@ -32,6 +37,20 @@ router = APIRouter(
     tags=["EchoMind observations"],
     dependencies=[Depends(check_session_api_key), Depends(_no_store)],
 )
+
+
+@router.get("/tracer-status")
+async def tracer_status(project_id: str, request: Request) -> TracerObservation:
+    context, info, store = _load_project(request, project_id, require_cluster=True)
+    state = request.app.state
+    reader: TracerObservationReader = state.echomind_tracer_observations
+    return await reader.read(
+        projects_root=store.root,
+        project_id=info.project.project_id,
+        cluster=info.project.cluster,
+        context=context,
+        credential_store=build_runtime_credential_store(store.root, state.config),
+    )
 
 
 @router.get("/overview")

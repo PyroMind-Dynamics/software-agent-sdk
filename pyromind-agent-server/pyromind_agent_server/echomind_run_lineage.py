@@ -32,12 +32,17 @@ from pyromind_agent_server.echomind_storage import (
     ProjectLeaseTimeout,
     canonical_sha256,
     project_directory,
+    read_model,
 )
 from pyromind_runtime.application.project_observations import TRAINING_METRICS
 from pyromind_runtime.application.stage_analysis import report_metrics
+from pyromind_runtime.domain.batch_schedule import BatchReceipt
 from pyromind_runtime.domain.echomind_model_reports import ModelEvaluationRecord
 from pyromind_runtime.domain.lineage_evidence import validate_archive_document
 from pyromind_runtime.domain.observations import ObservationDatasetFile, PanelConfig
+from pyromind_runtime.infrastructure.file_batch_schedule_store import (
+    FileBatchScheduleStore,
+)
 from pyromind_runtime.ports.lineage_storage import ArchiveConflict
 
 
@@ -381,6 +386,42 @@ def _release(root: Path, run: GraphRun) -> PublishedGraph:
     return release
 
 
+def _tracer_batch_receipt(root: Path, run: GraphRun) -> BatchReceipt | None:
+    if not (run.source_batch_id and run.source_tracer_resource_id):
+        return None
+
+    def belongs(receipt: BatchReceipt) -> bool:
+        return (
+            receipt.run_id == run.run_id
+            and receipt.release_id == run.release_id
+            and receipt.tracer_resource_id == run.source_tracer_resource_id
+            and receipt.batch_id == run.source_batch_id
+        )
+
+    path = (
+        project_directory(root, run.project_id)
+        / "acquisition_archives"
+        / f"{UUID(run.run_id)}.json"
+    )
+    try:
+        receipt = read_model(path, BatchReceipt)
+    except (OSError, ValueError):
+        pass
+    else:
+        if belongs(receipt):
+            return receipt
+    try:
+        schedule = FileBatchScheduleStore(root).load(run.project_id)
+    except (OSError, ValueError):
+        return None
+    matches = (
+        [receipt for receipt in schedule.receipts if belongs(receipt)]
+        if schedule
+        else []
+    )
+    return matches[0] if len(matches) == 1 else None
+
+
 def get_lineage_run(
     projects_root: Path, project_id: str, run_id: str
 ) -> dict[str, Any]:
@@ -457,9 +498,18 @@ def get_lineage_run(
     prefix = f"runs/{run_id}"
     manifest = box.entry(f"{prefix}/manifest.json") if run.lineage_recording else None
     sample_batch = read_run_sample_batch(projects_root, run)
+    tracer_batch = _tracer_batch_receipt(projects_root, run)
     return {
-        "run": _summary(run, status),
+        "run": {
+            **_summary(run, status),
+            "source_tracer_resource_id": run.source_tracer_resource_id,
+        },
         "sample_batch": sample_batch.model_dump(mode="json") if sample_batch else None,
+        "tracer_batch": tracer_batch.model_dump(
+            mode="json", include={"batch_index", "status", "released_at"}
+        )
+        if tracer_batch
+        else None,
         "nodes": nodes,
         "training_config_version": released.content_sha256 if released else None,
         "training_panels": [

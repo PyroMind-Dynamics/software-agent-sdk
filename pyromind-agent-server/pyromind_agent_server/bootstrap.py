@@ -44,6 +44,7 @@ from pyromind_agent_server.echomind_runtime_scheduler import (
     RuntimeGraphPoller,
 )
 from pyromind_agent_server.echomind_tracer_admin import build_tracer_admin_cipher
+from pyromind_agent_server.echomind_tracer_observations import TracerObservationReader
 from pyromind_agent_server.evaluation_storage import (
     build_evaluation_storage,
     build_observation_evaluation_storage,
@@ -391,6 +392,7 @@ def install_product_api(app: FastAPI) -> FastAPI:
     from pyromind_agent_server.api.router import create_product_router
 
     app.state.product_runtime = None
+    app.state.echomind_tracer_observations = TracerObservationReader()
     app.state.task_monitor_token = os.getenv(TOKEN_ENV) or secrets.token_urlsafe(32)
     original_lifespan = app.router.lifespan_context
 
