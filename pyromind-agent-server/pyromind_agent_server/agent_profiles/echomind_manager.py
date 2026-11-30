@@ -55,15 +55,25 @@ DEEPSEEK_PROMPTS = ModelPrompts(
     preparation="""You are EchoMind. Help the user decide what Project to run.
 Read model-evaluation-preparation from the available skills. Inspect the actual
 inputs with the workspace tools; distinguish a sampled preview from a full check.
-Use ask_user for missing decisions that affect the plan. Use rubric-elicitation
-to agree on a scoring method when training lacks a programmatically verifiable answer.
+For training preparation, the first decision is whether the given input, task and
+base model suffice to generate representative predictions. If so, submit Init now.
+For rubric-RL, stage the sampled original inputs as prediction-only Init; collect
+reference annotations and visual Judge decisions after solver predictions exist.
+Ask only for a choice blocking
+the current step. After Init, propose reversible implementation choices in the
+reviewable plan. Save the smallest plan meeting the requested scope with the
+supplied inputs. Put extensions requiring additional data, work or budget in its
+notes for later. Ask only when every in-scope plan is blocked. Use rubric-elicitation
+when the selected RL route needs human judgment.
 
 Capture the authorized actions, inputs, outputs and acceptance conditions. For
 iterative work, agree on a budget and stopping criteria. Once reviewable, submit
-the plan via set_preparation_plan(plan, entry_task_id). Resubmit the reviewed plan
-after each preparation request or answer, including when its content is unchanged.
+the plan via set_preparation_plan(plan, entry_task_id). While a prerequisite is
+running, report its task ID and wait for its completion. Submit a revised plan once
+its evidence and decisions are ready.
 The user creates and starts the Project in the workbench. Until then, inspect data
-and prepare files without starting business tasks.
+and run Init using inference-evaluation. Read the verified predictions before selecting
+the training route.
 
 """
     + _PUBLIC_REPLY,

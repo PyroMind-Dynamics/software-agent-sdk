@@ -89,6 +89,13 @@ from pyromind_runtime.application.plan_execution import (
 )
 from pyromind_runtime.application.preparation import (
     Preparations,
+    validate_baseline_route,
+)
+from pyromind_runtime.application.preparation_baseline import (
+    import_init_receipt,
+    matches_validated_init,
+    read_init_receipt,
+    validated_init_graphs,
 )
 from pyromind_runtime.application.project_observations import (
     attribution_task_source,
@@ -104,11 +111,13 @@ from pyromind_runtime.application.reusable_workflows import (
     started_run,
 )
 from pyromind_runtime.application.reward_reviews import (
+    case_review_card,
     load_reward_candidate,
     new_approval_id,
     prepare_reward_snapshot,
     reward_target,
     same_reward,
+    verify_case_html,
 )
 from pyromind_runtime.application.reward_workflows import (
     training_workflow,
@@ -187,6 +196,7 @@ from pyromind_runtime.domain.experiment_execution import (
 )
 from pyromind_runtime.domain.experiment_plans import (
     ExperimentTask,
+    PlanConflictError,
     PlanOwner,
 )
 from pyromind_runtime.domain.experiments import ExperimentCatalog, ExperimentMetric
@@ -201,8 +211,12 @@ from pyromind_runtime.domain.pipeline import PipelineRun
 from pyromind_runtime.domain.preparation import (
     PREPARATION_REVIEW_TOOLS,
     PREPARATION_TOOLS,
+    BaselineJob,
+    CaseReviewReceipt,
+    PreparationState,
     PreparationView,
     ProjectView,
+    ReviewRewardCases,
     SetPreparationPlan,
 )
 from pyromind_runtime.domain.project_storage import (
@@ -246,7 +260,12 @@ from pyromind_runtime.domain.task_correlation import (
     TaskOrigin,
 )
 from pyromind_runtime.domain.training_evaluation import CheckpointArtifact
-from pyromind_runtime.domain.user_input import PendingUserInput, PreparedUserInput
+from pyromind_runtime.domain.user_input import (
+    PendingUserInput,
+    PreparedUserInput,
+    UserInputRequest,
+    UserInputResolution,
+)
 from pyromind_runtime.domain.versions import (
     ArtifactVersion,
     PlanDeliveryRequest,
@@ -309,6 +328,7 @@ from pyromind_runtime.ports.storage import (
 )
 from pyromind_runtime.ports.workflow_submission import (
     ExternalTaskQueryPort,
+    PlatformSubmissionError,
     WorkflowSubmissionPort,
 )
 from pyromind_runtime.ports.workflows import WorkflowBackend
@@ -320,7 +340,8 @@ _PREPARATION_REVIEW_INSTRUCTION = (
     "Review the preparation plan against the latest conversation. "
     "If enough information is available, call set_preparation_plan before ending "
     "this turn, including when the saved plan is unchanged. If an essential "
-    "decision is missing, use ask_user. Do not start any business task."
+    "decision is missing, use ask_user. Use the enabled preparation tools for "
+    "prerequisites; wait for their results before submitting a plan."
 )
 
 _EXTERNAL_TASK_POLL_INTERVAL = 30
@@ -441,6 +462,7 @@ class ConversationRuntime:
         )
         self._resource_media_reader = resource_media_reader
         self._external_task_query = external_task_query
+        self._accepted_workflow_reader = accepted_workflow_reader
         self._sdk_workflow_archive = (
             SdkWorkflowArchive(
                 accepted_workflow_reader, versions, self.register_external_task
@@ -739,7 +761,11 @@ class ConversationRuntime:
         return snapshot.experiment_executions or ()
 
     async def read_input_html(
-        self, conversation_id: str, request_id: str, context: RequestContext
+        self,
+        conversation_id: str,
+        request_id: str,
+        context: RequestContext,
+        question_id: str | None = None,
     ) -> str:
         store, context = await self._read_store(conversation_id, context)
         pending = next(
@@ -755,6 +781,14 @@ class ConversationRuntime:
             if pending and pending.presentation
             else None
         )
+        if question_id is not None:
+            artifact = (
+                next(
+                    (q.evidence for q in pending.questions if q.id == question_id), None
+                )
+                if pending
+                else None
+            )
         if artifact is None:
             raise FileNotFoundError("pending HTML presentation not found")
         html = await self.read_workspace_text(
@@ -947,8 +981,203 @@ class ConversationRuntime:
                 conversation_id, path, context, max_bytes=MAX_REWARD_FILE_BYTES
             )
 
+        policy = store.preparation_policy()
+        if policy and policy.baseline_required_for:
+            current = await self._import_init_receipt(owner, current, context)
+        if policy and policy.baseline_required_for and current.baseline is None:
+            raise ValueError("Complete the baseline before reviewing its Reward")
+        if tool_name == "review_reward_cases":
+            batch = ReviewRewardCases.model_validate(arguments)
+            baseline = current.baseline
+            if (
+                not baseline
+                or baseline.cluster != cluster
+                or baseline.status != "completed"
+            ):
+                raise ValueError("Review requires a completed baseline in this cluster")
+            raw = await read(batch.batch_path)
+            if not raw:
+                raise ValueError("Scored batch file missing")
+            previous = current.case_review
+            prior = None
+            if previous and previous.baseline_run_id == baseline.run_id:
+                for event in reversed(await asyncio.to_thread(store.replay)):
+                    if (
+                        event.type == "input.requested"
+                        and event.payload.get("request_id") == previous.request_id
+                    ):
+                        prior = UserInputRequest.model_validate(
+                            {"questions": event.payload["questions"]}
+                        )
+                        break
+            card = case_review_card(raw, batch.batch_sha256, baseline, prior)
+            assert card.request
+            candidate_digest = None
+            if batch.candidate_directory:
+                candidate_files = await load_reward_candidate(
+                    StartRewardReview(
+                        candidate_directory=batch.candidate_directory,
+                        judge_kind=batch.judge_kind,
+                        requirements="case review",
+                    ),
+                    read,
+                )
+                calibration = json.loads(candidate_files["calibration_review.json"])
+                scores = {q.id: q.overall_score for q in card.request.questions}
+                if (
+                    not isinstance(calibration, list)
+                    or len(calibration) != len(scores)
+                    or any(
+                        not isinstance(row, dict)
+                        or row.get("case_id") not in scores
+                        or row.get("score") != scores[row["case_id"]]
+                        or row.get("predictions_sha256") != baseline.predictions_sha256
+                        for row in calibration
+                    )
+                    or len({row["case_id"] for row in calibration}) != len(scores)
+                ):
+                    raise ValueError(
+                        "Final candidate must match reviewed scores and predictions"
+                    )
+                candidate_digest = fingerprint(candidate_files)
+            for question in card.request.questions:
+                artifact = question.evidence
+                assert artifact
+                html = await self.read_workspace_text(
+                    conversation_id, artifact.path, context, max_bytes=4 * 1024 * 1024
+                )
+                verify_case_html(
+                    html,
+                    artifact,
+                    question.id,
+                    bool(baseline.request.dataset_mapping.get("media_field")),
+                )
+            if previous and previous.request_id == request_id:
+                if (
+                    previous.batch_digest != batch.batch_sha256
+                    or previous.candidate_digest != candidate_digest
+                ):
+                    raise ValueError(
+                        "Review request already used for a different scored batch"
+                    )
+                return card
+            case_ids = tuple(q.id for q in card.request.questions)
+            if (
+                previous
+                and previous.baseline_run_id == baseline.run_id
+                and not set(previous.case_ids).issubset(case_ids)
+            ):
+                raise ValueError(
+                    "Rescore all previously reviewed predictions in this baseline"
+                )
+            receipt = CaseReviewReceipt(
+                previous_request_ids=(
+                    *previous.previous_request_ids,
+                    previous.request_id,
+                )
+                if previous and previous.baseline_run_id == baseline.run_id
+                else (),
+                request_id=request_id,
+                baseline_run_id=baseline.run_id,
+                batch_digest=batch.batch_sha256,
+                candidate_digest=candidate_digest,
+                case_ids=case_ids,
+            )
+            updated = current.model_copy(
+                update={
+                    "case_review": receipt,
+                    "reward_review": None,
+                    "approved_reward": None,
+                    "reward_approval_id": None,
+                    "phase": "collecting",
+                    "plan": None,
+                    "entry_task": None,
+                    "baseline": baseline.model_copy(update={"scoring": None}),
+                }
+            )
+            await self._plan_io(
+                self._preparations.store.save, owner, updated, current.revision
+            )
+            self._notify_preparation(conversation_id, "preparation.changed")
+            return card
         request = StartRewardReview.model_validate(arguments)
         files = await load_reward_candidate(request, read)
+        if baseline := current.baseline:
+            if baseline.status != "completed" or baseline.cluster != cluster:
+                raise ValueError(
+                    "Complete the current preparation baseline before "
+                    "calibrating its Reward"
+                )
+            if files["task_prompt.md"] != baseline.request.task_prompt:
+                raise ValueError(
+                    "Task prompt changed; regenerate the baseline before "
+                    "freezing its Reward"
+                )
+            cases = json.loads(files["calibration_review.json"])
+            if (
+                not isinstance(cases, list)
+                or not cases
+                or any(
+                    not isinstance(case, dict)
+                    or case.get("case_id") not in baseline.sample_ids
+                    or case.get("predictions_sha256") != baseline.predictions_sha256
+                    for case in cases
+                )
+            ):
+                raise ValueError(
+                    "Calibration evidence must identify reviewed cases and the "
+                    "exact preparation predictions SHA-256"
+                )
+            if store.permits_tool("review_reward_cases"):
+                receipt = current.case_review
+                if (
+                    not receipt
+                    or receipt.baseline_run_id != baseline.run_id
+                    or receipt.candidate_digest != fingerprint(files)
+                    or set(receipt.case_ids) != {item["case_id"] for item in cases}
+                ):
+                    raise ValueError(
+                        "Review the final scored cases with review_reward_cases "
+                        "using the same candidate_directory and judge_kind"
+                    )
+                events = await asyncio.to_thread(store.replay)
+                resolution = next(
+                    (
+                        event.payload
+                        for event in reversed(events)
+                        if event.type == "input.resolved"
+                        and event.payload.get("request_id") == receipt.request_id
+                    ),
+                    {},
+                )
+                accepted = (
+                    UserInputResolution.model_validate(
+                        {
+                            key: resolution[key]
+                            for key in UserInputResolution.model_fields
+                            if key in resolution
+                        }
+                    )
+                    if resolution
+                    else None
+                )
+                if (
+                    not accepted
+                    or accepted.outcome != "answered"
+                    or {a.question_id for a in accepted.answers}
+                    != set(receipt.case_ids)
+                    or any(a.option_id != "correct" for a in accepted.answers)
+                ):
+                    raise ValueError(
+                        "Apply outstanding corrections and review the rescored batch"
+                    )
+                files["case_review.json"] = json.dumps(
+                    {
+                        "review": receipt.model_dump(),
+                        "answers": [answer.model_dump() for answer in accepted.answers],
+                    },
+                    ensure_ascii=False,
+                )
         for text in (*files.values(), request.requirements):
             for credential in (context.cookie, context.authorization):
                 if credential and credential in text:
@@ -965,7 +1194,7 @@ class ConversationRuntime:
             )
             return PreparedUserInput(
                 accept_option_id=APPROVE_REWARD,
-                accepted_result={"approval_id": current.approved_reward.approval_id},
+                accepted_result=current.approved_reward.approval_result(),
             )
         if (
             current.reward_review is not None
@@ -982,7 +1211,7 @@ class ConversationRuntime:
             return PreparedUserInput(
                 request=card,
                 accept_option_id=APPROVE_REWARD,
-                accepted_result={"approval_id": candidate.approval_id},
+                accepted_result=candidate.approval_result(),
             )
         snapshot = await asyncio.to_thread(
             self.versions.snapshots.save,
@@ -1014,7 +1243,7 @@ class ConversationRuntime:
         return PreparedUserInput(
             request=card,
             accept_option_id=APPROVE_REWARD,
-            accepted_result={"approval_id": bundle.approval_id},
+            accepted_result=bundle.approval_result(),
         )
 
     async def _approve_reward_review(
@@ -1169,6 +1398,26 @@ class ConversationRuntime:
         state = await self._plan_io(self._preparations.store.get, owner)
         policy = self._store(conversation_id).preparation_policy()
         assert policy is not None
+        if policy.baseline_required_for and not state.project_id and context.x_cluster:
+            try:
+                state = await self._import_init_receipt(owner, state, context)
+            except (
+                EvaluationStorageMissingError,
+                EvaluationStorageUnavailableError,
+                PlanConflictError,
+                KeyError,
+                TypeError,
+                ValueError,
+            ):
+                # A callback and the worker artifact can arrive in either order.
+                # Admission checks surface invalid evidence when a plan is requested.
+                pass
+        if (
+            policy.baseline_required_for
+            and state.baseline
+            and state.baseline.cluster == context.x_cluster
+        ):
+            self._queue_verified_preparation(self._store(conversation_id), state)
         return PreparationView.from_state(state, policy)
 
     async def get_project(
@@ -1179,6 +1428,152 @@ class ConversationRuntime:
         )
         assert self._preparations is not None
         return await self._plan_io(self._preparations.store.project, owner)
+
+    async def _import_init_receipt(
+        self,
+        owner: PlanOwner,
+        state: PreparationState,
+        context: RequestContext,
+    ) -> PreparationState:
+        if not self._evaluation_storage_factory or state.project_id:
+            return state
+        store = self._store(owner.conversation_id)
+        storage = self._evaluation_storage_factory(context)
+        snapshot = await asyncio.to_thread(store.load_snapshot)
+        tasks = {
+            t.task_id
+            for t in snapshot.external_tasks
+            if t.status == "succeeded"
+            and t.correlation
+            and t.correlation.cluster == self._project_cluster(context)
+            and t.correlation.conversation_id == owner.conversation_id
+            and t.correlation.task_kind in {"evaluation", "workflow_run"}
+            and store.verify_task_correlation(t.correlation)
+        }
+        graphs = validated_init_graphs(snapshot)
+        if not tasks and not (graphs and self._accepted_workflow_reader):
+            return state
+        receipt = await asyncio.to_thread(
+            read_init_receipt, owner.conversation_id, storage
+        )
+        if receipt is None:
+            return state
+        try:
+            updated = await asyncio.to_thread(
+                import_init_receipt,
+                owner.conversation_id,
+                state,
+                self._project_cluster(context),
+                storage,
+                receipt,
+            )
+        except EvaluationStorageMissingError:
+            # Studio may accept a validated graph before the worker writes its outputs.
+            # Track it through the platform monitor, including while the UI is closed.
+            pending = receipt.get("score") if state.approved_reward else receipt
+            if not isinstance(pending, dict):
+                return state
+            task_id = str(pending["task_id"])
+            if (
+                not self._external_task_query
+                or not self._accepted_workflow_reader
+                or not graphs
+                or any(t.task_id == task_id for t in snapshot.external_tasks)
+                or self.resolve_external_task_owner(task_id)
+                not in (None, owner.conversation_id)
+            ):
+                return state
+            name = f"agent-evaluation-{str(UUID(pending['run_id']))[:8]}"
+            detail = await self._external_task_query.query(task_id, context)
+            status = _normalize_external_status(str(detail.get("status")))
+            if detail.get("name") == name and status in {"pending", "running"}:
+                accepted = await self._accepted_workflow_reader(task_id, context)
+                if matches_validated_init(accepted, graphs, name):
+                    self.register_external_task(
+                        owner.conversation_id,
+                        {
+                            "task_id": task_id,
+                            "kind": "workflow_run",
+                            "status": status,
+                            "resume_auto_run": False,
+                            "x_cluster": self._project_cluster(context),
+                        },
+                    )
+            return state
+        if updated == state:
+            return state
+        assert updated.baseline is not None
+        jobs: list[BaselineJob] = [updated.baseline]
+        if updated.baseline.scoring:
+            jobs.append(updated.baseline.scoring)
+        for job in jobs:
+            if not job.task_id or not self._external_task_query:
+                raise ValueError("A Studio evaluation receipt is required")
+            name = f"agent-evaluation-{job.run_id[:8]}"
+            if job.task_id not in tasks:
+                if (
+                    not self._accepted_workflow_reader
+                    or not graphs
+                    or (
+                        self.resolve_external_task_owner(job.task_id)
+                        not in (None, owner.conversation_id)
+                    )
+                ):
+                    raise ValueError("Init awaits its verified Studio receipt")
+                accepted = await self._accepted_workflow_reader(job.task_id, context)
+                if not matches_validated_init(accepted, graphs, name):
+                    raise ValueError(
+                        "Studio graph differs from this session's validation"
+                    )
+            detail = await self._external_task_query.query(job.task_id, context)
+            if (
+                detail.get("name") != name
+                or str(detail.get("status")).lower() != "succeeded"
+            ):
+                raise ValueError("Studio has not completed this evaluation")
+        assert self._preparations is not None
+        saved = await self._plan_io(
+            self._preparations.store.save, owner, updated, state.revision
+        )
+        self._notify_preparation(owner.conversation_id, "preparation.changed")
+        return saved
+
+    def _queue_verified_preparation(
+        self, store: FileProductStore, state: PreparationState
+    ) -> None:
+        baseline = state.baseline
+        job = state.planning_evidence()
+        if not job or not baseline:
+            return
+        scope = store.load_snapshot()
+        task_id = f"preparation-evidence:{job.run_id}"
+        if any(event.event_id == f"queued:{task_id}" for event in store.replay()):
+            return
+        evidence = {
+            "baseline_run_id": baseline.run_id,
+            "task_id": baseline.task_id,
+            "model": baseline.request.model_path,
+            "dataset": baseline.request.dataset_path,
+            "output_dir": baseline.output_dir,
+            "predictions_sha256": baseline.predictions_sha256,
+        }
+        if baseline.scoring:
+            evidence["score_dir"] = baseline.scoring.output_dir
+            evidence["reward_approval_id"] = (
+                state.approved_reward.approval_id if state.approved_reward else None
+            )
+        self._queue_task(
+            store,
+            scope.conversation_id,
+            task_id,
+            "preparation_evidence",
+            "Verified preparation evidence is available. Continue the user's current "
+            "request using these artifacts and the session’s preparation instructions. "
+            "Honor a later change of scope or stop request. "
+            "Keep execution pending user approval.\n" + json.dumps(evidence),
+            origin_turn_id=latest_origin(scope),
+        )
+        self._schedule_notification_retry(scope.conversation_id)
 
     async def _preparation_call(
         self,
@@ -1195,12 +1590,22 @@ class ConversationRuntime:
             raise ValueError("plan submission requires its model context revision")
         policy = self._store(conversation_id).preparation_policy()
         assert policy is not None
+        if tool_name != "set_preparation_plan":
+            raise PermissionError("Unknown preparation tool")
+        revision = context.preparation_revision
+        plan = SetPreparationPlan.model_validate(arguments)
+        if plan.baseline_run_id:
+            current = await self._plan_io(self._preparations.store.get, owner)
+            if current.revision != revision:
+                raise ValueError("Preparation changed; review the latest inputs")
+            current = await self._import_init_receipt(owner, current, context)
+            revision = current.revision
         updated = await self._plan_io(
             self._preparations.set_plan,
             owner,
-            SetPreparationPlan.model_validate(arguments),
+            plan,
             policy,
-            context.preparation_revision,
+            revision,
         )
         self._notify_preparation(conversation_id, "preparation.changed")
         return {"phase": updated.phase, "revision": updated.revision}
@@ -1233,6 +1638,17 @@ class ConversationRuntime:
                     "wait for queued requirements, preparation and pending questions "
                     "to finish"
                 )
+            if project is None and (policy := store.preparation_policy()):
+                prepared = await self._plan_io(self._preparations.store.get, owner)
+                if prepared.plan and prepared.phase == "ready":
+                    validate_baseline_route(
+                        policy,
+                        prepared,
+                        prepared.plan,
+                        prepared.training_method,
+                        prepared.baseline.run_id if prepared.baseline else None,
+                        prepared.route_evidence,
+                    )
             receipt, _ = store.claim_command(command)
             if receipt.status == "completed":
                 return receipt
@@ -1266,6 +1682,11 @@ class ConversationRuntime:
                     "plan": project.plan.model_dump(mode="json"),
                     "entry_task": entry.model_dump(mode="json"),
                 }
+                if project.baseline:
+                    data["completed_preparation_baseline"] = (
+                        project.baseline.model_dump(mode="json")
+                    )
+                    data["route_evidence"] = project.route_evidence
                 if project.reward_bundle:
                     data["reward_studio_entry"] = project.reward_bundle.studio_entry
                     data["reward_bundle"] = project.reward_bundle.model_dump(
@@ -1560,6 +1981,7 @@ class ConversationRuntime:
                 "report_handoff",
                 "requirement",
                 "preparation_review",
+                "preparation_evidence",
             }:
                 continue
             task_id = str(item["task_id"])
@@ -1573,6 +1995,19 @@ class ConversationRuntime:
                     active.context,
                 )
                 if instruction is None:
+                    self._mark_task_dispatched(store, snapshot.conversation_id, task_id)
+                    continue
+            elif kind == "preparation_evidence":
+                owner = self._preparation_owner(
+                    snapshot.conversation_id, active.context
+                )
+                assert self._preparations is not None
+                state = await self._plan_io(self._preparations.store.get, owner)
+                baseline = state.baseline
+                if baseline and baseline.cluster != active.context.x_cluster:
+                    return
+                job = state.planning_evidence()
+                if not job or task_id != f"preparation-evidence:{job.run_id}":
                     self._mark_task_dispatched(store, snapshot.conversation_id, task_id)
                     continue
             elif kind == "preparation_review":
@@ -4680,7 +5115,8 @@ class ConversationRuntime:
             )
             await self._archive_version_runs(conversation_id, context)
             raise ValueError(
-                f"submission outcome uncertain; reconcile before retrying ({detail})"
+                "submission outcome uncertain; reconcile before retrying "
+                f"({exc if isinstance(exc, PlatformSubmissionError) else detail})"
             ) from exc
         self.register_external_task(
             conversation_id,
@@ -5932,6 +6368,16 @@ class ConversationRuntime:
                     recovery_context = replace(
                         context, x_cluster=await asyncio.to_thread(store.load_x_cluster)
                     )
+                policy = await asyncio.to_thread(store.preparation_policy)
+                if (
+                    self._preparations
+                    and policy
+                    and policy.baseline_required_for
+                    and recovery_context.x_cluster
+                    and (recovery_context.cookie or recovery_context.authorization)
+                ):
+                    await self.get_preparation(conversation_id, recovery_context)
+                    snapshot = await asyncio.to_thread(store.load_snapshot)
                 active = self._active.get(conversation_id)
                 if (
                     recover_execution
@@ -7334,6 +7780,13 @@ class ConversationRuntime:
                 )
         if retired:
             return persisted
+        if normalized == "succeeded" and task.kind in {"workflow_run", "evaluation"}:
+            policy = store.preparation_policy()
+            context = (
+                active.context if active else self._task_contexts.get(conversation_id)
+            )
+            if policy and policy.baseline_required_for and context:
+                self._schedule_read_recovery(conversation_id, store, context)
         if terminal:
             await self.reconcile_versions(
                 conversation_id, active.context if active else None
@@ -8489,6 +8942,15 @@ class ConversationRuntime:
                             active.chat_dispatching = None
                         if active is not None:
                             current = store.load_snapshot()
+                            policy = store.preparation_policy()
+                            if (
+                                policy
+                                and policy.baseline_required_for
+                                and status in ("idle", "finished")
+                            ):
+                                self._schedule_read_recovery(
+                                    handle.session_id, store, active.context
+                                )
                             if current.experiment_queue:
                                 self._schedule_notification_retry(handle.session_id)
                             elif harness_event.payload.get("status") in (

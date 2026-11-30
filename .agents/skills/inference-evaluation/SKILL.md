@@ -33,7 +33,7 @@ SDK 的 `studio.create()` 不负责推理配置、评分、预测复用或报告
 
 有 eval_step_n.jsonl 或已有基线 prediction 时，先读真实样例并明确业务判分含义，
 按 [已有预测评分契约](references/saved-predictions.md) 生成本轮解析、评分脚本和说明，
-通过评测的 `operation="score"` 在 CPU 评分所有 step。此操作计算评分，可生成报告，不初始化人工标注，也不调用模型。评分规则变化时复用原始预测，新建评分运行。
+通过评测的 `operation="score"` 在 CPU 评分所有 step。此操作复用已保存的 Solver 预测；冻结 Reward 有视觉 Judge 时仍会调用 Judge。评分规则变化时复用原始预测，新建评分运行。
 任务允许本地 CPU 评分时，按同一参考中的「本地 CPU 评分交付」直接生成、校验并发布结构化 JSON，再回报 JSON 和报告路径。
 训练集与验证集标签分布随报告展示；优先查看所选 checkpoint 的 badcase。
 `iteration_context.json` 汇总目标、数据、step 对比、选模和人工反馈，供下一轮判断；
@@ -45,6 +45,8 @@ CPU 使用验证时冻结的评分脚本或 Reward。不能仅凭自报 task_id 
 parse_record 应支持 context.source=test，标识必须与 dataset_config 一致。LoRA 合并使用所选 step。
 
 ## 输入与评价标准
+
+准备阶段已有原图、任务指令和基模时，可以直接用 `mode="baseline_predictions"` 生成一批真实 Response。样本只需稳定 ID、输入和媒体，配置写 `task_prompt` 和样本 JSONL 的 `baseline_dataset_sha256`。评分标准和视觉 Judge 在预测落盘后校准。下列 GT 对照规则用于需要确定性指标的评测。
 
 用 `read`/`terminal` 直读 `/workspace` 下的测试集 JSONL，确认输入字段、GT、
 媒体路径和代表性样本。媒体相对路径基于 JSONL 所在目录；不要重复设置数据集
@@ -58,7 +60,7 @@ parse_record 应支持 context.source=test，标识必须与 dataset_config 一�
 
 选择少量互不重复的评价维度，每项包含 name、criterion、weight、required 和 evaluator。
 关键业务正确性高于格式要求；核心项可设 required，失败时整体不通过。
-只评价能从数据和输出要求中确定的内容。首版不使用语义 Judge 或被测模型自评。
+只评价能从数据和输出要求中确定的内容。GT 对照指标使用确定性 evaluator。
 分类任务配置类别字段判等；要求结构化输出时检查 JSON；有框 GT 时按同坐标系配置 IoU。
 读取 report.json / metrics.json 的 rubric_metrics：字符串类别有混淆矩阵、各类 Precision/Recall/F1
 和 Macro-F1，框有总体 Precision/Recall/F1；关注业务关键类别的漏检、错放行和格式率、延迟。

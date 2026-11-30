@@ -101,14 +101,22 @@ def prepare_host_sdk() -> str:
         raise RuntimeError("A real Python interpreter is required for platform SDK use")
     with tempfile.TemporaryDirectory(prefix="pyromind-platform-helpers-") as staging:
         bundle = build_platform_helper_wheel(Path(staging))
+        # A venv built from an alias can traverse a denied sibling symlink under
+        # the macOS filesystem policy. Use the same canonical interpreter root
+        # the sandbox authorizes and keep separate caches for different Pythons.
+        interpreter = str(Path(executable).resolve(strict=True))
+        interpreter_key = hashlib.sha256(interpreter.encode()).hexdigest()[:12]
         directory = Path(tempfile.gettempdir()) / (
             f"pyromind-platform-sdk-{PLATFORM_SDK_VERSION}-"
             + bundle.version.partition("+")[2]
+            + "-"
+            + interpreter_key
         )
         source = platform_sdk_bootstrap_source(
             helper_wheel=str(bundle.path),
             helper_version=bundle.version,
             sdk_directory=str(directory),
+            system_python=interpreter,
         )
         environment = {
             name: value

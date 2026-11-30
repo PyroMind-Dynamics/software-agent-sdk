@@ -98,7 +98,7 @@ def _resources_payload(
         {
             "id": resource.id,
             "name": resource.name,
-            "uri": resource.storage_path,
+            "uri": resource.reference,
             "description": resource.description,
         }
         for resource in plan.resources

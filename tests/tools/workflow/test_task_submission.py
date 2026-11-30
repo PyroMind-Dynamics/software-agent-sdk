@@ -18,7 +18,7 @@ from pyromind_common.tools.workflow.task_submission import (
     submit_workflow_task,
     workflow_submission_scope,
 )
-from pyromind_runtime.domain.task_correlation import TaskOrigin
+from pyromind_runtime.domain.task_correlation import TaskCorrelation, TaskOrigin
 
 
 @pytest.mark.parametrize(
@@ -340,3 +340,27 @@ async def test_concurrent_submission_scopes_keep_the_origin_and_task_kind():
     assert len(admitted) == 2
     main = parse_task_correlation(requests["main"].out_id)
     assert main is not None and main.type == "main" and main.subagent_id is None
+
+
+def test_studio_receives_the_full_runtime_return_address():
+    client = MagicMock()
+    client.studio.create.return_value = SimpleNamespace(task_id="receipt")
+    correlation = TaskCorrelation(
+        conversation_id="c",
+        task_kind="workflow_run",
+        cluster="test",
+        origin_run_id="baseline-run",
+        signature="a" * 64,
+    )
+    submit = partial(
+        submit_workflow_task,
+        client=client,
+        workflow={},
+        name="baseline",
+        correlation=correlation,
+    )
+    with pytest.raises(ValueError, match="return address"):
+        submit(conversation_id="other")
+    client.studio.create.assert_not_called()
+    submit(conversation_id="c")
+    assert client.studio.create.call_args.args[0].out_id == correlation.to_out_id()

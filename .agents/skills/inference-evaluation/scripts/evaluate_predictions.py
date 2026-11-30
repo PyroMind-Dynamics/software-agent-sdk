@@ -278,9 +278,27 @@ def evaluate_batch(
                 raise ValueError("evaluation source fingerprint changed")
             for line_no, line in records(path):
                 try:
-                    case = stable_case(
-                        json.loads(line), module, {"source": "evaluation", "step": step}
+                    raw = json.loads(line)
+                    baseline_prediction = (
+                        entry.get("record_format") == "inference_prediction"
                     )
+                    case = stable_case(
+                        raw["sample"] if baseline_prediction else raw,
+                        module,
+                        {"source": "evaluation", "step": step},
+                    )
+                    if baseline_prediction:
+                        if (
+                            raw.get("error")
+                            or not str(raw.get("prediction") or "").strip()
+                        ):
+                            raise ValueError("baseline record has no usable prediction")
+                        if case["id"] != raw["id"]:
+                            raise ValueError(
+                                "baseline record and source sample IDs disagree"
+                            )
+                        case["prediction"] = raw["prediction"]
+                        case["media"] = raw.get("media", [])
                     if case["id"] in identities:
                         raise ValueError("duplicate sample ID")
                     identities[case["id"]] = _config_digest(case["reference"])

@@ -1,5 +1,12 @@
 {
   "allowed_roles": [],
+  "baseline_required_for": ["train"],
+  "baseline_provides": ["init"],
+  "training_constraints": {
+    "sft": [
+      "进入 SFT 前，在训练集逐条补齐或复用有标注依据的 CoT（可核验的观察、判断依据和最终答案），记录来源并核对一致性。缺少依据的样本先复核或剔除。训练数据准备与训练模板须能消费监督依据；终答保留任务规定的格式，验证及独立测试的模型输入不含标注依据或答案。"
+    ]
+  },
   "workflow_nodes": [
     {
       "id": "init",

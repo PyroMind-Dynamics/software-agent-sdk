@@ -494,8 +494,8 @@ def _requirements_from_plan(
         ProjectRequirement(
             key=resource.id,
             label=resource.name,
-            value=resource.storage_path or "",
-            status="confirmed" if resource.storage_path else "missing",
+            value=resource.reference or "",
+            status="confirmed" if resource.reference else "missing",
         )
         for resource in plan.resources
     ]

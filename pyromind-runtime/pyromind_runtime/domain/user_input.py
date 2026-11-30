@@ -21,6 +21,30 @@ def _encoded_size(value: str) -> int:
     return len(value.encode("utf-8"))
 
 
+class InputHtmlArtifact(ContractModel):
+    path: str = Field(
+        pattern=r"^public_data/[a-zA-Z0-9_/-]+[.]html$",
+        max_length=512,
+        description="Conversation HTML with embedded images.",
+    )
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ReviewField(ContractModel):
+    id: str = Field(min_length=1, max_length=128)
+    label: str = Field(min_length=1)
+    levels: tuple[str, ...] = Field(min_length=1)
+    machine_level: str
+    previous_level: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    reason: str = Field(min_length=1)
+
+
+class FieldCorrection(ContractModel):
+    field_id: str = Field(min_length=1)
+    expected_level: str = Field(min_length=1)
+    feedback: str = Field(min_length=1)
+
+
 class UserInputOption(ContractModel):
     id: str = Field(min_length=1, max_length=128)
     label: str = Field(min_length=1)
@@ -30,6 +54,17 @@ class UserInputOption(ContractModel):
 class UserInputQuestion(ContractModel):
     id: str = Field(min_length=1, max_length=128)
     prompt: str = Field(min_length=1)
+    evidence: InputHtmlArtifact | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    review_fields: tuple[ReviewField, ...] = Field(
+        default=(), exclude_if=lambda v: not v
+    )
+    previous_score: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    overall_score: float | None = Field(
+        default=None, ge=0, le=1, allow_inf_nan=False, exclude_if=lambda v: v is None
+    )
+    review_revision: str | None = Field(default=None, exclude_if=lambda v: v is None)
     # An empty option list means free text; labels do not identify options.
     options: tuple[UserInputOption, ...] = ()
 
@@ -41,20 +76,13 @@ class UserInputQuestion(ContractModel):
         return self
 
 
-class InputHtmlArtifact(ContractModel):
-    path: str = Field(
-        pattern=r"^public_data/[a-zA-Z0-9_/-]+[.]html$",
-        max_length=512,
-        description="Self-contained HTML in this conversation workspace; embed images as data URIs.",
-    )
-    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-
-
 class UserInputPresentation(ContractModel):
     """Agent-authored display only; choices and authorization live outside it."""
 
     title: str | None = Field(default=None, max_length=200)
-    html_artifact: InputHtmlArtifact | None = Field(default=None, exclude_if=lambda value: value is None)
+    html_artifact: InputHtmlArtifact | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     content: tuple[ContentBlock, ...] = Field(min_length=1, max_length=64)
 
     @model_validator(mode="after")
@@ -79,10 +107,12 @@ class UserInputRequest(ContractModel):
     checkpoint: CheckpointRef | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    questions: tuple[UserInputQuestion, ...] = Field(min_length=1, max_length=3)
+    questions: tuple[UserInputQuestion, ...] = Field(min_length=1, max_length=12)
 
     @model_validator(mode="after")
     def _validate_batch(self) -> UserInputRequest:
+        if len(self.questions) > 3 and not all(q.review_fields for q in self.questions):
+            raise ValueError("Ordinary questions are limited to three")
         ids = [question.id for question in self.questions]
         if len(ids) != len(set(ids)):
             raise ValueError("question ids must be unique within the request")
@@ -94,6 +124,15 @@ class UserInputRequest(ContractModel):
     def tool_json_schema(cls) -> dict[str, object]:
         """JSON Schema for the ask_user tool parameters, reused by Node."""
         schema = cls.model_json_schema()
+        schema["properties"]["questions"]["maxItems"] = 3
+        for key in (
+            "review_fields",
+            "evidence",
+            "review_revision",
+            "previous_score",
+            "overall_score",
+        ):
+            schema["$defs"]["UserInputQuestion"]["properties"].pop(key)
         schema.pop("title", None)
         return schema
 
@@ -102,11 +141,14 @@ class PreparedUserInput(ContractModel):
     """A host-generated question and the result released upon acceptance."""
 
     request: UserInputRequest | None = None
-    accept_option_id: str
-    accepted_result: JsonObject
+    accept_option_id: str | None = None
+    accepted_result: JsonObject = Field(default_factory=dict)
 
 
 class UserInputAnswer(ContractModel):
+    corrections: tuple[FieldCorrection, ...] = Field(
+        default=(), exclude_if=lambda v: not v
+    )
     question_id: str = Field(min_length=1, max_length=128)
     option_id: str | None = Field(default=None, min_length=1, max_length=128)
     text: str | None = Field(default=None, min_length=1)
@@ -158,7 +200,7 @@ class PendingUserInput(ContractModel):
     checkpoint: CheckpointRef | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    questions: tuple[UserInputQuestion, ...] = Field(min_length=1, max_length=3)
+    questions: tuple[UserInputQuestion, ...] = Field(min_length=1, max_length=12)
 
 
 class UserInputResolution(ContractModel):

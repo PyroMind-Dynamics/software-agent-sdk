@@ -1647,8 +1647,9 @@ class PiAdapter:
                 "tool_call_id": call_id,
                 **result.request.model_dump(mode="json"),
             },
+            host_prepared=True,
         )
-        if any(
+        if result.accept_option_id and any(
             answer.get("option_id") == result.accept_option_id
             for answer in outcome.get("answers", [])
         ):
@@ -1656,7 +1657,11 @@ class PiAdapter:
         return outcome
 
     async def _handle_input_request(
-        self, session: _PiSession, params: dict[str, Any]
+        self,
+        session: _PiSession,
+        params: dict[str, Any],
+        *,
+        host_prepared: bool = False,
     ) -> dict[str, Any]:
         request_id = params.get("request_id")
         tool_call_id = params.get("tool_call_id")
@@ -1696,6 +1701,18 @@ class PiAdapter:
                 if key in params and (key != "checkpoint" or task_run_id is None)
             }
         )
+        if not host_prepared and (
+            len(request.questions) > 3
+            or any(
+                q.review_fields
+                or q.evidence
+                or q.review_revision
+                or q.overall_score is not None
+                for q in request.questions
+            )
+        ):
+            raise ValueError("Use ordinary questions for ask_user")
+
         if request_id in session.pending_user_inputs:
             raise ValueError(f"input request already waiting: {request_id}")
         future: asyncio.Future[dict[str, Any]] = (

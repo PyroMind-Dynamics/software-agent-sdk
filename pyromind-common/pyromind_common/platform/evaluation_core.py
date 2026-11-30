@@ -72,7 +72,7 @@ class InferenceOptions(BaseModel):
     evaluation_config_path: str = Field(min_length=1)
     report_spec_path: str | None = Field(default=None, min_length=1)
     served_model_name: str = Field(default="default", min_length=1)
-    gpu_product: str = "NVIDIA-L40S"
+    gpu_product: str | None = Field(default=None, min_length=1)
     gpu_count: int = Field(default=1, ge=1)
     port: int = Field(default=3000, ge=1, le=65535)
     max_model_len: int | None = Field(default=None, ge=1)
@@ -187,7 +187,9 @@ ModelSource = Annotated[
 
 class EvaluationConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-    mode: Literal["agent_rubric"]
+    mode: Literal["agent_rubric", "baseline_predictions"]
+    task_prompt: str | None = None
+    baseline_dataset_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     rubrics: list[Rubric] = Field(default_factory=list, max_length=20)
     pass_threshold: float = Field(default=0.7, ge=0, le=1)
     rubric_pass_threshold: float = Field(default=0.7, ge=0, le=1)
@@ -196,6 +198,13 @@ class EvaluationConfig(BaseModel):
 
     @model_validator(mode="after")
     def unique_names(self) -> EvaluationConfig:
+        if self.mode == "baseline_predictions":
+            if not (self.task_prompt or "").strip() or self.rubrics:
+                raise ValueError(
+                    "baseline_predictions requires a task_prompt and no rubrics"
+                )
+        elif self.task_prompt is not None or self.baseline_dataset_sha256 is not None:
+            raise ValueError("task_prompt is only supported for baseline_predictions")
         names = [rubric.name.strip() for rubric in self.rubrics]
         if not all(names) or len(set(names)) != len(names):
             raise ValueError("rubric names must be nonempty and unique")
@@ -395,10 +404,12 @@ def build_inference_dsl(
         lora = to_agent_storage_path(reference, field="inference.model_path")
         merged = output + "/merged-model"
         model_type = lora_merge_model_type(files, base)
+        gpu_product = options.get("gpu_product")
+        gpu_arg = f"gpu_product={gpu_product!r}, " if gpu_product else ""
         preparation = (
             f"model = ModelMergeLoraNode(id=3, lora_path={lora!r}, "
             f"model_path={base!r}, output_path={merged!r}, "
-            f"gpu_count=1, gpu_product={options['gpu_product']!r}, "
+            f"gpu_count=1, {gpu_arg}"
             f"model_type={model_type!r})\n\n"
         )
         model_input = "model.merged_model_path"
@@ -482,11 +493,15 @@ def read_evaluation_config(
             )
     try:
         config = EvaluationConfig.model_validate(raw)
+        if frozen_reward and config.mode == "baseline_predictions":
+            raise EvaluationConfigurationError(
+                "baseline generation must precede frozen Reward scoring"
+            )
         if frozen_reward and config.rubrics:
             raise EvaluationConfigurationError(
                 "omit rubrics for the Project's frozen Reward"
             )
-        if not frozen_reward and not config.rubrics:
+        if config.mode == "agent_rubric" and not frozen_reward and not config.rubrics:
             raise EvaluationConfigurationError(
                 "agent_rubric requires a nonempty rubrics list"
             )

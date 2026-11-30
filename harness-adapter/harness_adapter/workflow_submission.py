@@ -8,9 +8,11 @@ from copy import deepcopy
 from pathlib import PurePosixPath
 
 from pydantic import JsonValue
+from pyromind_sdk.client.base import PyroMindAPIError
 
 from harness_adapter.workflow_validation import ResourceValidatedWorkflowDslExecutor
 from pyromind_common.platform.auth import parse_auth_token_from_cookie_header
+from pyromind_common.sdk.utils.redact import redact_text_secrets
 from pyromind_common.tools.pyromind_dataset.definition import (
     _default_storage_base_url,
     download_file_from_pyromind,
@@ -37,6 +39,7 @@ from pyromind_common.tools.workflow.validate_workflow_dsl import (
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.task_correlation import TaskCorrelation
+from pyromind_runtime.ports.workflow_submission import PlatformSubmissionError
 
 
 def _storage_path(workflow_path: str) -> str:
@@ -58,25 +61,29 @@ def _storage_path(workflow_path: str) -> str:
 
 
 class PlatformWorkflowSubmission:
+    @staticmethod
+    def _query_client(context: RequestContext):
+        if not context.cookie and not context.authorization:
+            raise PermissionError("platform credentials need renewal")
+        route = platform_cluster_route(context.x_cluster)
+        env, cluster = platform_cluster_target(route)
+        return create_workflow_api_client(
+            env=env,
+            cluster=cluster,
+            auth_token=parse_auth_token_from_cookie_header(context.cookie),
+            headers={
+                key: value
+                for key, value in {
+                    "authorization": context.authorization,
+                    "x-cluster": route,
+                }.items()
+                if value
+            },
+        )
+
     async def query(self, task_id: str, context: RequestContext) -> JsonObject:
         def fetch():
-            if not context.cookie and not context.authorization:
-                raise PermissionError("platform credentials need renewal")
-            route = platform_cluster_route(context.x_cluster)
-            env, cluster = platform_cluster_target(route)
-            client = create_workflow_api_client(
-                env=env,
-                cluster=cluster,
-                auth_token=parse_auth_token_from_cookie_header(context.cookie),
-                headers={
-                    key: value
-                    for key, value in {
-                        "authorization": context.authorization,
-                        "x-cluster": route,
-                    }.items()
-                    if value
-                },
-            )
+            client = self._query_client(context)
             try:
                 task = client.studio.get_task(task_id)
             except Exception as exc:
@@ -91,6 +98,8 @@ class PlatformWorkflowSubmission:
                 "task_id": task_id,
                 "status": str(getattr(status, "value", status)),
             }
+            if getattr(task, "name", None):
+                result["name"] = task.name
             if task.error_message:
                 result["error_summary"] = task.error_message
             return result
@@ -187,9 +196,17 @@ class PlatformWorkflowSubmission:
         *,
         correlation: TaskCorrelation | None = None,
     ) -> str:
-        return await asyncio.to_thread(
-            self._submit, workflow, conversation_id, context, correlation=correlation
-        )
+        try:
+            return await asyncio.to_thread(
+                self._submit,
+                workflow,
+                conversation_id,
+                context,
+                correlation=correlation,
+            )
+        except PyroMindAPIError as exc:
+            detail = redact_text_secrets(str(exc))[:1800]
+            raise PlatformSubmissionError(detail) from exc
 
     @staticmethod
     def _submit(
@@ -215,5 +232,6 @@ class PlatformWorkflowSubmission:
             retry_create=False,
             origin=correlation.origin if correlation else context.task_origin,
             task_kind=correlation.task_kind if correlation else "workflow_run",
+            correlation=correlation,
         )
         return str(response.task_id)

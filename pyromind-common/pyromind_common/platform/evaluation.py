@@ -177,13 +177,18 @@ def stage_evaluation(
         dataset = DatasetMapping.model_validate_json(
             files.read_text(inference.dataset_config_path)
         ).model_dump(exclude_none=True)
-        if frozen_reward is None and not dataset.get("reference_field"):
-            raise ValueError("dataset config requires reference_field")
         evaluation = read_evaluation_config(
             files,
             inference.evaluation_config_path,
             frozen_reward=frozen_reward is not None,
         )
+        if evaluation.mode == "baseline_predictions":
+            if selection is not None or inference.selection_run_id:
+                raise ValueError(
+                    "baseline generation cannot use the held-out test selection"
+                )
+        elif frozen_reward is None and not dataset.get("reference_field"):
+            raise ValueError("dataset config requires reference_field")
         inference_config = inference.model_dump(
             exclude={
                 "dataset_config_path",

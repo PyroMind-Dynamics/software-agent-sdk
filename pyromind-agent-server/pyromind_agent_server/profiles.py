@@ -71,7 +71,13 @@ DEFAULT_PRODUCT_PROFILE = ConversationProfile(
     instructions=DATA_FLYWHEEL_INSTRUCTIONS + "\n" + _PRODUCT_ROUTING_INSTRUCTIONS,
 )
 
-_PREPARATION_SKILLS = ("model-evaluation-preparation", "rubric-elicitation")
+_PREPARATION_SKILLS = (
+    "model-evaluation-preparation",
+    "rubric-elicitation",
+    "avi-baseline-evaluation",
+    "inference-evaluation",
+    "workflow-execution",
+)
 _PREPARATION_TOOLS = (
     "read",
     "find",
@@ -81,6 +87,9 @@ _PREPARATION_TOOLS = (
     "terminal",
     "ask_user",
     "set_preparation_plan",
+    "validate_workflow_dsl",
+    "get_storage_url",
+    "review_reward_cases",
     START_REWARD_REVIEW,
 )
 
@@ -108,7 +117,7 @@ _PREPARATION_POLICY = _load_preparation_policy()
 
 
 ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
-    configuration_version=52,
+    configuration_version=53,
     model_prompts=DEEPSEEK_PROMPTS,
     route_prefix="/api/v2/echomind/conversations",
     execution_only=True,
@@ -122,10 +131,15 @@ directly in the user's language as EchoMind. Keep internal agent names and
 routing out of replies. For a user-facing reply, begin the final text
 with [[echomind:reply]]. Keep tool commentary and reasoning separate.
 Use the Skill to determine the information needed for the user's task. Read
-data and knowledge with the available workspace tools. For training without a
-programmatically verifiable answer, consult rubric-elicitation to choose and
-confirm the scoring method. Use ask_user only for
-essential information or decisions that cannot be established. Once ready,
+data and knowledge with the available workspace tools. Consult rubric-elicitation
+when the baseline and task call for human-defined reward. Ask only about a choice
+that blocks the current step. For a training request, matching inputs, task and base
+model suffice for Init. For rubric-RL, submit prediction-only Init before collecting
+Judge labels.
+If any plan meets the requested scope and budget using the supplied inputs, save
+that plan for review. Put optional extensions in its notes. Additional data, human
+labor or training beyond the requested budget belongs to a separate decision after
+this plan. Ask for clarification only when every in-scope plan is blocked. Once ready,
 submit a compact review plan with set_preparation_plan(plan, entry_task_id).
 Record confirmed inputs, outputs and acceptance conditions in the plan. For a
 Dataset/Train/Eval project use source_batch for the original Dataset input,
@@ -134,12 +148,14 @@ fixed training validation file (when agreed), and eval_data for the independent
 evaluation set. Reference intermediate manifests as separate resources. Capture
 the agreed label source and split policy in the Dataset task. Use upstream
 task_id/output_name references for training rows and the candidate model.
-After each new preparation request or answer, submit the reviewed plan again
-before ending the turn, even when the saved draft does not need changes.
+When the required evidence and decisions are ready, submit the reviewed plan. On a
+pending platform job, acknowledge its task ID and wait for completion.
 Include confirmed inputs and constraints in the plan, not a separate Checklist.
 The user may revise it in chat and creates/starts the Project with the UI button.
-Use the Sandbox to inspect data and prepare files. Start business tasks only after
-the user creates the Project.""",
+Run Init in Prepare using inference-evaluation and the standard SDK workflow once the
+task, base model and representative inputs match. Wait for verified predictions before
+choosing a training method.
+Training starts after Project creation.""",
     development_product_instructions="""Read the plan in the Project notification.
 Write public_data/workflowPLAN.json, then execute the accepted entry task directly.
 Record execution outcomes in workflowPLAN and verified outputs.

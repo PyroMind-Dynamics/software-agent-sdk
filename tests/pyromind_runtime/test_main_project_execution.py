@@ -417,13 +417,19 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
 
     try:
         async with TestServer(app) as server:
+            assert profile.preparation_policy is not None
             await runtime.create_conversation(
                 SessionSpec(
                     conversation_id=scope,
                     user_id=owner.user_id,
                     profile_id=owner.profile_id,
                     workspace_root=str(root / scope),
-                    preparation_policy=profile.preparation_policy,
+                    # A persisted legacy plan owns its Init and must still execute it.
+                    preparation_policy=PreparationPolicy.model_validate(
+                        profile.preparation_policy.model_dump(
+                            exclude={"baseline_required_for", "baseline_provides"}
+                        )
+                    ),
                     tool_allowlist=profile.tool_allowlist,
                     skill_allowlist=profile.skill_allowlist,
                     development_tool_allowlist=profile.development_tool_allowlist,

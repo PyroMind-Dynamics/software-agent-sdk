@@ -218,6 +218,7 @@ def submit_workflow_task(
     task_kind: str = "workflow_run",
     origin: TaskOrigin | None = None,
     retry_create: bool = False,
+    correlation: TaskCorrelation | None = None,
     submission_handler: Callable[[dict, str, str | None], TrainingTaskCreateResponse]
     | None = None,
     source_code: str | None = None,
@@ -227,11 +228,19 @@ def submit_workflow_task(
     workflow = _workflow_for_cluster(workflow, str(client.studio.cluster))
     scope = _submission_scope.get()
     recipient = origin or (scope.origin if scope else TaskOrigin())
-    correlation = TaskCorrelation(
+    address = TaskCorrelation(
         conversation_id=conversation_id,
         task_kind="workflow_debug" if test_mode else task_kind,
         **recipient.model_dump(),
     )
+    if correlation is None:
+        correlation = address
+    elif (
+        correlation.conversation_id != address.conversation_id
+        or correlation.task_kind != address.task_kind
+        or correlation.origin != address.origin
+    ):
+        raise ValueError("Workflow return address does not match the submission")
     if submission_handler is not None and not test_mode:
         token = _current_correlation.set(correlation)
         recipe_token = _current_dataset_recipe.set(dataset_recipe)

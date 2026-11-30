@@ -7,6 +7,10 @@ from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.task_correlation import TaskCorrelation
 
 
+class PlatformSubmissionError(RuntimeError):
+    """A platform create error whose message is safe for the caller."""
+
+
 class WorkflowSubmissionPort(Protocol):
     async def prepare(
         self, workflow_path: str, context: RequestContext

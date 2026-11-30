@@ -158,6 +158,8 @@ class SQLPreparationStore:
             plan_sequence=state.revision,
             plan=state.plan,
             creation_command_id=row["creation_command_id"],
+            baseline=state.baseline,
+            route_evidence=state.route_evidence,
             reward_bundle=state.reward_for_plan(),
         )
 
@@ -211,6 +213,8 @@ class SQLPreparationStore:
                 or view.entry_task is None
             ):
                 raise ValueError("preparation is not ready")
+            if view.baseline and view.baseline.cluster != cluster:
+                raise PermissionError("Baseline belongs to another cluster")
             reward_bundle = view.reward_for_plan()
             if reward_bundle and reward_bundle.cluster != cluster:
                 raise PermissionError("Reward bundle was approved in another cluster")
@@ -242,5 +246,7 @@ class SQLPreparationStore:
                 plan_sequence=expected_revision,
                 plan=view.plan,
                 creation_command_id=command_id,
+                baseline=view.baseline,
+                route_evidence=view.route_evidence,
                 reward_bundle=reward_bundle,
             )

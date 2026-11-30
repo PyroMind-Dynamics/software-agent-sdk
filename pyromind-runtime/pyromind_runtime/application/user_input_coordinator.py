@@ -50,6 +50,27 @@ def validate_answers(pending: PendingUserInput, command: InputResponseCommand) -
         )
     for answer in command.answers:
         question = expected[answer.question_id]
+        if question.review_fields:
+            if answer.option_id not in {"correct", "incorrect", "needs_evidence"}:
+                raise UserInputValidationError("Select a verdict for each case")
+            if (answer.option_id == "incorrect") != bool(answer.corrections):
+                raise UserInputValidationError(
+                    "An incorrect verdict needs a correction"
+                )
+            fields = {f.id: f for f in question.review_fields}
+            seen = set()
+            for change in answer.corrections:
+                field = fields.get(change.field_id)
+                if (
+                    not field
+                    or field.id in seen
+                    or change.expected_level not in field.levels
+                    or not change.feedback.strip()
+                ):
+                    raise UserInputValidationError("Invalid case correction")
+                seen.add(field.id)
+        elif answer.corrections:
+            raise UserInputValidationError("Unexpected case corrections")
         option_ids = {option.id for option in question.options}
         if answer.option_id is not None and answer.option_id not in option_ids:
             raise UserInputValidationError(

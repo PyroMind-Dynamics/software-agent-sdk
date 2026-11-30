@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import Field, GetJsonSchemaHandler, model_validator
+from pydantic import Field, GetJsonSchemaHandler, field_validator, model_validator
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema
 
 from pyromind_runtime.domain.base import ContractModel
+from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.experiment_execution import DelegateExperimentTask
 from pyromind_runtime.domain.experiment_plans import ExperimentContext
 from pyromind_runtime.domain.reward_bundle import (
@@ -16,6 +17,61 @@ from pyromind_runtime.domain.reward_bundle import (
     StartRewardReview,
     TrainingMethod,
 )
+from pyromind_runtime.domain.storage_paths import to_storage_api_path
+
+
+class BaselineInputs(ContractModel):
+    """Generate predictions for a reviewed representative JSONL in Storage."""
+
+    source_path: str = Field(description="Original data supplied by the user")
+    dataset_path: str = Field(
+        description="Representative JSONL, with stable per-row IDs"
+    )
+    dataset_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    model_path: str = Field(
+        min_length=1,
+        description="Absolute Storage model path or a model registry identifier",
+    )
+    task_prompt: str = Field(min_length=1, max_length=32768)
+    dataset_mapping: JsonObject
+    max_tokens: int = Field(default=2048, ge=1, le=16384)
+    gpu_product: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Use the cluster default or specify an available GPU type.",
+    )
+
+    @field_validator("dataset_path", "source_path")
+    @classmethod
+    def storage_reference(cls, value: str) -> str:
+        return to_storage_api_path(value)
+
+
+class BaselineJob(ContractModel):
+    run_id: str
+    output_dir: str
+    status: Literal["preparing", "submitted", "completed", "failed"] = "preparing"
+    task_id: str | None = None
+    error: str | None = None
+
+
+class BaselineScore(BaselineJob):
+    reward_directory: str
+    reward_manifest_sha256: str
+
+
+class PreparationBaseline(BaselineJob):
+    purpose: Literal["training_plan", "evaluation_only"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    cluster: str
+    request: BaselineInputs
+    scoring: BaselineScore | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    predictions_sha256: str | None = None
+    sample_ids: tuple[str, ...] = ()
+    failed_samples: int = 0
 
 
 class WorkflowTaskDefinition(ContractModel):
@@ -40,6 +96,16 @@ class WorkflowNodeDefinition(ContractModel):
 class PreparationPolicy(ContractModel):
     allowed_roles: tuple[str, ...] = ()
     workflow_nodes: tuple[WorkflowNodeDefinition, ...] = Field(min_length=1)
+    baseline_required_for: tuple[str, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+    baseline_provides: tuple[str, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+
+    training_constraints: dict[TrainingMethod, tuple[str, ...]] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
 
     @model_validator(mode="after")
     def validate_catalog(self):
@@ -55,6 +121,15 @@ class PreparationPolicy(ContractModel):
         return self
 
 
+class CaseReviewReceipt(ContractModel):
+    request_id: str
+    baseline_run_id: str
+    batch_digest: str
+    candidate_digest: str | None = None
+    case_ids: tuple[str, ...]
+    previous_request_ids: tuple[str, ...] = ()
+
+
 class PreparationState(ContractModel):
     """Durable plan and review state."""
 
@@ -62,6 +137,9 @@ class PreparationState(ContractModel):
     phase: Literal["collecting", "planning", "ready", "active"] = "collecting"
     plan: ExperimentContext | None = None
     entry_task: DelegateExperimentTask | None = None
+    case_review: CaseReviewReceipt | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     review_pending: bool = False
     project_id: str | None = None
     training_method: TrainingMethod | None = Field(
@@ -70,12 +148,41 @@ class PreparationState(ContractModel):
     reward_review: RewardReview | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    baseline: PreparationBaseline | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    route_evidence: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     approved_reward: RewardBundle | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     reward_approval_id: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+
+    def planning_evidence(self) -> BaselineJob | None:
+        baseline = self.baseline
+        if (
+            self.plan
+            or self.project_id
+            or not baseline
+            or baseline.status != "completed"
+            or baseline.purpose == "evaluation_only"
+        ):
+            return None
+        if self.approved_reward:
+            score = baseline.scoring
+            if (
+                score
+                and score.status == "completed"
+                and score.reward_manifest_sha256 == self.approved_reward.manifest_digest
+            ):
+                return score
+            return None
+        if self.reward_review or baseline.purpose != "training_plan":
+            return None
+        return baseline
 
     def reward_for_plan(self) -> RewardBundle | None:
         if self.training_method != "rubric_rl":
@@ -110,6 +217,12 @@ class SetPreparationPlan(ContractModel):
     )
 
     training_method: TrainingMethod | None = None
+    baseline_run_id: str | None = None
+    route_evidence: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Observed metrics or case IDs supporting the selected route",
+    )
     reward_approval_id: str | None = Field(
         default=None,
         description="Runtime approval ID required for rubric_rl.",
@@ -140,10 +253,33 @@ class ProjectView(ContractModel):
     plan: ExperimentContext
     creation_command_id: str
     cluster: str | None = None
+    baseline: PreparationBaseline | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    route_evidence: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     reward_bundle: RewardBundle | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 
 
 PREPARATION_TOOLS = {"set_preparation_plan": SetPreparationPlan}
-PREPARATION_REVIEW_TOOLS = {START_REWARD_REVIEW: StartRewardReview}
+
+
+class ReviewRewardCases(ContractModel):
+    """Collect a verdict for each scored baseline prediction."""
+
+    candidate_directory: str | None = Field(
+        default=None,
+        description="For final review, bind the files in this candidate directory.",
+    )
+    judge_kind: Literal["code", "llm", "hybrid"] = "code"
+    batch_path: str = Field(pattern=r"^public_data/rubric_work/[a-zA-Z0-9_/-]+[.]json$")
+    batch_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+PREPARATION_REVIEW_TOOLS = {
+    START_REWARD_REVIEW: StartRewardReview,
+    "review_reward_cases": ReviewRewardCases,
+}

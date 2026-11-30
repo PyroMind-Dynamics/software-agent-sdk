@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
@@ -21,6 +22,11 @@ class PlanResource(ContractModel):
             "User Storage file path such as '/workspace/datasets/train.jsonl'; "
             "if unknown, use null and note it in unresolved."
         ),
+    )
+    model_registry_id: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Registry model ID (org/model), exclusive with storage_path.",
     )
     description: str = ""
 
@@ -44,6 +50,21 @@ class PlanResource(ContractModel):
         if value is None:
             return None
         return normalize_workspace_path(value, field="resource.storage_path")
+
+    @model_validator(mode="after")
+    def validate_reference(self) -> PlanResource:
+        if self.model_registry_id is not None and (
+            self.storage_path is not None
+            or not re.fullmatch(
+                r"[\w-][\w.-]*(?:/[\w-][\w.-]*)*", self.model_registry_id
+            )
+        ):
+            raise ValueError("Use one Storage path or a valid model_registry_id")
+        return self
+
+    @property
+    def reference(self) -> str | None:
+        return self.storage_path or self.model_registry_id
 
 
 class ExperimentStage(ContractModel):
@@ -76,7 +97,7 @@ class PlanInput(ContractModel):
         description=(
             "Reference an entry in plan.resources. Required for external inputs; "
             "use either resource_id or task_id, never both or neither. "
-            "For unknown resources, register a placeholder with storage_path=null "
+            "For unknown resources, leave both references null "
             "and record missing details in unresolved; a name alone is not valid."
         ),
     )

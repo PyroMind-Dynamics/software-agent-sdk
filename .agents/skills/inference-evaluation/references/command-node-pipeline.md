@@ -35,6 +35,26 @@ served_model_name 来自服务契约，默认 default，不从 checkpoint 路径
 `stage_evaluation` 不发 HTTP、不提交平台任务；返回的 `StagedEvaluation` 包含
 `name`、`dsl`、`workflow_path`、`frozen_files` 和 `requires_inference`。
 
+Prepare 的 prediction-only Init 复用同一入口。以下代码在本会话 terminal 的起始目录运行，`options_dict` 使用上表字段，配置文件路径相对此目录。记录 run_id 与 `staging.storage`，供提交回执和回调核验使用。
+
+```python
+from pathlib import Path
+from uuid import uuid4
+from pyromind_common.platform.evaluation import stage_evaluation
+from pyromind_common.platform.evaluation_core import EvaluationOptions
+from pyromind_common.platform.preparation import LocalFiles, StagingDirectory
+
+root = Path.cwd()
+run_id = uuid4()
+staging = StagingDirectory.mounted(root / "public_data" / "init" / str(run_id))
+staged = stage_evaluation(
+    EvaluationOptions.model_validate(options_dict),
+    files=LocalFiles(root), staging=staging, run_id=run_id,
+    runtime_dir=root / ".agents/skills/inference-evaluation/scripts",
+)
+print(staged.name, staged.workflow_path.relative_to(root), run_id, staging.storage)
+```
+
 将 `staging.local` 放在当前工作区内，把 `staged.workflow_path` 转为相对工作区路径后调用
 `validate_workflow_dsl(dsl_path=该相对路径, name=staged.name)`。
 SDK scope 校验成功时，Host 将实际图安全保存到

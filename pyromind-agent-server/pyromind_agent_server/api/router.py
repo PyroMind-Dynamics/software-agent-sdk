@@ -482,10 +482,15 @@ def create_product_router(
             raise _not_found(conversation_id) from exc
 
     @router.get("/{conversation_id}/pending-inputs/{request_id}/html")
-    async def read_input_html(conversation_id: str, request_id: str, request: Request):
+    async def read_input_html(
+        conversation_id: str,
+        request_id: str,
+        request: Request,
+        question_id: str | None = None,
+    ):
         try:
             html = await get_product_runtime(request).read_input_html(
-                conversation_id, request_id, context_for(request)
+                conversation_id, request_id, context_for(request), question_id
             )
             return JSONResponse(
                 {"html": html}, headers={"Cache-Control": "private, no-store"}

@@ -22,11 +22,13 @@ def load_reward(binding: dict, mount: Path = Path("/workspace")):
     if _digest(manifest_bytes) != binding["manifest_sha256"]:
         raise ValueError("frozen Reward manifest digest changed")
     manifest = json.loads(manifest_bytes)
-    if manifest.get("schema_version") != 1:
+    if manifest.get("schema_version") not in (1, 2):
         raise ValueError("unknown frozen Reward manifest schema")
     expected = {"reward.py", "rubric.json", "task_prompt.md"}
     if manifest["judge_kind"] != "code":
         expected.add("calibration.json")
+    if manifest["schema_version"] == 2:
+        expected.add("case_review.json")
     members = manifest["files"]
     if not expected <= members.keys() or members.keys() - expected - {
         "studio_entry.py"

@@ -16,7 +16,7 @@ SDK Key 不能被假定为校验 Cookie 的
 替代身份；只有本来就持有独立已鉴权 validator 的调用方才用 `prepare_evaluation` 包装。
 该路径不调用旧评测提交 Tool；worker 校验包摘要后调用 `reward.py`。
 
-- Init 基线用 `operation="inference"`。评测配置写 `mode: "agent_rubric"`、模型来源和生成设置，省略 `rubrics`。Dataset Mapping 对应真实的输入和稳定 case ID，可以省略 `reference_field`。推理使用冻结任务提示和输入消息。
+- Project 绑定了 Prepare 基线且已完成冻结重评时，直接读取 baseline.scoring.output_dir 下的 batch_result.json 和 steps/0/predictions.jsonl。核对逐条样本 ID、预测文件摘要、reward_manifest_sha256 和零新增生成请求，再执行计划中的入口任务。旧 Project 计划内的 Init 基线用 `operation="inference"`。评测配置写 `mode: "agent_rubric"`、模型来源和生成设置，省略 `rubrics`。Dataset Mapping 对应真实的输入和稳定 case ID，可以省略 `reference_field`。推理使用冻结任务提示和输入消息。
 - Eval 评测指定训练产物时，用 `operation="inference"` 加载该产物，在计划指定的数据集上按冻结 Reward 评分。对已有训练预测评分选模时用 `operation="score"`，提供源清单和预测文件摘要，省略 `scoring_spec_path`、`scoring_script_path`。选模只使用验证集。
 - 独立测试用 `operation="inference"`，传 `selection_run_id`。从已授权 Project 的版本、
   训练产物和选模报告取得证据，构造 `evaluation_core.ValidationSelection` 作为准备函数的

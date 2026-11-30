@@ -763,7 +763,37 @@ def test_preparation_exposes_only_review_state_and_catalog():
 
     policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
     assert policy is not None
-    assert set(type(policy).model_fields) == {"allowed_roles", "workflow_nodes"}
+    assert set(type(policy).model_fields) == {
+        "allowed_roles",
+        "workflow_nodes",
+        "baseline_required_for",
+        "baseline_provides",
+        "training_constraints",
+    }
+    assert set(policy.training_constraints) == {"sft"}
+    legacy = type(policy).model_validate(
+        policy.model_dump(exclude={"training_constraints"})
+    )
+    assert (
+        legacy.training_constraints == {}
+        and "training_constraints" not in legacy.model_dump()
+    )
+    from pyromind_agent_server.profiles import DEFAULT_PRODUCT_PROFILE
+
+    tools = {
+        "start_preparation_baseline",
+        "get_preparation_baseline",
+        "score_preparation_baseline",
+    }
+    assert ECHOMIND_PRODUCT_PROFILE.tool_allowlist is not None
+    assert ECHOMIND_PRODUCT_PROFILE.skill_allowlist is not None
+    assert tools.isdisjoint(ECHOMIND_PRODUCT_PROFILE.tool_allowlist)
+    assert "validate_workflow_dsl" in ECHOMIND_PRODUCT_PROFILE.tool_allowlist
+    assert {"avi-baseline-evaluation", "inference-evaluation"} <= set(
+        ECHOMIND_PRODUCT_PROFILE.skill_allowlist
+    )
+    assert tools.isdisjoint(DEFAULT_PRODUCT_PROFILE.tool_allowlist or ())
+    assert tools.isdisjoint(ECHOMIND_PRODUCT_PROFILE.development_tool_allowlist or ())
     for phase in ("collecting", "planning", "ready", "active"):
         state = PreparationState(phase=phase)
         view = PreparationView.from_state(state, policy)

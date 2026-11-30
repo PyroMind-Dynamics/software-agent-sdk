@@ -79,13 +79,16 @@ class Rubric(ContractModel):
 
 
 class CalibrationEvidence(ContractModel):
+    predictions_sha256: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
+    )
     case_id: str = Field(min_length=1, max_length=128)
     score: float = Field(ge=0, le=1)
     summary: str = Field(min_length=1, max_length=600)
 
 
 class RewardManifest(ContractModel):
-    schema_version: Literal[1] = 1
+    schema_version: Literal[1, 2] = 1
     judge_kind: JudgeKind
     requirements: str
     entries: tuple[str, ...] = REWARD_ENTRIES
@@ -107,6 +110,15 @@ class RewardBundle(ContractModel):
         directory = from_storage_api_path(self.snapshot.storage_ref)
         filename = "studio_entry.py" if self.verified_studio_entry else "reward.py"
         return f"{directory}/{filename}:studio_reward"
+
+    def approval_result(self) -> dict:
+        return {
+            "approval_id": self.approval_id,
+            "frozen_reward": {
+                "directory": self.snapshot.storage_ref,
+                "manifest_sha256": self.manifest_digest,
+            },
+        }
 
 
 class RewardReview(ContractModel):
@@ -153,6 +165,22 @@ def freeze_reward_files(
         raise ValueError(
             "reward.py must define studio_reward, parse_record and score_case"
         )
+    if "case_review.json" in files:
+        entry = next(
+            node
+            for node in script.body
+            if isinstance(node, ast.FunctionDef) and node.name == "studio_reward"
+        )
+        positional = entry.args.posonlyargs + entry.args.args
+        accepts_context = entry.args.kwarg is not None or any(
+            arg.arg in {"cases", "images"}
+            for arg in positional[1:] + entry.args.kwonlyargs
+        )
+        if not positional or positional[0].arg != "completions" or not accepts_context:
+            raise ValueError(
+                "studio_reward must accept completions as its first parameter "
+                "and cases, images, or **kwargs for rollout context"
+            )
     evidence_text = files.pop("calibration_review.json")
     evidence = TypeAdapter(
         tuple[CalibrationEvidence, ...],
@@ -176,6 +204,7 @@ def freeze_reward_files(
         }
     )
     manifest = RewardManifest(
+        schema_version=2 if "case_review.json" in files else 1,
         judge_kind=request.judge_kind,
         requirements=request.requirements,
         files={
@@ -194,6 +223,7 @@ def studio_entry_source(members: dict[str, str]) -> str:
     return f"""\
 import hashlib
 import json
+import math
 import types
 from pathlib import Path
 
@@ -222,17 +252,19 @@ _ENTRY_DIGEST = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 if _ENTRY_DIGEST != _DECLARED.get("studio_entry.py"):
     raise ValueError("frozen Studio Reward entry digest changed")
 _SCORE = _load()
-_REPORTED = False
 
 
 def studio_reward(completions, *args, **kwargs):
-    global _REPORTED
     scores = _SCORE(completions, *args, **kwargs)
     if not isinstance(scores, list) or len(scores) != len(completions):
         raise ValueError("studio_reward must return one score per completion")
-    if not _REPORTED:
+    if any(type(score) not in (int, float) or not math.isfinite(score)
+           or not 0 <= score <= 1 for score in scores):
+        raise ValueError("studio_reward must return finite scores in [0, 1]")
+    if scores:
         print("frozen_reward manifest_sha256=" + hashlib.sha256(_MANIFEST).hexdigest()
-              + " scored_batch=" + str(len(completions)), flush=True)
-        _REPORTED = True
+              + " scored_batch=" + str(len(completions))
+              + " reward_min=" + str(min(scores))
+              + " reward_max=" + str(max(scores)), flush=True)
     return scores
 """

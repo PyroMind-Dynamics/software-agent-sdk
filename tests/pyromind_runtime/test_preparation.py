@@ -147,6 +147,8 @@ def test_plan_submission_schema():
         "entry_task_id",
         "training_method",
         "reward_approval_id",
+        "baseline_run_id",
+        "route_evidence",
     }
     assert {"training_method", "reward_approval_id"}.isdisjoint(schema["required"])
     assert {"goal", "stages", "tasks"} <= set(

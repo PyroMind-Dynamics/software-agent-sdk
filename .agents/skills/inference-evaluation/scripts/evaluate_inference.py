@@ -30,6 +30,10 @@ _AGENT_RUBRIC_MODE = "agent_rubric"
 _MISSING = object()
 
 
+class NoUsablePredictions(RuntimeError):
+    """Generation completed and its failure report has already been persisted."""
+
+
 def _json_object(value: str, name: str) -> dict[str, Any]:
     try:
         parsed = json.loads(value or "{}")
@@ -714,11 +718,18 @@ def _evaluate_case(
         return _error_result(case_id, sample, reference, None, media, last_error)
     try:
         evaluation_latency = 0.0
-        evaluation = _validate_evaluation(
-            {"passed": False, "overall_score": 0, "rubric_results": []}
-            if generate_only
-            else _agent_rubric_evaluation(reference, prediction, evaluation_config)
-        )
+        if generate_only:
+            evaluation = {
+                "passed": None,
+                "overall_score": None,
+                "rubric_results": [],
+                "metrics": {},
+                "details": {},
+            }
+        else:
+            evaluation = _validate_evaluation(
+                _agent_rubric_evaluation(reference, prediction, evaluation_config)
+            )
     except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
         return _error_result(
             case_id,
@@ -1705,9 +1716,27 @@ def evaluate_inference(
         dataset_file = validation_file
     config = _json_object(dataset_config_json, "dataset config")
     evaluation = _json_object(evaluation_config_json, "evaluation config")
-    if evaluation.get("mode") != _AGENT_RUBRIC_MODE:
+    baseline = evaluation.get("mode") == "baseline_predictions"
+    generate_only = baseline or frozen_reward is not None
+    task_prompt = evaluation.get("task_prompt")
+    if baseline:
+        if evaluation.get("baseline_dataset_sha256") and evaluation[
+            "baseline_dataset_sha256"
+        ] != _file_digest(dataset_file):
+            raise ValueError(
+                "representative dataset fingerprint changed before inference"
+            )
+        if not isinstance(task_prompt, str) or not task_prompt.strip():
+            raise ValueError("baseline_predictions requires a task_prompt")
+        if (
+            evaluation.get("rubrics")
+            or frozen_reward is not None
+            or business_scoring is not None
+        ):
+            raise ValueError("baseline generation cannot execute a scorer")
+    elif evaluation.get("mode") != _AGENT_RUBRIC_MODE:
         raise ValueError("only agent_rubric evaluation is supported")
-    if frozen_reward is None:
+    if not generate_only:
         _configured_rubrics(evaluation)
     rows = _load_jsonl(dataset_file)
     if limit:
@@ -1732,6 +1761,17 @@ def evaluate_inference(
                 raise ValueError("final test must use the complete frozen test dataset")
         business_module, scoring_spec, task_prompt = load_reward(frozen_reward)
 
+        for identity, raw in zip(ids, rows, strict=True):
+            case = stable_case(
+                raw,
+                business_module,
+                {"source": "test" if test_source else "evaluation"},
+            )
+            if case["id"] != identity:
+                raise ValueError("dataset mapping and frozen Reward disagree on IDs")
+            business_cases[identity] = case
+    if generate_only:
+
         def builder(sample, dataset, model_name, mapping):
             request = _default_request(sample, dataset, model_name, mapping)
             request["messages"] = [
@@ -1743,18 +1783,9 @@ def evaluate_inference(
                 ),
             ]
             if len(request["messages"]) == 1:
-                raise ValueError("Reward generation requires user input")
+                raise ValueError("generation requires user input")
             return request
 
-        for identity, raw in zip(ids, rows, strict=True):
-            case = stable_case(
-                raw,
-                business_module,
-                {"source": "test" if test_source else "evaluation"},
-            )
-            if case["id"] != identity:
-                raise ValueError("dataset mapping and frozen Reward disagree on IDs")
-            business_cases[identity] = case
     if business_scoring is not None:
         import types
 
@@ -1783,7 +1814,7 @@ def evaluate_inference(
     media_digests = {}
     for row in rows:
         for value in _input_media(
-            _generation_input(row, config) if frozen_reward is not None else row, config
+            _generation_input(row, config) if generate_only else row, config
         ):
             if value.startswith(("http://", "https://")):
                 raise ValueError("evaluation media must be frozen Storage files")
@@ -1848,9 +1879,7 @@ def evaluate_inference(
         else {}
     )
     reused = {
-        key: completed[key]
-        if frozen_reward is not None
-        else _rescore(completed[key], evaluation)
+        key: completed[key] if generate_only else _rescore(completed[key], evaluation)
         for key in ids
         if _has_reusable_prediction(completed.get(key))
     }
@@ -1921,12 +1950,15 @@ def evaluate_inference(
                 timeout_seconds,
                 max_retries,
                 record_request,
-                **({"generate_only": True} if frozen_reward is not None else {}),
+                **({"generate_only": True} if generate_only else {}),
             )
             for index, row in pending
         ]
         for future in concurrent.futures.as_completed(futures):
             row = future.result()
+            if baseline:
+                row["passed"] = None
+                row["overall_score"] = None
             completed[row["id"]] = row
             for path in (checkpoint, output / "processed.jsonl"):
                 with path.open("a", encoding="utf-8") as stream:
@@ -1935,6 +1967,61 @@ def evaluate_inference(
                     os.fsync(stream.fileno())
             write_progress()
     results = [completed[key] for key in ids]
+    if baseline:
+        predictions = output / "predictions.jsonl"
+        _write_jsonl(predictions, results)
+        usable = sum(_has_reusable_prediction(row) for row in results)
+        storage_dir = str(output).removeprefix("/workspace")
+        source = {
+            "role": "baseline",
+            "step": 0,
+            "record_format": "inference_prediction",
+            "generation": manifest["generation"],
+            "path": f"{storage_dir}/predictions.jsonl",
+            "sha256": _file_digest(predictions),
+        }
+        _atomic_json(
+            output / "source_manifest.json",
+            {
+                "schema_version": 1,
+                "evaluations": [source],
+                "datasets": {
+                    "validation": {
+                        "path": str(dataset_file).removeprefix("/workspace"),
+                        "sha256": manifest["dataset_sha256"],
+                    }
+                },
+            },
+        )
+        summary = {
+            "run_id": run_id,
+            "status": "succeeded" if usable else "failed",
+            "scoring_status": "unscored",
+            "error": None
+            if usable
+            else "baseline generation produced no usable predictions",
+            "predictions_sha256": source["sha256"],
+            "metrics": {
+                "total": len(results),
+                "successful_predictions": usable,
+                "failed_predictions": len(results) - usable,
+                "current_request_count": current_requests,
+                "request_count": previous_requests + current_requests,
+                "reused_predictions": len(reused),
+            },
+            "artifacts": {
+                name: f"{storage_dir}/{name}"
+                for name in (
+                    "run_manifest.json",
+                    "predictions.jsonl",
+                    "source_manifest.json",
+                )
+            },
+        }
+        _atomic_json(output / "report.json", summary)
+        if not usable:
+            raise NoUsablePredictions(summary["error"])
+        return summary
     if business_module is not None:
         from evaluate_predictions import score
 
@@ -2155,6 +2242,8 @@ def main() -> None:
             ),
             **config.get("generation", {}),
         )
+    except NoUsablePredictions:
+        raise
     except Exception as exc:
         output.mkdir(parents=True, exist_ok=True)
         _atomic_json(

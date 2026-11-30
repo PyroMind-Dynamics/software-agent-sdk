@@ -149,6 +149,74 @@ def test_http_report_and_identical_resume(
     assert len((output / "processed.jsonl").read_text().splitlines()) == 1
 
 
+def test_baseline_keeps_unscored_predictions_and_resumes_without_generation(
+    evaluation_module, evaluation_inputs, inference_server
+):
+    endpoint, state = inference_server
+    evaluation_inputs.update(
+        endpoint=endpoint,
+        dataset_config_json=json.dumps({"messages_field": "messages"}),
+        evaluation_config_json=json.dumps(
+            {"mode": "baseline_predictions", "task_prompt": "read drawing"}
+        ),
+    )
+    Path(evaluation_inputs["dataset_path"]).write_text(
+        json.dumps(
+            {
+                "id": "a",
+                "messages": [
+                    {"role": "system", "content": "stale"},
+                    {"role": "user", "content": "describe"},
+                    {"role": "assistant", "content": "hidden GT"},
+                ],
+            }
+        )
+        + "\n"
+    )
+    result = evaluation_module.evaluate_inference(**evaluation_inputs)
+    assert state["requests"][0]["messages"] == [
+        {"role": "system", "content": "read drawing"},
+        {"role": "user", "content": "describe"},
+    ]
+    output = Path(evaluation_inputs["output_dir"])
+    record = json.loads((output / "predictions.jsonl").read_text())
+    assert (record["prediction"], record["passed"], record["overall_score"]) == (
+        "hello",
+        None,
+        None,
+    )
+    manifest = json.loads((output / "source_manifest.json").read_text())
+    assert manifest["evaluations"][0]["sha256"] == result["predictions_sha256"]
+    resumed = evaluation_module.evaluate_inference(**evaluation_inputs)
+    assert resumed["predictions_sha256"] == result["predictions_sha256"]
+    assert resumed["metrics"]["current_request_count"] == 0
+    assert len(state["requests"]) == 1
+
+
+def test_empty_baseline_is_a_generation_failure(
+    evaluation_module, evaluation_inputs, inference_server
+):
+    endpoint, state = inference_server
+    state["reply"] = ""
+    evaluation_inputs.update(
+        endpoint=endpoint,
+        evaluation_config_json=json.dumps(
+            {
+                "mode": "baseline_predictions",
+                "task_prompt": "inspect drawing",
+            }
+        ),
+    )
+    with pytest.raises(evaluation_module.NoUsablePredictions):
+        evaluation_module.evaluate_inference(**evaluation_inputs)
+    out = Path(evaluation_inputs["output_dir"])
+    report = json.loads((out / "report.json").read_text())
+    row = json.loads((out / "predictions.jsonl").read_text())
+    assert report["status"] == "failed" and report["scoring_status"] == "unscored"
+    assert report["metrics"]["successful_predictions"] == 0
+    assert row["error"] and row["overall_score"] is None
+
+
 def test_versioned_script_uses_separate_report_assets(
     evaluation_module, evaluation_inputs, inference_server, tmp_path, monkeypatch
 ):
@@ -2280,7 +2348,9 @@ assert.equal(parse('<think>unfinished').text, '<think>unfinished');
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("reviewed", [False, True])
 def test_frozen_reward_scores_match_studio_init_and_saved_eval(
+    reviewed,
     tmp_path,
     monkeypatch,
     evaluation_module,
@@ -2300,6 +2370,8 @@ def parse_record(row):
     return {"id": row["id"], "input": row["input"]}
 
 def score_case(case, response):
+    if response == "invalid numeric score":
+        return float("nan")
     return 0.75 if case["input"] in response else 0.25
 
 def studio_reward(completions, *, cases):
@@ -2311,6 +2383,11 @@ def studio_reward(completions, *, cases):
             candidate_directory="v1", judge_kind="code", requirements="Python"
         ),
         {
+            **(
+                {"case_review.json": '{"review":{"request_id":"r1"}}'}
+                if reviewed
+                else {}
+            ),
             "task_prompt.md": "Summarize only the supplied feedback.",
             "rubric.json": json.dumps(
                 {
@@ -2324,6 +2401,24 @@ def studio_reward(completions, *, cases):
             ),
         },
     )
+    if reviewed:
+        with pytest.raises(ValueError, match="accept completions"):
+            freeze_reward_files(
+                StartRewardReview(
+                    candidate_directory="legacy",
+                    judge_kind="code",
+                    requirements="Python",
+                ),
+                {
+                    "case_review.json": "{}",
+                    "task_prompt.md": files["task_prompt.md"],
+                    "rubric.json": files["rubric.json"],
+                    "reward.py": script.replace(
+                        "def studio_reward(completions, *, cases):",
+                        "def studio_reward(cases):",
+                    ),
+                },
+            )
     bundle = tmp_path / "bundle"
     bundle.mkdir()
     for name, content in files.items():
@@ -2346,9 +2441,16 @@ def studio_reward(completions, *, cases):
         for i, query in enumerate(inputs)
     ]
     studio = runpy.run_path(str(bundle / "studio_entry.py"))
+    assert studio["studio_reward"]([], cases=[]) == []
+    with pytest.raises(ValueError, match="finite scores"):
+        studio["studio_reward"](["invalid numeric score"], cases=cases[:1])
+    assert "scored_batch" not in capsys.readouterr().out
     train_scores = studio["studio_reward"](predictions, cases=cases)
     assert train_scores == [0.75, 0.25]
-    assert binding["manifest_sha256"] in capsys.readouterr().out
+    assert (
+        f"manifest_sha256={binding['manifest_sha256']} scored_batch=2"
+        in capsys.readouterr().out
+    )
 
     load = frozen_reward.load_reward
     monkeypatch.setattr(
@@ -2385,6 +2487,47 @@ def studio_reward(completions, *, cases):
         json.loads((out / "run_manifest.json").read_text())["reward_manifest_sha256"]
         == digest
     )
+
+    baseline_out = tmp_path / "prepare"
+    state["replies"] = predictions.copy()
+    summary = evaluation_module.evaluate_inference(
+        **{
+            **evaluation_inputs,
+            "output_dir": str(baseline_out),
+            "frozen_reward": None,
+            "evaluation_config_json": json.dumps(
+                {"mode": "baseline_predictions", "task_prompt": files["task_prompt.md"]}
+            ),
+        }
+    )
+    baseline_manifest = json.loads((baseline_out / "source_manifest.json").read_text())
+    baseline_manifest["evaluations"][0]["path"] = "/prepare/predictions.jsonl"
+    baseline_manifest["datasets"]["validation"]["path"] = "/" + source.name
+    baseline_manifest["render_reports"] = False
+    request_count = len(state["requests"])
+    scored = evaluate_predictions.evaluate_batch(
+        baseline_manifest,
+        {},
+        tmp_path / "unused.py",
+        tmp_path / "rescored",
+        str(uuid4()),
+        tmp_path,
+        frozen_reward=binding,
+    )
+    regraded = [
+        json.loads(line)
+        for line in (tmp_path / "rescored/steps/0/predictions.jsonl")
+        .read_text()
+        .splitlines()
+    ]
+    assert [row["prediction"] for row in regraded] == predictions
+    assert [row["overall_score"] for row in regraded] == train_scores
+    assert (
+        scored["steps"][0]["metrics"]["source_sha256"] == summary["predictions_sha256"]
+    )
+    assert scored["reward_manifest_sha256"] == digest
+    assert scored["steps"][0]["metrics"]["request_count"] == 0
+    assert len(state["requests"]) == request_count
 
     saved = tmp_path / "eval_step_1.jsonl"
     saved.write_text(
