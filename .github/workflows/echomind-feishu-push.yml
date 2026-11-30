@@ -18,7 +18,7 @@ jobs:
               env:
                   FEISHU_APP_ID: cli_ab87872156b85ce3
                   FEISHU_APP_SECRET: ${{ secrets.ECHOMIND_FEISHU_APP_SECRET }}
-                  FEISHU_RECIPIENT_EMAIL: ${{ secrets.ECHOMIND_FEISHU_RECIPIENT_EMAIL }}
+                  FEISHU_RECIPIENT_UNION_ID: ${{ secrets.ECHOMIND_FEISHU_RECIPIENT_UNION_ID }}
               run: |
                   import json
                   import os
@@ -42,9 +42,9 @@ jobs:
 
                   app_id = os.environ["FEISHU_APP_ID"]
                   secret = os.environ["FEISHU_APP_SECRET"]
-                  email = os.environ["FEISHU_RECIPIENT_EMAIL"]
-                  if not all((app_id, secret, email)):
-                      raise SystemExit("Configure ECHOMIND_FEISHU_APP_SECRET and ECHOMIND_FEISHU_RECIPIENT_EMAIL.")
+                  recipient = os.environ["FEISHU_RECIPIENT_UNION_ID"]
+                  if not all((app_id, secret, recipient)):
+                      raise SystemExit("Configure ECHOMIND_FEISHU_APP_SECRET and ECHOMIND_FEISHU_RECIPIENT_UNION_ID.")
 
                   event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
                   branch = event["ref"].removeprefix("refs/heads/")
@@ -72,8 +72,8 @@ jobs:
                       "app_id": app_id, "app_secret": secret,
                   })["tenant_access_token"]
                   run = f"{event['repository']['full_name']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-                  post("im/v1/messages?receive_id_type=email", {
-                      "receive_id": email, "msg_type": "interactive",
+                  post("im/v1/messages?receive_id_type=union_id", {
+                      "receive_id": recipient, "msg_type": "interactive",
                       "content": json.dumps(card, ensure_ascii=False),
                       "uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, run)),
                   }, token)
