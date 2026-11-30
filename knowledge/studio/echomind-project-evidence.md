@@ -1,13 +1,15 @@
 # EchoMind Project 执行记录与交付
 
-在 `public_data/workflowPLAN.json` 对应的计划任务上记录 `business_status`
+用 write/edit 工具更新当前会话工作目录下的相对路径 `public_data/workflowPLAN.json`。
+将项目启动消息中的 `project_id`、`conversation_id`、`plan_sequence` 写入 `runtime`，
+在 `runtime.tasks[任务 ID]` 中记录 `business_status`
 （pending、in_progress、blocked、completed 或 failed）、`decision` 和 `next_action`。
-`attempt` 从 1 开始。提交后填写真实的 `platform_task_id`。有回执但归属尚待确认时保留回执。
+`attempt` 从 1 开始。提交平台任务后填写真实的 `platform_task_id`。本地任务完成后同样写入完成状态和原始证据。有回执但归属尚待确认时保留回执。
 每个 `verified_outputs` 键使用计划声明的输出名，值为已核验的绝对 `/workspace/...` Storage 路径。
 
 Dataset 回放使用已审阅的准备、标注和导出脚本；核对实际训练 reader 能读取交付格式，
 多模态 SFT 还需检查 messages 字段与媒体顺序。Train 交付实际选定的 checkpoint 或
-合并模型，并把同一路径传给获批的 Eval。组装报告时复用已有评测预测。
+合并模型，并把同一路径传给获批的 Eval。将已有评测预测作为原始证据交给报告子 Agent。
 
 ## 计划声明的报告
 

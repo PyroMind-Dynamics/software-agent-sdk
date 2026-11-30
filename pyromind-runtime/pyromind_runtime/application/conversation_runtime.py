@@ -74,6 +74,7 @@ from pyromind_runtime.application.plan_execution import (
     model_evaluation_retry,
     next_approved_task,
     plan_delivery_source,
+    plan_evidence_instruction,
     plan_executions,
     platform_output_directories,
     platform_results_ready,
@@ -81,6 +82,7 @@ from pyromind_runtime.application.plan_execution import (
     recover_plan_delivery_rows,
     resolve_plan_output_paths,
     restore_saved_data_status,
+    shared_plan_tasks,
     with_plan_report,
     with_platform_states,
 )
@@ -1299,9 +1301,7 @@ class ConversationRuntime:
                     "The user created this Project. Write the accepted plan to "
                     "public_data/workflowPLAN.json. "
                     f"{action} within the approved scope. "
-                    "Record runtime status per plan task ID in workflowPLAN.json. "
-                    "Hand off verified non-report outputs and raw evidence_paths "
-                    "for the report agent. "
+                    f"{plan_evidence_instruction(project)}"
                     "Reuse existing submissions on recovery.\n"
                     + json.dumps(data, ensure_ascii=False),
                     origin_turn_id=latest_origin(snapshot),
@@ -2134,22 +2134,14 @@ class ConversationRuntime:
                     text = None
                 if not text and self._observation_storage_factory:
                     # Older Main Agents mirrored the ledger into shared Storage.
-                    # Accept it only when it explicitly identifies this project.
+                    # Project or conversation identity and the approved plan must agree.
                     try:
                         storage = self._observation_storage_factory(active.context)
                         mirror = await asyncio.to_thread(
                             storage.read, "/public_data/workflowPLAN.json"
                         )
-                        document = json.loads(mirror)
-                        metadata = document.get("runtime") or document
-                        if (
-                            metadata.get("project_id") == project.project_id
-                            and metadata.get("plan_sequence", project.plan_sequence)
-                            == project.plan_sequence
-                            and type(project.plan).model_validate(document["plan"])
-                            == project.plan
-                        ):
-                            rows = read_plan_tasks(mirror.decode(), project)
+                        rows = shared_plan_tasks(mirror, project)
+                        if rows:
                             text = mirror.decode()
                     except (
                         ValueError,
@@ -3320,8 +3312,8 @@ class ConversationRuntime:
             "project_continue",
             "Continue the already confirmed Project with this task only. "
             "Use its inputs and accepted scope. Check existing platform receipts "
-            "before submitting. Record verified non-report outputs and evidence_paths "
-            "in workflowPLAN.json for the report agent. "
+            "before submitting. "
+            f"{plan_evidence_instruction(project)}"
             "Pause if additional authorization is required.\n"
             + json.dumps(payload, ensure_ascii=False),
             origin_turn_id=snapshot.task_origins.get(start_id),

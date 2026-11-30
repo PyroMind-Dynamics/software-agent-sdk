@@ -462,8 +462,64 @@ def recover_plan_delivery_rows(
     return recovered
 
 
+def shared_plan_tasks(text: bytes, project: ProjectView) -> list:
+    """Accept a shared ledger only when its owner and full approved plan match."""
+    document = json.loads(text)
+    if not isinstance(document, dict):
+        return []
+    runtime = document.get("runtime")
+    if runtime is None:
+        runtime = {}
+    if not isinstance(runtime, dict):
+        return []
+    identified = False
+    for metadata in (document, runtime):
+        for key in ("project_id", "conversation_id", "plan_sequence"):
+            value = metadata.get(key)
+            if value is None:
+                continue
+            if value != getattr(project, key) or (
+                key == "plan_sequence" and type(value) is not int
+            ):
+                return []
+            identified |= key in {"project_id", "conversation_id"}
+    if (
+        not identified
+        or type(project.plan).model_validate(document["plan"]) != project.plan
+    ):
+        return []
+    if (
+        "tasks" in document
+        and "task_records" not in document
+        and isinstance(runtime.get("tasks"), dict)
+    ):
+        # This ledger has both an approved definition and a runtime record.
+        # A stale top-level tasks copy must not shadow either of them.
+        return _plan_task_rows({"plan": document["plan"], "runtime": runtime}, project)
+    return _plan_task_rows(document, project)
+
+
+def plan_evidence_instruction(project: ProjectView) -> str:
+    return (
+        f"Use the write/edit tool with the conversation-relative path {PLAN_PATH}. "
+        "Never put the ledger in the shared /workspace/public_data directory. "
+        f"Set runtime.project_id={project.project_id}, "
+        f"runtime.conversation_id={project.conversation_id} and "
+        f"runtime.plan_sequence={project.plan_sequence}. "
+        "Record each completed task by its approved ID in runtime.tasks, including "
+        "business_status, attempt, verified non-report outputs and raw evidence_paths. "
+        "Do this for local tasks as well as platform submissions. "
+        "The corresponding report Subagent generates and analyzes every stage report. "
+        "Leave the report output to that Subagent and wait for the registered receipt "
+        "before telling the user a report was delivered. "
+    )
+
+
 def read_plan_tasks(text: str, project: ProjectView | None = None) -> list:
-    plan = json.loads(text)
+    return _plan_task_rows(json.loads(text), project)
+
+
+def _plan_task_rows(plan: object, project: ProjectView | None) -> list:
     if not isinstance(plan, dict):
         raise ValueError("workflow plan requires a tasks array")
     definition = (

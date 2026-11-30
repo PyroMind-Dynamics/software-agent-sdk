@@ -1575,10 +1575,11 @@ def test_completed_plan_outputs_register_once_and_recover(
         ("eval", "evaluation_analysis"),
     ],
 )
-@pytest.mark.parametrize("platform", [False, True])
+@pytest.mark.parametrize("source", ["workspace", "shared", "platform"])
 async def test_stage_agent_delivers_from_raw_evidence(
-    stage, role, platform, preparation_setup, tmp_path, monkeypatch
+    stage, role, source, preparation_setup, tmp_path, monkeypatch
 ):
+    platform = source == "platform"
     preparation, owner, _ = preparation_setup
     scope = owner.conversation_id
     context = RequestContext(
@@ -1714,6 +1715,47 @@ async def test_stage_agent_delivers_from_raw_evidence(
             )
         )
         active, store = runtime._active[scope], runtime._store(scope)
+        if source == "shared":
+            path.unlink()
+            mirror = {
+                "plan": project.plan.model_dump(mode="json"),
+                "tasks": [
+                    {"id": "work", "stage_id": "s", "business_status": "pending"}
+                ],
+                "runtime": {
+                    "project_id": None,
+                    "conversation_id": scope,
+                    "tasks": {
+                        "work": {
+                            "business_status": "completed",
+                            "attempt": 1,
+                            "evidence_paths": ["/workspace/raw/result.json"],
+                        }
+                    },
+                },
+            }
+
+            def write_mirror():
+                write("/public_data/workflowPLAN.json", json.dumps(mirror).encode())
+
+            for key, value in [
+                ("conversation_id", "other"),
+                ("project_id", "other"),
+                ("plan_sequence", project.plan_sequence + 1),
+            ]:
+                metadata = mirror["runtime"]
+                original = metadata.get(key)
+                metadata[key] = value
+                write_mirror()
+                await runtime._capture_plan_progress(active, store)
+                assert not runtime._stage_analysis_workers
+                metadata[key] = original
+            mirror["plan"]["goal"] = "different plan"
+            write_mirror()
+            await runtime._capture_plan_progress(active, store)
+            assert not runtime._stage_analysis_workers
+            mirror["plan"]["goal"] = project.plan.goal
+            write_mirror()
         if platform:
             # The callback may arrive before the Main Agent writes its first task row.
             path.write_text('{"tasks":[]}')
