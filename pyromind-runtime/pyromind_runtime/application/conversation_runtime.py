@@ -67,6 +67,7 @@ from pyromind_runtime.application.plan_artifact_delivery import (
 )
 from pyromind_runtime.application.plan_execution import (
     PLAN_PATH,
+    accepts_pending_retry,
     completed_callback_task,
     completed_plan_write,
     delivery_rows,
@@ -1457,6 +1458,22 @@ class ConversationRuntime:
             default=None,
         )
 
+    @staticmethod
+    def _continuation_id(project: ProjectView, task_id: str, attempt: int) -> str:
+        # Keep first-attempt IDs stable for persisted queues and histories.
+        prefix = "project-continue:" if attempt == 1 else f"project-continue:{attempt}:"
+        return f"{prefix}{project.project_id}:{task_id}"
+
+    def _continuation_task(
+        self, project: ProjectView, snapshot: ConversationSnapshot, command: str
+    ) -> str | None:
+        for task in project.plan.tasks:
+            run = self._plan_attempt(snapshot, project, task.id)
+            attempt = (run.plan_attempt or 1) if run else 1
+            if command == self._continuation_id(project, task.id, attempt):
+                return task.id
+        return None
+
     def _submission_prerequisites(
         self,
         snapshot: ConversationSnapshot,
@@ -1596,9 +1613,6 @@ class ConversationRuntime:
                 )
                 if project is None:
                     return
-                prefix = f"project-continue:{project.project_id}:"
-                if not task_id.startswith(prefix):
-                    return
                 async with active.plan_projection_lock:
                     current = store.load_snapshot()
                     if (
@@ -1607,9 +1621,13 @@ class ConversationRuntime:
                         or current.pending_permissions
                     ):
                         return
-                    attempt = self._ensure_plan_attempt(
-                        store, project, task_id.removeprefix(prefix)
-                    )
+                    plan_task = self._continuation_task(project, current, task_id)
+                    if plan_task is None:
+                        self._mark_task_dispatched(
+                            store, snapshot.conversation_id, task_id
+                        )
+                        continue
+                    attempt = self._ensure_plan_attempt(store, project, plan_task)
                 if attempt is None:
                     return
                 # A running Main turn may have picked this step up after it was
@@ -2249,6 +2267,16 @@ class ConversationRuntime:
                     is not None,
                 ):
                     previous = previous_runs.get(run.run_id)
+                    if (
+                        run.state == "queued"
+                        and (run.plan_attempt or 1) > 1
+                        and not previous
+                    ):
+                        prior = self._plan_attempt(snapshot, project, run.task_id)
+                        if prior and accepts_pending_retry(prior, run, external):
+                            self._record_execution(store, run)
+                        # A pending retry has no submitted outputs of its own.
+                        continue
                     task = plan_tasks[run.task_id]
                     if (
                         task.kind == "analysis"
@@ -3174,7 +3202,9 @@ class ConversationRuntime:
                 )
                 self._schedule_stage_analysis_recheck(scope, active, store)
                 continue
-            command = f"project-continue:{project.project_id}:{task.id}"
+            run = self._plan_attempt(snapshot, project, task.id)
+            attempt = (run.plan_attempt or 1) if run else 1
+            command = self._continuation_id(project, task.id, attempt)
             if any(
                 t.task_id == command for t in (snapshot.task_runs or {}).values()
             ) or any(
@@ -3189,7 +3219,9 @@ class ConversationRuntime:
                 "Execute the approved task with its verified inputs. "
                 "Check existing receipts before submitting. "
                 "Record outputs and evidence for the report agent. "
-                "Continue independently of report delivery.\n"
+                f"Execute attempt {attempt}. "
+                "Continue independently of report delivery. "
+                f"{plan_evidence_instruction(project)}\n"
                 + json.dumps(
                     {"task": task.model_dump(mode="json"), "inputs": inputs},
                     ensure_ascii=False,
@@ -3231,7 +3263,6 @@ class ConversationRuntime:
         if project is None:
             return
         start_id = f"project-start:{project.project_id}"
-        prefix = f"project-continue:{project.project_id}:"
         completed_platform_id = None
         if delivery is not None:
             current = self._plan_attempt(snapshot, project, delivery.task_id)
@@ -3248,8 +3279,10 @@ class ConversationRuntime:
                 await self.get_preparation(conversation_id, active.context)
             ).entry_task
             completed_task_id = entry.request_id if entry else ""
-        elif task_id and task_id.startswith(prefix):
-            completed_task_id = task_id.removeprefix(prefix)
+        elif task_id and task_id.startswith("project-continue:"):
+            completed_task_id = self._continuation_task(project, snapshot, task_id)
+            if completed_task_id is None:
+                return
         elif task_id:
             callback_task = completed_callback_task(
                 snapshot, task_id, project.project_id
@@ -3303,7 +3336,9 @@ class ConversationRuntime:
                 )
                 self._schedule_stage_analysis_recheck(conversation_id, active, store)
             return
-        next_id = prefix + task.id
+        next_id = self._continuation_id(
+            project, task.id, (existing.plan_attempt or 1) if existing else 1
+        )
         payload = {"task": task.model_dump(mode="json"), "inputs": inputs}
         self._queue_task(
             store,
@@ -3511,6 +3546,19 @@ class ConversationRuntime:
             "error_summary": error_summary,
             "artifact_ids": await asyncio.to_thread(references),
         }
+        if (
+            status in {"failed", "stopped", "terminated"}
+            and task.correlation
+            and task.correlation.execution
+        ):
+            facts["retry_instruction"] = (
+                "When a retry is chosen, use write/edit on the conversation-relative "
+                "public_data/workflowPLAN.json. Record the next attempt as pending, "
+                "clear previous platform IDs and outputs, and keep the chosen "
+                "configuration and verified DSL path in next_action. End this turn "
+                "so the scheduler can dispatch the retry with its own SDK context. "
+                "Never reuse a failed attempt's out_id."
+            )
         return ExternalTaskNotification(
             task_id=task.task_id,
             kind=task.kind,

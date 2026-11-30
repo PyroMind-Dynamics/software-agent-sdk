@@ -712,6 +712,21 @@ def completed_callback_task(
     return matches[0] if len(matches) == 1 else None
 
 
+def accepts_pending_retry(
+    previous: ExperimentExecutionView,
+    candidate: ExperimentExecutionView,
+    statuses: dict[str, str],
+) -> bool:
+    if candidate.plan_attempt != (previous.plan_attempt or 1) + 1:
+        return False
+    jobs = _platform_task_ids(previous)
+    if not jobs:
+        return previous.state in {"failed", "cancelled"}
+    failed = {"failed", "stopped", "terminated", "cancelled"}
+    outcomes = {statuses.get(job) for job in jobs}
+    return outcomes <= failed | {"succeeded"} and bool(outcomes & failed)
+
+
 def independent_plan_steps(
     project: ProjectView, snapshot: ConversationSnapshot, rows: list
 ) -> Iterator[tuple[ExperimentTask, dict[str, str], ExperimentExecutionView | None]]:
@@ -754,7 +769,9 @@ def independent_plan_steps(
             ):
                 continue
         else:
-            eligible = main_open and bool(completed_main)
+            eligible = main_open and (
+                bool(completed_main) or bool(run and (run.plan_attempt or 1) > 1)
+            )
             main_open = False
             if not eligible:
                 continue

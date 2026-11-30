@@ -1105,3 +1105,114 @@ def test_chat_handoff_uses_only_completed_public_preparation_answers():
         {"question": "Remember Cedar", "answer": "Cedar"}
     ]
     assert completed_chat_turns(snapshot, "new", preparation=True, budget=1) == []
+
+
+async def test_pending_retry_survives_reprojection_and_dispatches_its_own_attempt(
+    tmp_path,
+    preparation_setup,
+    monkeypatch,
+):
+    from unittest.mock import AsyncMock
+
+    from pyromind_runtime.domain.preparation import PreparationPolicy
+
+    preparations, owner, _ = preparation_setup
+    cid = owner.conversation_id
+    context = RequestContext(user_id=owner.user_id, profile_id=owner.profile_id)
+    project = ProjectView(
+        project_id="p",
+        conversation_id=cid,
+        plan_sequence=1,
+        creation_command_id="create",
+        plan=plan_request().plan,
+    )
+    adapter = FakeAdapter()
+    runtime = ConversationRuntime(tmp_path, adapter, preparation_store=preparations)
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    monkeypatch.setattr(runtime, "_schedule_notification_retry", lambda *_: None)
+    try:
+        await runtime.create_conversation(
+            SessionSpec(
+                conversation_id=cid,
+                user_id=owner.user_id,
+                profile_id=owner.profile_id,
+                workspace_root=str(tmp_path / cid),
+                preparation_policy=PreparationPolicy.model_validate(
+                    {"workflow_nodes": [{"id": "stage", "name": "stage"}]}
+                ),
+            ),
+            context,
+        )
+        active = runtime._active[cid]
+        store = runtime._store(cid)
+        row = {
+            "id": "data",
+            "stage_id": "stage",
+            "attempt": 1,
+            "business_status": "failed",
+        }
+        (first,) = plan_executions(project, [row])
+        old = first.model_copy(
+            update={"platform_task_id": "old-job", "state": "preparing"}
+        )
+        runtime._record_execution(store, old)
+        store.append(
+            ProductEvent(
+                conversation_id=cid,
+                type="external_task.submitted",
+                payload={
+                    "task_id": "old-job",
+                    "kind": "workflow_run",
+                    "status": "running",
+                    "submitted_at": "2026-11-30T00:00:00Z",
+                    "updated_at": "2026-11-30T00:00:01Z",
+                },
+            )
+        )
+        plan = tmp_path / cid / PLAN_PATH
+        plan.parent.mkdir(parents=True, exist_ok=True)
+
+        def request_retry(attempt: int) -> None:
+            pending = {**row, "attempt": attempt, "business_status": "pending"}
+            plan.write_text(json.dumps({"tasks": [pending]}))
+
+        request_retry(2)
+        await runtime._capture_plan_progress(active, store)
+        assert runtime._plan_attempt(store.load_snapshot(), project, "data") == old
+        store.append(
+            ProductEvent(
+                conversation_id=cid,
+                type="external_task.completed",
+                payload={
+                    "task_id": "old-job",
+                    "kind": "workflow_run",
+                    "status": "failed",
+                },
+            )
+        )
+        request_retry(3)
+        await runtime._capture_plan_progress(active, store)
+        assert runtime._plan_attempt(store.load_snapshot(), project, "data") == old
+        request_retry(2)
+        for _ in range(2):
+            rows = await runtime._capture_plan_progress(active, store)
+            assert rows
+            runtime._advance_independent_steps(active, store, project, rows)
+        snapshot = store.load_snapshot()
+        assert snapshot.experiment_executions
+        assert [
+            (r.plan_attempt, r.platform_task_id) for r in snapshot.experiment_executions
+        ] == [(1, "old-job"), (2, None)]
+        assert [q["task_id"] for q in snapshot.experiment_queue or ()] == [
+            "project-continue:2:p:data"
+        ]
+        await runtime._dispatch_queued_tasks(active, store)
+        notification = adapter.external_task_notifications[-1][1]
+        assert notification.correlation and notification.correlation.execution
+        assert notification.correlation.execution.task_id == "data"
+        assert notification.correlation.execution.attempt == 2
+        await runtime._capture_plan_progress(active, store)
+        latest = runtime._plan_attempt(store.load_snapshot(), project, "data")
+        assert latest and latest.plan_attempt == 2
+    finally:
+        await runtime.close()
