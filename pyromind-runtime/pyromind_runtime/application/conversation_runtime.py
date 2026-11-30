@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from pyromind_runtime.application.echomind_chat import EchoMindChat
 from pyromind_runtime.application.echomind_notices import (
@@ -106,6 +106,7 @@ from pyromind_runtime.application.reward_workflows import (
 from pyromind_runtime.application.sdk_execution_metadata import (
     IndependentReplayNeedsStudio,
     bind_sdk_execution_metadata,
+    verified_dataset_retries,
     verified_sdk_inference_paths,
 )
 from pyromind_runtime.application.sdk_workflow_archive import (
@@ -253,6 +254,7 @@ from pyromind_runtime.infrastructure.file_product_store import (
     FileProductStore,
     ProductStoreError,
 )
+from pyromind_runtime.ports.development_lineage import DevelopmentLineage
 from pyromind_runtime.ports.experiment_index import ExperimentIndex
 from pyromind_runtime.ports.experiment_plans import (
     ExperimentPlanProjectBinder,
@@ -276,6 +278,10 @@ from pyromind_runtime.ports.harness import (
     SessionModelReader,
     SessionSpec,
     WorkflowStorageProvider,
+)
+from pyromind_runtime.ports.lineage_storage import (
+    LineageWorkspaceProvider,
+    LineageWriter,
 )
 from pyromind_runtime.ports.observability import ExecutionObserver
 from pyromind_runtime.ports.preparation import PreparationStore, ResourceMediaReader
@@ -380,6 +386,7 @@ class ConversationRuntime:
         *,
         default_harness_id: str = "pi",
         project_flywheel: ProjectFlywheel | None = None,
+        development_lineage: DevelopmentLineage | None = None,
         graph_repair_submitter: GraphRepairSubmitter | None = None,
         external_task_query: ExternalTaskQueryPort | None = None,
         accepted_workflow_reader: AcceptedWorkflowReader | None = None,
@@ -414,6 +421,7 @@ class ConversationRuntime:
         if default_harness_id not in self.adapters:
             raise ValueError(f"default harness is not registered: {default_harness_id}")
         self.default_harness_id = default_harness_id
+        self._development_lineage = development_lineage
         self._preparations = (
             Preparations(preparation_store) if preparation_store else None
         )
@@ -2018,6 +2026,14 @@ class ConversationRuntime:
         )
         self._publish(event)
 
+        if self._development_lineage is not None:
+            try:
+                self._development_lineage.stage(
+                    store.owner_id(), snapshot.conversation_id, run, event.seq
+                )
+            except Exception as exc:
+                logger.warning("Stage archive pending (%s)", type(exc).__name__)
+
     async def _capture_plan_progress(
         self,
         active: _ActiveConversation,
@@ -2108,6 +2124,9 @@ class ConversationRuntime:
                     if required
                     else {}
                 )
+                retries = await asyncio.to_thread(
+                    verified_dataset_retries, store, snapshot, project
+                )
                 for run in plan_executions(
                     project,
                     rows,
@@ -2172,15 +2191,17 @@ class ConversationRuntime:
                                         "waiting_reason": str(exc),
                                     }
                                 )
+                    dataset_retry = retries.get(run.run_id)
                     source = plan_delivery_source(
                         run,
                         sdk_receipts if run.task_id in required else None,
                         task=plan_tasks[run.task_id],
                         statuses=external,
+                        dataset_retry=dataset_retry,
                     )
                     if source.platform_task_id != run.platform_task_id:
-                        run = run.model_copy(
-                            update={"platform_task_id": source.platform_task_id}
+                        run = source.model_copy(
+                            update={"platform_task_ids": run.platform_task_ids}
                         )
                     attempt = run.run_id.rsplit(":", 1)[-1]
                     if (
@@ -2239,6 +2260,9 @@ class ConversationRuntime:
                                     row,
                                     previous,
                                     platform_task_ids=source.platform_task_ids,
+                                    failed_output_dirs=dataset_retry.failed_output_dirs
+                                    if dataset_retry
+                                    else (),
                                     retry=retry_delivery_stage is not None
                                     and run.stage_id == retry_delivery_stage,
                                 )
@@ -2294,6 +2318,7 @@ class ConversationRuntime:
         *,
         retry: bool,
         platform_task_ids: tuple[str, ...] | None = None,
+        failed_output_dirs: tuple[str, ...] = (),
     ) -> ExperimentExecutionView:
         context = active.context
         has_storage_credentials = bool(context.cookie or context.authorization)
@@ -2336,7 +2361,14 @@ class ConversationRuntime:
             )
             worker = asyncio.create_task(
                 self._register_plan_delivery(
-                    active, store, task, delivery, row, context, job_id
+                    active,
+                    store,
+                    task,
+                    delivery,
+                    row,
+                    context,
+                    job_id,
+                    failed_output_dirs,
                 )
             )
             self._stage_analysis_workers[job_id] = worker
@@ -2354,6 +2386,7 @@ class ConversationRuntime:
         row: dict,
         context: RequestContext,
         job_id: str,
+        failed_output_dirs: tuple[str, ...] = (),
     ) -> None:
         versions = self.versions
         factory = self._observation_storage_factory
@@ -2381,6 +2414,7 @@ class ConversationRuntime:
                             platform_output_dirs=platform_output_directories(
                                 run, store.load_snapshot().external_tasks
                             ),
+                            failed_output_dirs=failed_output_dirs,
                         )
                     except InvalidPlanDelivery as exc:
                         error_code = exc.code
@@ -3218,6 +3252,10 @@ class ConversationRuntime:
                 if task.id in required and len(run.platform_task_ids) > 1
                 else None
             )
+            retries = await asyncio.to_thread(
+                verified_dataset_retries, store, snapshot, project
+            )
+            dataset_retry = retries.get(run.run_id)
             if request.validate_only:
                 run = await self._resolve_evaluation_delivery_retry(
                     active, project, task, run, snapshot, sdk_receipts
@@ -3226,6 +3264,7 @@ class ConversationRuntime:
                     run,
                     sdk_receipts,
                     task=task,
+                    dataset_retry=dataset_retry,
                     statuses={
                         item.task_id: item.status for item in snapshot.external_tasks
                     },
@@ -3244,6 +3283,9 @@ class ConversationRuntime:
                             source, snapshot.external_tasks
                         ),
                         require_schema_version=True,
+                        failed_output_dirs=dataset_retry.failed_output_dirs
+                        if dataset_retry
+                        else (),
                     )
                 except InvalidPlanDelivery as exc:
                     return {
@@ -3312,14 +3354,20 @@ class ConversationRuntime:
                 statuses = {
                     item.task_id: item.status for item in snapshot.external_tasks
                 }
+                source = plan_delivery_source(
+                    run,
+                    sdk_receipts,
+                    task=task,
+                    statuses=statuses,
+                    dataset_retry=dataset_retry,
+                )
+                if source.platform_task_id != run.platform_task_id:
+                    run = source.model_copy(
+                        update={"platform_task_ids": run.platform_task_ids}
+                    )
                 if (
                     run.state in {"failed", "cancelled", "needs_input"}
-                    or not platform_results_ready(
-                        plan_delivery_source(
-                            run, sdk_receipts, task=task, statuses=statuses
-                        ),
-                        statuses,
-                    )
+                    or not platform_results_ready(source, statuses)
                     or (task.id in required and not run.platform_task_id)
                 ):
                     raise ValueError("the task attempt is not ready for delivery")
@@ -5139,8 +5187,15 @@ class ConversationRuntime:
             if required
             else {}
         )
+        retries = await asyncio.to_thread(
+            verified_dataset_retries, store, snapshot, project
+        )
         return with_platform_states(
-            snapshot, required, pipelines.values(), sdk_receipts=sdk_receipts
+            snapshot,
+            required,
+            pipelines.values(),
+            sdk_receipts=sdk_receipts,
+            dataset_retries=retries,
         )
 
     async def _load_saved_snapshot(
@@ -5492,6 +5547,31 @@ class ConversationRuntime:
         adapter = self.adapters.get(store.harness_id())
         if isinstance(adapter, WorkflowStorageProvider):
             return adapter.recorded_workflow_storage(conversation_id)
+        return None
+
+    def recorded_lineage_storage(
+        self, conversation_id: str, context: RequestContext, project_id: str
+    ) -> LineageWriter | None:
+        store = self._store(conversation_id)
+        if not store.metadata_path.is_file():
+            return None
+        owner = store.plan_owner()
+        if owner.user_id != context.user_id:
+            raise PermissionError("Conversation belongs to another archive owner")
+        if (
+            owner.conversation_id != conversation_id
+            or owner.profile_id != context.profile_id
+            or not context.x_cluster
+            or store.load_x_cluster() != context.x_cluster
+            or self._preparations is None
+        ):
+            return None
+        bound = self._preparations.store.project(owner)
+        if bound is None or UUID(bound.project_id) != UUID(project_id):
+            return None
+        adapter = self.adapters.get(store.harness_id())
+        if isinstance(adapter, LineageWorkspaceProvider):
+            return adapter.recorded_lineage_writer(conversation_id, project_id)
         return None
 
     async def dataset_replay_reader(
@@ -8131,7 +8211,24 @@ class ConversationRuntime:
     def _store(self, conversation_id: str) -> FileProductStore:
         if not conversation_id or "/" in conversation_id or "\\" in conversation_id:
             raise ValueError("unsafe conversation id")
-        return FileProductStore(self.conversation_root / conversation_id)
+        return FileProductStore(
+            self.conversation_root / conversation_id,
+            on_workflow_receipt=self._workflow_evidence
+            if self._development_lineage is not None
+            else None,
+        )
+
+    def _workflow_evidence(
+        self, store: FileProductStore, receipt: WorkflowExecutionRequest
+    ) -> None:
+        if self._development_lineage is None:
+            return
+        try:
+            self._development_lineage.workflow(
+                store.owner_id(), store.load_snapshot(), receipt
+            )
+        except Exception as exc:
+            logger.warning("Workflow archive pending (%s)", type(exc).__name__)
 
     def _adapter(self, harness_id: str) -> HarnessAdapter:
         try:

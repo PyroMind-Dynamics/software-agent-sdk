@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import shlex
 from copy import deepcopy
+from datetime import datetime
 from http.cookies import SimpleCookie
 from pathlib import PurePosixPath
 
@@ -19,18 +20,25 @@ from pyromind_runtime.application.model_evaluation_plan import (
     sdk_inference_paths,
     validate_evaluation_inputs,
 )
-from pyromind_runtime.application.plan_execution import recover_plan_delivery_rows
+from pyromind_runtime.application.plan_execution import (
+    DatasetRetrySource,
+    recover_plan_delivery_rows,
+)
 from pyromind_runtime.application.versions import Versions
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.sft_reader import archived_sft_input
+from pyromind_runtime.domain.snapshot import ConversationSnapshot, ExternalTaskState
 from pyromind_runtime.domain.storage_paths import (
     from_storage_api_path,
     to_storage_api_path,
 )
-from pyromind_runtime.domain.task_correlation import TaskCorrelation
+from pyromind_runtime.domain.task_correlation import (
+    ProjectTaskReference,
+    TaskCorrelation,
+)
 from pyromind_runtime.domain.versions import (
     RunSource,
     fingerprint,
@@ -509,6 +517,114 @@ def _bind_sdk_metadata(
         reuse_duplicate=True,
     )
     return saved, output_dir
+
+
+def _dataset_recipe_for_attempt(
+    task: ExternalTaskState,
+    receipt: WorkflowExecutionRequest | None,
+    store: FileProductStore,
+    project: ProjectView,
+    attempt: ProjectTaskReference,
+) -> DatasetRecipeReceipt | None:
+    corr = task.correlation
+    if (
+        not receipt
+        or not receipt.dataset_recipe
+        or receipt.dataset_recipe.replay_of_task_id
+        or receipt.request_id != "sdk:" + task.task_id
+        or receipt.task_id != task.task_id
+        or receipt.status != "submitted"
+        or receipt.summary.get("metadata_source") != "studio_task"
+        or receipt.conversation_id != project.conversation_id
+        or task.kind != "data_preparation"
+        or task.graph_run_id
+        or not corr
+        or receipt.correlation != corr
+        or corr.execution != attempt
+        or corr.type != "main"
+        or corr.conversation_id != project.conversation_id
+        or corr.task_kind != "data_preparation"
+        or (project.cluster and corr.cluster != project.cluster)
+        or not store.verify_task_correlation(corr)
+    ):
+        return None
+    return receipt.dataset_recipe
+
+
+def verified_dataset_retries(
+    store: FileProductStore, snapshot: ConversationSnapshot, project: ProjectView
+) -> dict[str, DatasetRetrySource]:
+    """Select a successful rerun of the same Dataset input and signed plan attempt."""
+    tasks = {item.task_id: item for item in snapshot.external_tasks}
+    requests = None
+    selected = {}
+    for run in snapshot.experiment_executions or ():
+        ids = run.platform_task_ids
+        if (
+            run.role_id != "main"
+            or run.project_id != project.project_id
+            or run.plan_sequence != project.plan_sequence
+            or not run.plan_attempt
+            or (run.stage_snapshot or {}).get("kind") != "dataset"
+            or len(ids) < 2
+            or run.platform_task_id not in ids
+            or project.conversation_id != snapshot.conversation_id
+            or any(i not in tasks for i in ids)
+        ):
+            continue
+        winners = [i for i in ids if tasks[i].status == "succeeded"]
+        failed = [
+            i for i in ids if tasks[i].status in {"failed", "stopped", "terminated"}
+        ]
+        if len(winners) != 1 or len(failed) != len(ids) - 1:
+            continue
+        winner = winners[0]
+        try:
+            start = datetime.fromisoformat(tasks[winner].submitted_at)
+            if any(datetime.fromisoformat(tasks[i].updated_at) > start for i in failed):
+                continue
+        except (TypeError, ValueError):
+            continue
+        attempt = ProjectTaskReference(
+            project_id=run.project_id,
+            task_id=run.task_id,
+            plan_sequence=project.plan_sequence,
+            attempt=run.plan_attempt,
+        )
+        if requests is None:
+            requests = store.load_workflow_execution_requests()
+        recipes = {
+            i: recipe
+            for i in ids
+            if (
+                recipe := _dataset_recipe_for_attempt(
+                    tasks[i], requests.get("sdk:" + i), store, project, attempt
+                )
+            )
+            is not None
+        }
+        if (
+            recipes.keys() != set(ids)
+            or len({r.source_path for r in recipes.values()}) != 1
+        ):
+            continue
+        try:
+            dirs = tuple(
+                to_storage_api_path(recipes[i].output_directory) for i in failed
+            )
+            success_dir = PurePosixPath(
+                to_storage_api_path(recipes[winner].output_directory)
+            )
+        except ValueError:
+            continue
+        if any(
+            success_dir.is_relative_to(d)
+            or PurePosixPath(d).is_relative_to(success_dir)
+            for d in dirs
+        ):
+            continue
+        selected[run.run_id] = DatasetRetrySource(ids, winner, dirs)
+    return selected
 
 
 def verified_sdk_inference_paths(

@@ -36,6 +36,7 @@ def get_platform_helper_datas():
     return result
 
 datas = get_pi_skill_datas() + get_platform_helper_datas()
+datas.append((str(files("pyromind_runtime.domain").joinpath("lineage_evidence.py")), "pyromind_runtime/domain"))
 
 binaries = []
 hiddenimports = []

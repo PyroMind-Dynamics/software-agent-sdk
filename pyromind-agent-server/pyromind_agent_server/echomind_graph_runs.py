@@ -161,6 +161,8 @@ class GraphRun(BaseModel):
     project_id: str
     release_id: str
     release_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    lineage_recording: bool | None = Field(default=None, exclude_if=lambda v: v is None)
+    lineage_cluster: str | None = Field(default=None, exclude_if=lambda v: v is None)
     round_no: int = Field(ge=1)
     request_id: str = Field(min_length=1, max_length=256)
     trigger: GraphRunTrigger
@@ -268,6 +270,8 @@ class GraphRunStore:
         execution_mode: GraphRunExecutionMode = "published",
         source_tracer_resource_id: str | None = None,
         source_batch_id: str | None = None,
+        lineage_recording: bool | None = None,
+        lineage_cluster: str | None = None,
         repair_of_run_id: str | None = None,
         run_id: str | None = None,
     ) -> GraphRun:
@@ -298,6 +302,8 @@ class GraphRunStore:
             release_id=release_id,
             release_digest=release_digest,
             round_no=next_round,
+            lineage_recording=lineage_recording,
+            lineage_cluster=lineage_cluster if lineage_recording else None,
             request_id=request_id,
             trigger=trigger,
             execution_mode=execution_mode,

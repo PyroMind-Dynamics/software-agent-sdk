@@ -109,6 +109,7 @@ def register_plan_delivery(
     context: RequestContext,
     *,
     platform_output_dirs: tuple[str, ...] = (),
+    failed_output_dirs: tuple[str, ...] = (),
 ) -> ArtifactVersion:
     project = versions.project(scope, context)
     assert project is not None
@@ -172,6 +173,7 @@ def register_plan_delivery(
         paths,
         referenced_outputs=frozenset(replacements),
         platform_output_dirs=platform_output_dirs,
+        failed_output_dirs=failed_output_dirs,
         require_schema_version=report_output is not None,
         freeze_attribution=True,
     )
@@ -223,6 +225,7 @@ def validate_plan_report(
     *,
     referenced_outputs: frozenset[str] = frozenset(),
     platform_output_dirs: tuple[str, ...] = (),
+    failed_output_dirs: tuple[str, ...] = (),
     require_schema_version: bool = False,
     freeze_attribution: bool = False,
 ) -> JsonObject:
@@ -270,6 +273,12 @@ def validate_plan_report(
         check_paths.update(
             to_storage_api_path(file.path) for file in dataset_report_files(document)
         )
+    for directory in failed_output_dirs:
+        if any(
+            PurePosixPath(path).is_relative_to(to_storage_api_path(directory))
+            for path in check_paths.union(paths.values())
+        ):
+            raise InvalidPlanDelivery("invalid_output", "superseded_platform_output")
     for path in sorted(check_paths):
         parent = str(PurePosixPath(path).parent)
         if parent not in directories:

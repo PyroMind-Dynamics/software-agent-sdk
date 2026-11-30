@@ -88,6 +88,9 @@ class StageRun(BaseModel):
     status: StageRunStatus
     message: str
     input_refs: list[str] = Field(default_factory=list)
+    lineage_inputs: list[dict[str, Any]] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     output_refs: list[ArtifactRef] = Field(default_factory=list)
     task_runs: list[TaskRun] = Field(default_factory=list)
     artifacts: list[ProjectArtifact] = Field(default_factory=list)

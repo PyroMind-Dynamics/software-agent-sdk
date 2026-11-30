@@ -125,6 +125,7 @@ from pyromind_runtime.domain.snapshot import (
 )
 from pyromind_runtime.domain.task_correlation import TaskOrigin
 from pyromind_runtime.domain.user_input import PreparedUserInput, UserInputRequest
+from pyromind_runtime.infrastructure.mounted_lineage import MountedLineageWriter
 from pyromind_runtime.ports.harness import (
     AttachRecovery,
     ExternalTaskNotification,
@@ -957,6 +958,20 @@ class PiAdapter:
             return None
         return RecordedActorReplayReader(
             workspace, max_read_bytes=WORKFLOW_ARTIFACT_MAX_BYTES
+        )
+
+    def recorded_lineage_writer(
+        self, conversation_id: str, project_id: str
+    ) -> MountedLineageWriter | None:
+        workspace = self._recorded_actor_workspace(conversation_id)
+        if workspace is None:
+            return None
+
+        def execute(argv: list[str]) -> str:
+            return workspace.checked_command(shlex.join(argv), timeout=120)
+
+        return MountedLineageWriter(
+            execute, workspace.storage_path, project_id, conversation_id
         )
 
     async def dataset_replay_reader(

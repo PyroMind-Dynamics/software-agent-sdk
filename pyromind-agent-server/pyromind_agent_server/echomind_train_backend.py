@@ -17,6 +17,7 @@ from pyromind_sdk.client.base import PyroMindAPIError
 from pyromind_sdk.client.models import TrainingTaskResponse
 
 from harness_adapter.workflow_submission import PlatformWorkflowSubmission
+from pyromind_agent_server.echomind_lineage_submission import record_prepared_workflow
 from pyromind_agent_server.echomind_runtime_access import platform_request_token
 from pyromind_agent_server.echomind_runtime_contracts import (
     RuntimeCredentialUnavailableError,
@@ -185,6 +186,9 @@ class PlatformTrainWorkflowBackend:
             workflow = prepare_workflow_for_submission(
                 workflow,
                 spec=spec,
+            )
+            record_prepared_workflow(
+                workflow, task_name=spec.task_name, context=request_context
             )
             sensitive_values = self._bind_submission_credentials(
                 workflow, spec=spec, request_context=request_context
@@ -363,6 +367,7 @@ class PlatformTrainWorkflowBackend:
                 )
         finally:
             client.close()
+        observed_model_files: list[str] = []
         if status == "succeeded" and spec.artifact_selection is not None:
             output_uri = _verified_artifact_uri(
                 spec,
@@ -371,6 +376,7 @@ class PlatformTrainWorkflowBackend:
                 projects_root=self.projects_root,
                 credential_store=self.credential_store,
                 recorded_storage=self.recorded_storage,
+                observed_model_files=observed_model_files,
             )
             if output_uri is None:
                 return TrainTaskState(
@@ -390,6 +396,7 @@ class PlatformTrainWorkflowBackend:
                 redact_wandb_key=redact_wandb_key,
             ),
             output_uri=output_uri or spec.output_uri,
+            observed_model_files=tuple(observed_model_files),
             failure_category="canceled" if status == "canceled" else "external",
         )
 
@@ -423,6 +430,7 @@ def _verified_artifact_uri(
     projects_root: Path | str | None = None,
     credential_store: RuntimeCredentialStore | None = None,
     recorded_storage: WorkflowStorageResolver | None = None,
+    observed_model_files: list[str] | None = None,
 ) -> str | None:
     assert spec.output_uri is not None
     storage = build_runtime_storage(
@@ -450,7 +458,24 @@ def _verified_artifact_uri(
 
     files = storage.list(path)
     if spec.artifact_selection == "merged_model":
-        return spec.output_uri if _has_merged_model(storage, path, files) else None
+        if not _has_merged_model(storage, path, files):
+            return None
+        if observed_model_files is not None:
+            observed_model_files.extend(
+                sorted(
+                    files
+                    & {
+                        "config.json",
+                        "model.safetensors.index.json",
+                        "pytorch_model.bin.index.json",
+                        "generation_config.json",
+                        "tokenizer_config.json",
+                        "processor_config.json",
+                        "preprocessor_config.json",
+                    }
+                )
+            )
+        return spec.output_uri
     checkpoints = [
         (int(match[1]), name)
         for name in files
@@ -459,8 +484,14 @@ def _verified_artifact_uri(
     for _, name in sorted(checkpoints, reverse=True):
         checkpoint = str(PurePosixPath(path) / name)
         if _is_lora_adapter(storage.list(checkpoint)):
+            if observed_model_files is not None:
+                observed_model_files.append("adapter_config.json")
             return f"{spec.output_uri.rstrip('/')}/{name}"
-    return spec.output_uri if _is_lora_adapter(files) else None
+    if _is_lora_adapter(files):
+        if observed_model_files is not None:
+            observed_model_files.append("adapter_config.json")
+        return spec.output_uri
+    return None
 
 
 def _has_merged_model(

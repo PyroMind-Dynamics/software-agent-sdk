@@ -15,6 +15,7 @@ from pydantic import (
 )
 
 from pyromind_agent_server.echomind_dataset_runtime import DatasetWorkflowConfig
+from pyromind_agent_server.echomind_development_lineage import archive_release
 from pyromind_agent_server.echomind_graph_runs import (
     ActiveGraphRunExistsError,
     GraphRun,
@@ -210,6 +211,27 @@ class PublishedGraph(BaseModel):
         if self.adopted_debug_run is None:
             excluded.add("adopted_debug_run")
         return canonical_sha256(self.model_dump(mode="json", exclude=excluded))
+
+
+def ordered_graph_nodes(published: PublishedGraph) -> list[ProjectNode]:
+    nodes_by_id = {node.id: node for node in published.nodes}
+    indegree = {node.id: 0 for node in published.nodes}
+    adjacency = {node.id: [] for node in published.nodes}
+    for edge in published.edges:
+        indegree[edge.target] += 1
+        adjacency[edge.source].append(edge.target)
+    ready = [node.id for node in published.nodes if indegree[node.id] == 0]
+    ordered: list[ProjectNode] = []
+    while ready:
+        node_id = ready.pop(0)
+        ordered.append(nodes_by_id[node_id])
+        for target in adjacency[node_id]:
+            indegree[target] -= 1
+            if indegree[target] == 0:
+                ready.append(target)
+    if len(ordered) != len(published.nodes):
+        raise ValueError("PublishedGraph is not acyclic")
+    return ordered
 
 
 class PublishedGraphManifest(BaseModel):
@@ -830,6 +852,7 @@ class ProjectPublicationService:
                     active_release_id=published.release_id,
                 )
             )
+            archive_release(self.projects_root, published)
             return published
 
     def _compile_reviewed_execution(

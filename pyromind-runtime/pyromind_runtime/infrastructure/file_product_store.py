@@ -7,7 +7,7 @@ import hmac
 import json
 import os
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
@@ -139,7 +139,16 @@ class FileProductStore:
             raise FileNotFoundError("Evidence content does not match digest")
         return data
 
-    def __init__(self, conversation_dir: Path | str) -> None:
+    def __init__(
+        self,
+        conversation_dir: Path | str,
+        *,
+        on_workflow_receipt: Callable[
+            [FileProductStore, WorkflowExecutionRequest], None
+        ]
+        | None = None,
+    ) -> None:
+        self._on_workflow_receipt = on_workflow_receipt
         self.conversation_dir = Path(conversation_dir)
         self.directory = self.conversation_dir / "product"
         self.metadata_path = self.directory / "meta.json"
@@ -508,7 +517,9 @@ class FileProductStore:
                 .dump_json(requests)
                 .decode(),
             )
-            return state, previous is None
+        if self._on_workflow_receipt is not None:
+            self._on_workflow_receipt(self, state)
+        return state, previous is None
 
     def _duplicate_child_workflow(
         self,
