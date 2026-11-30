@@ -1,4 +1,6 @@
+import asyncio
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
@@ -6,9 +8,13 @@ from pydantic import BaseModel, Field
 from pyromind_agent_server.api.echomind_projects import _load_project
 from pyromind_agent_server.api.router import get_product_runtime
 from pyromind_agent_server.dependencies import check_session_api_key
+from pyromind_agent_server.echomind_dataset_observations import flywheel_dataset_details
+from pyromind_agent_server.echomind_training_observations import graph_training_binding
+from pyromind_runtime.application.project_observations import TRAINING_METRICS
 from pyromind_runtime.domain.observations import (
     ObservationOverview,
     ObservationReportDetails,
+    PanelConfig,
     SeriesPage,
 )
 from pyromind_runtime.ports.storage import (
@@ -85,9 +91,22 @@ async def report_details(
     report_version_id: Annotated[
         str | None, Query(min_length=1, max_length=128)
     ] = None,
+    graph_run_id: UUID | None = None,
 ) -> ObservationReportDetails:
-    context, info, _ = _load_project(request, project_id, require_cluster=True)
+    context, info, store = _load_project(request, project_id, require_cluster=True)
     try:
+        if graph_run_id is not None:
+            if analysis_job_id or report_version_id:
+                raise HTTPException(422, "A flywheel round requires its published node")
+            return await asyncio.to_thread(
+                flywheel_dataset_details,
+                store.root,
+                info.project.project_id,
+                info.project.conversation_id,
+                project_node_id,
+                str(graph_run_id),
+                context,
+            )
         return await get_product_runtime(request).get_project_observation_report(
             info.project.conversation_id,
             info.project.project_id,
@@ -141,10 +160,36 @@ async def series(
     keys: Annotated[list[str] | None, Query(max_length=20)] = None,
     cursor: Annotated[str | None, Query(max_length=2048)] = None,
     limit: Annotated[int, Query(ge=1, le=1000)] = 1000,
+    graph_run_id: UUID | None = None,
 ) -> SeriesPage:
-    context, info, _ = _load_project(request, project_id, require_cluster=True)
+    context, info, store = _load_project(request, project_id, require_cluster=True)
+    runtime = get_product_runtime(request)
     try:
-        return await get_product_runtime(request).get_project_training_series(
+        if graph_run_id is not None:
+            config_version, binding = await asyncio.to_thread(
+                graph_training_binding,
+                store.root,
+                info.project.project_id,
+                graph_run_id,
+                project_node_id,
+                UUID(run_id),
+                info.project.cluster,
+            )
+            page = await runtime.get_bound_training_series(
+                conversation_id=info.project.conversation_id,
+                project_id=info.project.project_id,
+                config_version=config_version,
+                binding=binding,
+                panel=PanelConfig(
+                    project_node_id=project_node_id, metrics=TRAINING_METRICS
+                ),
+                keys=tuple(keys or ()),
+                cursor=cursor,
+                limit=limit,
+                context=context,
+            )
+            return page.model_copy(update={"graph_run_id": str(graph_run_id)})
+        return await runtime.get_project_training_series(
             info.project.conversation_id,
             info.project.project_id,
             project_node_id,
@@ -157,6 +202,11 @@ async def series(
     except PermissionError as exc:
         raise HTTPException(403, "Training source authorization required") from exc
     except FileNotFoundError as exc:
-        raise HTTPException(404, "Project conversation is unavailable") from exc
+        detail = (
+            "Training observation source is unavailable"
+            if graph_run_id is not None
+            else "Project conversation is unavailable"
+        )
+        raise HTTPException(404, detail) from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc

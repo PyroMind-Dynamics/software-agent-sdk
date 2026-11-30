@@ -9,19 +9,23 @@ import pytest
 from pyromind_runtime.application.model_evaluation_plan import (
     check_inference_receipt,
     sdk_inference_paths,
+    validate_evaluation_inputs,
 )
 from pyromind_runtime.application.plan_execution import (
+    DatasetRetrySource,
     completed_callback_task,
+    delivery_rows,
     plan_delivery_source,
     plan_executions,
     platform_results_ready,
+    read_plan_tasks,
     with_platform_states,
 )
 from pyromind_runtime.application.sdk_execution_metadata import (
     verified_sdk_inference_paths,
 )
 from pyromind_runtime.domain.events import ProductEvent
-from pyromind_runtime.domain.preparation import SetPreparationPlan
+from pyromind_runtime.domain.preparation import ProjectView, SetPreparationPlan
 from pyromind_runtime.domain.task_correlation import TaskCorrelation
 from pyromind_runtime.domain.versions import VersionToolRequest
 
@@ -150,6 +154,127 @@ def test_sdk_inference_paths_reject_unmatched_or_scoring_only_graphs(
     else:
         graph["nodes"][1]["data"]["config"]["command"] += " && echo other"
     assert sdk_inference_paths(graph) is None
+
+
+@pytest.mark.parametrize("ledger_model", [None, "/workspace/failed/merged"])
+def test_evaluation_binds_the_verified_train_retry(ledger_model):
+    project = ProjectView.model_validate(
+        {
+            "project_id": "project",
+            "conversation_id": "conversation",
+            "plan_sequence": 2,
+            "creation_command_id": "create",
+            "plan": {
+                "stages": [
+                    {"id": "train", "name": "Train", "kind": "train"},
+                    {"id": "eval", "name": "Eval", "kind": "eval"},
+                ],
+                "resources": [
+                    {
+                        "id": "eval-data",
+                        "name": "Held-out dataset",
+                        "storage_path": "/workspace/eval.jsonl",
+                    }
+                ],
+                "tasks": [
+                    {
+                        "id": "fit",
+                        "name": "Fit",
+                        "stage_id": "train",
+                        "outputs": [
+                            {"name": "merged_model", "kind": "model"},
+                            {"name": "lora_adapter", "kind": "model"},
+                        ],
+                    },
+                    {
+                        "id": "score",
+                        "name": "Score",
+                        "stage_id": "eval",
+                        "inputs": [
+                            {
+                                "name": "model",
+                                "task_id": "fit",
+                                "output_name": "merged_model",
+                            },
+                            {"name": "dataset", "resource_id": "eval-data"},
+                        ],
+                    },
+                ],
+            },
+        }
+    )
+    failed, succeeded = "train-first", "train-retry"
+    row = {"id": "fit", "stage_id": "train", "business_status": "failed"}
+    (train,) = plan_executions(project, [row])
+    train = train.model_copy(
+        update={
+            "platform_task_id": failed,
+            "platform_task_ids": (failed, succeeded),
+        }
+    )
+    rows = (
+        read_plan_tasks(
+            json.dumps(
+                {
+                    "task_records": {
+                        "fit": {
+                            "business_status": "failed",
+                            "platform_task_id": failed,
+                            "verified_outputs": {"merged_model": ledger_model},
+                        }
+                    }
+                }
+            ),
+            project,
+        )
+        if ledger_model
+        else []
+    )
+    model = "/workspace/retry/merged"
+    adapter = "/workspace/retry/adapter"
+    retry = DatasetRetrySource(
+        (failed, succeeded), succeeded, ("/failed",), model, adapter
+    )
+    bound = delivery_rows(
+        project, rows, (train,), verified_retries={train.run_id: retry}
+    )
+    assert bound[0]["business_status"] == "in_progress"
+    assert bound[0]["verified_outputs"] == {
+        "merged_model": model,
+        "lora_adapter": adapter,
+    }
+    task = project.plan.tasks[1]
+    validate_evaluation_inputs(
+        project, task, bound, model, "/workspace/eval.jsonl", require_bindings=True
+    )
+    with pytest.raises(ValueError, match="requires model"):
+        validate_evaluation_inputs(
+            project,
+            task,
+            bound,
+            "/workspace/failed/merged",
+            "/workspace/eval.jsonl",
+            require_bindings=True,
+        )
+    assert delivery_rows(project, rows, (train,)) == rows
+    if ledger_model:
+        selected = train.model_copy(update={"platform_task_id": succeeded})
+        assert (
+            delivery_rows(
+                project, rows, (selected,), verified_retries={train.run_id: retry}
+            )
+            == bound
+        )
+        current_failure = [{**rows[0], "platform_task_id": succeeded}]
+        assert (
+            delivery_rows(
+                project,
+                current_failure,
+                (selected,),
+                verified_retries={train.run_id: retry},
+            )[0]["business_status"]
+            == "failed"
+        )
 
 
 async def test_sdk_frozen_inference_is_accepted_without_a_legacy_pipeline(

@@ -18,6 +18,7 @@ from pyromind_agent_server.echomind_publication import (
     PublishedGraph,
     RuntimeRequirements,
 )
+from pyromind_agent_server.echomind_run_lineage import get_lineage_run
 from pyromind_agent_server.echomind_stage_executors import StageArtifactPayload
 from pyromind_agent_server.echomind_stage_runs import ProjectRunStore, StageRun
 
@@ -158,6 +159,46 @@ def test_catalog_projects_existing_run_and_does_not_promote(archived_candidate):
     )
     store.save_report(refreshed)
     assert store.list_candidates(project_id) == [refreshed]
+
+
+def test_lineage_projects_ready_eval_report_in_the_observation_shape(
+    archived_candidate,
+):
+    root, project_id, run_id, _ = archived_candidate
+    store = GraphModelReportStore(root)
+    (record,) = store.list_candidates(project_id)
+    assert get_lineage_run(root, project_id, run_id)["observation_reports"] == {}
+    store.save_report(
+        record.model_copy(
+            update={
+                "report_status": "ready",
+                "metrics": {
+                    "total": 16.0,
+                    "rubric_metrics.result_accuracy.classification.accuracy": 0.75,
+                    "rubric_metrics.boxes_f1.localization.f1": 0.8,
+                    "aggregate_metrics.rubric.boxes_f1": 0.7,
+                    (
+                        "rubric_metrics.result_accuracy.classification."
+                        "per_class.OK.recall"
+                    ): 0.5,
+                },
+            }
+        )
+    )
+
+    result = get_lineage_run(root, project_id, run_id)
+
+    assert result["report_candidate_id"] == run_id
+    assert result["training_config_version"] == record.release_digest
+    assert result["observation_reports"]["eval"] == {
+        "files": [],
+        "metrics": [
+            {"label": "evaluated_samples", "value": 16.0, "unit": "number"},
+            {"label": "result_accuracy", "value": 0.75, "unit": "ratio"},
+            {"label": "box_f1", "value": 0.8, "unit": "ratio"},
+            {"label": "OK_recall", "value": 0.5, "unit": "ratio"},
+        ],
+    }
 
 
 @pytest.mark.parametrize("selection", ["latest_lora_checkpoint", "merged_model"])

@@ -70,6 +70,10 @@ class TaskCorrelation(TaskOrigin):
     def origin(self) -> TaskOrigin:
         return TaskOrigin(type=self.type, subagent_id=self.subagent_id)
 
+    @property
+    def external_task_kind(self) -> str:
+        return "data_preparation" if self.task_kind == "evaluation" else self.task_kind
+
     def to_out_id(self) -> str:
         return self.model_dump_json(exclude_none=True)
 

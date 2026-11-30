@@ -425,7 +425,12 @@ def test_input_resolution_preserves_history_outcome(outcome, failure_first):
     assert isinstance(operation, TimelineOperation)
     assert operation.details == {
         "trace": "native-result",
-        "user_input": {"request_id": "input-1", "status": outcome},
+        "user_input": {
+            "request_id": "input-1",
+            "status": outcome,
+            "questions": [{"id": "format", "prompt": "Format?", "options": []}],
+            "answers": [],
+        },
     }
     assert operation.error_code == "tool_execution_failed"
     assert restored.status == "paused"

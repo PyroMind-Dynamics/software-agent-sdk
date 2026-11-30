@@ -171,10 +171,17 @@ def with_plan_report(
 
 
 def delivery_rows(
-    project: ProjectView, rows: list, runs: tuple[ExperimentExecutionView, ...]
+    project: ProjectView,
+    rows: list,
+    runs: tuple[ExperimentExecutionView, ...],
+    *,
+    verified_retries: Mapping[str, DatasetRetrySource] | None = None,
 ) -> list:
     """Apply accepted delivery inputs for the current attempts to workspace rows."""
+    tasks = {task.id: task for task in project.plan.tasks}
+    registered = {run.run_id for run in runs}
     current = {}
+    superseded_pending = {}
     for run in (*runs, *plan_executions(project, rows, registered=runs)):
         if (
             run.project_id != project.project_id
@@ -184,7 +191,16 @@ def delivery_rows(
             continue
         previous = current.get(run.task_id)
         if previous is None or (run.plan_attempt or 1) > (previous.plan_attempt or 1):
-            current[run.task_id] = run
+            if (
+                run.state == "queued"
+                and run.run_id not in registered
+                and previous
+                and verified_retries
+                and previous.run_id in verified_retries
+            ):
+                superseded_pending[run.task_id] = run.run_id
+            else:
+                current[run.task_id] = run
     indexes: dict[str, list[int]] = {}
     for index, row in enumerate(rows):
         if isinstance(row, dict) and isinstance(row.get("id"), str):
@@ -195,6 +211,7 @@ def delivery_rows(
         if len(positions) > 1:
             continue
         row = rows[positions[0]] if positions else {}
+        original = row
         history = [
             item
             for item in runs
@@ -203,12 +220,25 @@ def delivery_rows(
             and item.plan_sequence == project.plan_sequence
             and item.role_id == "main"
         ]
-        if (
-            row
-            and _plan_run_id(f"{project.project_id}:{task_id}", row, history)
-            != run.run_id
-        ):
-            continue
+        retry = verified_retries.get(run.run_id) if verified_retries else None
+        if row:
+            row_run_id = _plan_run_id(f"{project.project_id}:{task_id}", row, history)
+            if row_run_id != run.run_id:
+                if (
+                    not retry
+                    or row_run_id is None
+                    or row_run_id != superseded_pending.get(task_id)
+                ):
+                    continue
+                row = {
+                    "id": task_id,
+                    "stage_id": run.stage_id,
+                    "attempt": run.plan_attempt or 1,
+                    "business_status": "completed"
+                    if run.state == "succeeded"
+                    else "in_progress",
+                    "platform_task_id": retry.selected,
+                }
         if (
             run.report_input_paths
             and run.report_state != "ready"
@@ -230,17 +260,13 @@ def delivery_rows(
                     dict.fromkeys([*run.report_input_paths, *extra])
                 ),
             }
-            if positions:
-                result[positions[0]] = row
-            else:
-                result.append(row)
         if (
             run.delivery_outputs
             and (run.delivery_command_id or run.report_state == "ready")
             and run.state not in {"failed", "cancelled", "needs_input"}
             and row.get("business_status") not in {"blocked", "failed"}
         ):
-            updated = {
+            row = {
                 **row,
                 "id": task_id,
                 "stage_id": run.stage_id,
@@ -248,10 +274,45 @@ def delivery_rows(
                 "business_status": "completed",
                 "verified_outputs": run.delivery_outputs,
             }
-            if positions:
-                result[positions[0]] = updated
-            else:
-                result.append(updated)
+        task = tasks.get(task_id)
+        if retry and task:
+            model_paths = {
+                "merged_model": retry.merged_model_path,
+                "lora_adapter": retry.adapter_model_path,
+            }
+            outputs = {
+                output.name: path
+                for output in task.outputs
+                if output.kind == "model"
+                and (path := model_paths.get(output.name)) is not None
+            }
+        else:
+            outputs = {}
+        if retry and outputs:
+            verified = row.get("verified_outputs")
+            status = row.get("business_status")
+            platform_id = row.get("platform_task_id") or row.get(
+                "actual_platform_task_id"
+            )
+            if not status or (status == "failed" and platform_id != retry.selected):
+                status = "in_progress"
+            row = {
+                **row,
+                "id": task_id,
+                "stage_id": run.stage_id,
+                "attempt": run.plan_attempt or 1,
+                "business_status": status,
+                "verified_outputs": {
+                    **(verified if isinstance(verified, dict) else {}),
+                    **outputs,
+                },
+            }
+        if row is original:
+            continue
+        if positions:
+            result[positions[0]] = row
+        else:
+            result.append(row)
     return result
 
 
@@ -267,6 +328,8 @@ class DatasetRetrySource:
     task_ids: tuple[str, ...]
     selected: str
     failed_output_dirs: tuple[str, ...]
+    merged_model_path: str | None = None
+    adapter_model_path: str | None = None
 
     def scope(self, run: ExperimentExecutionView) -> ExperimentExecutionView:
         selected = run.model_copy(
@@ -275,10 +338,10 @@ class DatasetRetrySource:
                 "platform_task_ids": (self.selected,),
             }
         )
-        if run.platform_task_id != self.selected and run.state in {
-            "failed",
-            "cancelled",
-        }:
+        if run.state == "waiting_platform" or (
+            run.platform_task_id != self.selected
+            and run.state in {"failed", "cancelled"}
+        ):
             return selected.model_copy(
                 update={"state": "waiting_analysis", "waiting_reason": None}
             )
@@ -1095,7 +1158,7 @@ def with_platform_states(
         identities = source.platform_task_ids or (
             (source.platform_task_id,) if source.platform_task_id else ()
         )
-        if source.platform_task_id != run.platform_task_id:
+        if source.platform_task_id != run.platform_task_id or source.state != run.state:
             run = source.model_copy(update={"platform_task_ids": run.platform_task_ids})
         retry = (
             model_evaluation_retry(run, tasks, receipts, sdk_receipts)

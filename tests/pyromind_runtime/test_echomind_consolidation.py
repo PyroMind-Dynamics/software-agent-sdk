@@ -549,6 +549,51 @@ def test_rejects_unsafe_or_static_workflow(
         )
 
 
+def test_eval_preflight_reports_independent_contract_errors_together(
+    project: ProjectInfo,
+    context: ConsolidationContext,
+) -> None:
+    with pytest.raises(ValueError) as error:
+        echomind_consolidation.validate_consolidation_stage(
+            project,
+            context,
+            "eval",
+            {
+                "workflow": {"inline": _workflow(command="")},
+                "output_uri": "/workspace/dev-eval",
+            },
+        )
+    message = str(error.value)
+    assert "workflow.nodes and workflow.edges arrays" in message
+    assert "run-specific output_uri with {graph_run_id}" in message
+    assert "output_uri must be the evaluation JSON report" in message
+    assert "evaluation_report in artifact_selection" in message
+
+
+@pytest.mark.parametrize("diagnostic", [False, True, "fixture-value"])
+def test_eval_accepts_only_false_for_legacy_credential_check(
+    project: ProjectInfo,
+    context: ConsolidationContext,
+    proposal: ConsolidationProposal,
+    diagnostic: bool | str,
+) -> None:
+    runtime = {
+        **proposal.evaluator_runtime,
+        "verification": {
+            "output_uri_binding": {"credential_assignment_in_command": diagnostic}
+        },
+    }
+    if diagnostic is False:
+        assert echomind_consolidation.validate_consolidation_stage(
+            project, context, "eval", runtime
+        )
+    else:
+        with pytest.raises(ValueError, match="credential field"):
+            echomind_consolidation.validate_consolidation_stage(
+                project, context, "eval", runtime
+            )
+
+
 def test_rejects_stale_review(
     tmp_path: Path, project: ProjectInfo, proposal: ConsolidationProposal
 ) -> None:

@@ -126,7 +126,7 @@ from pyromind_runtime.application.reward_workflows import (
 from pyromind_runtime.application.sdk_execution_metadata import (
     IndependentReplayNeedsStudio,
     bind_sdk_execution_metadata,
-    verified_dataset_retries,
+    verified_plan_retries,
     verified_sdk_inference_paths,
 )
 from pyromind_runtime.application.sdk_workflow_archive import (
@@ -204,6 +204,8 @@ from pyromind_runtime.domain.graph_repair import GRAPH_REPAIR_PROPOSAL
 from pyromind_runtime.domain.observations import (
     ObservationOverview,
     ObservationReportDetails,
+    PanelConfig,
+    RunBinding,
     SeriesPage,
 )
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
@@ -2629,7 +2631,12 @@ class ConversationRuntime:
                                     "business_status": "in_progress",
                                 }
                             )
-                rows = delivery_rows(project, rows, registered)
+                retries = await asyncio.to_thread(
+                    verified_plan_retries, store, snapshot, project
+                )
+                rows = delivery_rows(
+                    project, rows, registered, verified_retries=retries
+                )
                 if not text and not rows:
                     if self.versions and self._observation_storage_factory:
                         self._record_unrecoverable_delivery(store, snapshot, project)
@@ -2689,9 +2696,6 @@ class ConversationRuntime:
                     )
                     if required
                     else {}
-                )
-                retries = await asyncio.to_thread(
-                    verified_dataset_retries, store, snapshot, project
                 )
                 for run in plan_executions(
                     project,
@@ -2804,7 +2808,7 @@ class ConversationRuntime:
                         statuses=external,
                         dataset_retry=dataset_retry,
                     )
-                    if source.platform_task_id != run.platform_task_id:
+                    if source != run:
                         run = source.model_copy(
                             update={"platform_task_ids": run.platform_task_ids}
                         )
@@ -3796,6 +3800,13 @@ class ConversationRuntime:
         rows: list,
         context: RequestContext,
     ) -> list:
+        snapshot = await asyncio.to_thread(store.load_snapshot)
+        registered = snapshot.experiment_executions or ()
+        retries = await asyncio.to_thread(
+            verified_plan_retries, store, snapshot, project
+        )
+        if retries:
+            rows = delivery_rows(project, rows, registered, verified_retries=retries)
         versions = self.versions
         if versions is None or not any(
             isinstance(row, dict)
@@ -3812,15 +3823,14 @@ class ConversationRuntime:
         )
         if version_project is None:
             return rows
-        artifacts, producers, snapshot = await asyncio.gather(
+        artifacts, producers = await asyncio.gather(
             asyncio.to_thread(versions.store.list_versions, version_project.id),
             asyncio.to_thread(versions.store.list_runs, version_project.id),
-            asyncio.to_thread(store.load_snapshot),
         )
         return resolve_plan_output_paths(
             project,
             rows,
-            snapshot.experiment_executions or (),
+            registered,
             tuple(artifacts),
             {run.id: run.source.task_id for run in producers},
         )
@@ -4178,6 +4188,9 @@ class ConversationRuntime:
             )
         ):
             return run
+        rows = await self._plan_rows_for_execution(
+            project, self._store(project.conversation_id), rows, active.context
+        )
         validate_evaluation_inputs(
             project, task, rows, *receipts[selected], require_bindings=True
         )
@@ -4278,7 +4291,7 @@ class ConversationRuntime:
                 else None
             )
             retries = await asyncio.to_thread(
-                verified_dataset_retries, store, snapshot, project
+                verified_plan_retries, store, snapshot, project
             )
             dataset_retry = retries.get(run.run_id)
             if request.validate_only:
@@ -4386,7 +4399,7 @@ class ConversationRuntime:
                     statuses=statuses,
                     dataset_retry=dataset_retry,
                 )
-                if source.platform_task_id != run.platform_task_id:
+                if source != run:
                     run = source.model_copy(
                         update={"platform_task_ids": run.platform_task_ids}
                     )
@@ -4721,7 +4734,38 @@ class ConversationRuntime:
         panel = next(
             (p for p in overview.config.panels if p.project_node_id == node_id), None
         )
-        if binding is None or panel is None or self._train_observer is None:
+        if binding is None or panel is None:
+            raise ValueError("Training run is not bound to this Project stage")
+        return await self.get_bound_training_series(
+            conversation_id=conversation_id,
+            project_id=project_id,
+            config_version=overview.config_version,
+            binding=binding,
+            panel=panel,
+            keys=keys,
+            cursor=cursor,
+            limit=limit,
+            context=context,
+        )
+
+    async def get_bound_training_series(
+        self,
+        *,
+        conversation_id: str,
+        project_id: str,
+        config_version: str,
+        binding: RunBinding,
+        panel: PanelConfig,
+        keys: tuple[str, ...],
+        cursor: str | None,
+        limit: int,
+        context: RequestContext,
+    ) -> SeriesPage:
+        self._store(conversation_id).authorize(context.user_id, context.profile_id)
+        if (
+            self._train_observer is None
+            or panel.project_node_id != binding.project_node_id
+        ):
             raise ValueError("Training run is not bound to this Project stage")
         metrics = tuple(
             metric for metric in panel.metrics if not keys or metric.key in keys
@@ -4734,7 +4778,7 @@ class ConversationRuntime:
             )
         page = await self._train_observer.series(
             project_id=project_id,
-            config_version=overview.config_version,
+            config_version=config_version,
             binding=binding,
             metrics=metrics,
             context=context,
@@ -6264,7 +6308,7 @@ class ConversationRuntime:
             else {}
         )
         retries = await asyncio.to_thread(
-            verified_dataset_retries, store, snapshot, project
+            verified_plan_retries, store, snapshot, project
         )
         return with_platform_states(
             snapshot,
@@ -7618,9 +7662,7 @@ class ConversationRuntime:
                     conversation_id,
                     {
                         "task_id": task_id,
-                        "kind": "data_preparation"
-                        if correlation.task_kind == "evaluation"
-                        else correlation.task_kind,
+                        "kind": correlation.external_task_kind,
                         "status": "pending",
                         "run_id": correlation.origin_run_id,
                         "correlation": correlation.model_dump(

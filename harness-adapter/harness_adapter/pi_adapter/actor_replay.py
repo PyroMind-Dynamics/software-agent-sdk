@@ -14,6 +14,10 @@ import httpx
 from harness_adapter.pi_adapter.actor_workspace import ActorWorkspace
 from pyromind_common.platform.dataset_replay import DatasetReplayPaths
 from pyromind_common.platform.pcb_collection import pcb_selection_command
+from pyromind_common.platform.sample_batch import (
+    sample_batch_command,
+    sampled_source_path,
+)
 from pyromind_runtime.domain.storage_paths import to_storage_api_path
 from pyromind_runtime.ports.storage import (
     EvaluationStorageMissingError,
@@ -158,6 +162,35 @@ class RecordedActorReplayReader:
                 "Replay evidence changed while reading"
             )
         return content
+
+    def materialize_sample_batch(
+        self, *, source_path: str, output_root: str, offset: int, limit: int
+    ) -> str:
+        self._mounted(source_path)
+        target = self._artifact_path(output_root)
+        batch_root = PurePosixPath(self.workspace.working_dir) / "project-batches"
+        if target == batch_root or not target.is_relative_to(batch_root):
+            raise ValueError("采集批次必须写入当前 Project 的批次目录。")
+        command = sample_batch_command(
+            self.workspace.storage_path,
+            to_storage_api_path(source_path),
+            to_storage_api_path(output_root),
+            offset,
+            limit,
+        )
+        try:
+            result = self.workspace.execute_command(shlex.join(command), timeout=180)
+        except (httpx.HTTPError, TimeoutError) as exc:
+            raise EvaluationStorageUnavailableError("采集工作区暂不可用。") from exc
+        if result.timeout_occurred:
+            raise EvaluationStorageUnavailableError("准备采集批次超时。")
+        if result.exit_code or len(result.stdout) > 8192:
+            raise EvaluationStorageUnavailableError(
+                "准备采集批次失败，请检查 Storage。"
+            )
+        return sampled_source_path(
+            result.stdout, source_path=source_path, output_root=output_root
+        )
 
     def select_pcb_groups(
         self, image_directory: str, validation_uri: str, offset: int

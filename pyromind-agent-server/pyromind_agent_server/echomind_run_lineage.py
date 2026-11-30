@@ -25,6 +25,7 @@ from pyromind_agent_server.echomind_publication import (
     PublishedGraph,
     ordered_graph_nodes,
 )
+from pyromind_agent_server.echomind_sample_batch import read_run_sample_batch
 from pyromind_agent_server.echomind_stage_runs import ProjectRunStore, StageRun
 from pyromind_agent_server.echomind_storage import (
     ProjectLease,
@@ -32,17 +33,107 @@ from pyromind_agent_server.echomind_storage import (
     canonical_sha256,
     project_directory,
 )
+from pyromind_runtime.application.project_observations import TRAINING_METRICS
+from pyromind_runtime.application.stage_analysis import report_metrics
 from pyromind_runtime.domain.echomind_model_reports import ModelEvaluationRecord
 from pyromind_runtime.domain.lineage_evidence import validate_archive_document
+from pyromind_runtime.domain.observations import ObservationDatasetFile, PanelConfig
 from pyromind_runtime.ports.lineage_storage import ArchiveConflict
 
 
 logger = logging.getLogger(__name__)
-_FILE_OUTPUTS = {
+_DATASET_OUTPUTS = {
     "dataset.messages.train",
     "dataset.messages.validation",
-    "evaluation.report",
 }
+_FILE_OUTPUTS = _DATASET_OUTPUTS | {"evaluation.report"}
+
+_EVALUATION_METRICS = (
+    ("evaluated_samples", "total", "number"),
+    ("api_or_evaluation_errors", "api_or_evaluation_errors", "number"),
+    ("mean_latency_seconds", "mean_latency_seconds", "seconds"),
+    ("mean_overall_score", "mean_overall_score", "ratio"),
+    ("pass_rate", "pass_rate", "ratio"),
+    (
+        "label_accuracy",
+        "rubric_metrics.label_accuracy.classification.accuracy",
+        "ratio",
+    ),
+    (
+        "result_accuracy",
+        "rubric_metrics.result_accuracy.classification.accuracy",
+        "ratio",
+    ),
+    ("macro_f1", "rubric_metrics.label_accuracy.classification.macro_f1", "ratio"),
+    ("macro_f1", "rubric_metrics.result_accuracy.classification.macro_f1", "ratio"),
+    *(
+        (f"box_{key}", f"rubric_metrics.{rubric}.localization.{key}", "ratio")
+        for key in ("f1", "precision", "recall")
+        for rubric in ("box_f1", "boxes_f1")
+    ),
+)
+
+
+def _evaluation_metrics(values: dict[str, float]) -> list[dict[str, Any]]:
+    metrics = {}
+    for label, key, unit in _EVALUATION_METRICS:
+        if key in values:
+            metrics.setdefault(
+                label, {"label": label, "value": values[key], "unit": unit}
+            )
+    for key, value in values.items():
+        if key.startswith("aggregate_metrics.rubric."):
+            label = key.removeprefix("aggregate_metrics.rubric.")
+            label = "box_f1" if label == "boxes_f1" else label
+            metrics.setdefault(
+                label, {"label": label, "value": value, "unit": "number"}
+            )
+        elif ".classification.per_class." in key:
+            label, _, metric = key.split(".classification.per_class.", 1)[1].rpartition(
+                "."
+            )
+            if metric in {"precision", "recall"}:
+                label = f"{label}_{metric}"
+                metrics.setdefault(
+                    label, {"label": label, "value": value, "unit": "ratio"}
+                )
+    return [
+        metric.model_dump()
+        for metric in report_metrics({"metrics": list(metrics.values())})
+    ]
+
+
+def _observation_reports(
+    nodes: list[dict[str, Any]], report: ModelEvaluationRecord | None
+) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    reports = {}
+    for node in nodes:
+        attempts = node["attempts"]
+        if not attempts or attempts[-1]["status"] != "succeeded":
+            continue
+        if node["node_type"] == "dataset":
+            files = {}
+            for output in attempts[-1]["outputs"]:
+                uri = safe_storage_uri(output["uri"])
+                if uri and output["artifact_type"] in _DATASET_OUTPUTS:
+                    files[uri] = ObservationDatasetFile(
+                        name=PurePosixPath(uri).name, path=uri
+                    ).model_dump()
+            reports[node["node_id"]] = {"files": list(files.values()), "metrics": []}
+        elif (
+            node["node_type"] == "evaluator"
+            and report
+            and report.report_status == "ready"
+            and any(
+                output["artifact_id"] == report.report_artifact_id
+                for output in attempts[-1]["outputs"]
+            )
+        ):
+            reports[node["node_id"]] = {
+                "files": [],
+                "metrics": _evaluation_metrics(report.metrics),
+            }
+    return reports
 
 
 def _summary(run: GraphRun, status: str) -> dict[str, Any]:
@@ -299,6 +390,7 @@ def get_lineage_run(
     )
     issues: list[str] = []
     report = None
+    released = None
     try:
         released = _release(projects_root, run)
     except (FileNotFoundError, ValueError):
@@ -364,9 +456,22 @@ def get_lineage_run(
             restore = "outputs_retrievable"
     prefix = f"runs/{run_id}"
     manifest = box.entry(f"{prefix}/manifest.json") if run.lineage_recording else None
+    sample_batch = read_run_sample_batch(projects_root, run)
     return {
         "run": _summary(run, status),
+        "sample_batch": sample_batch.model_dump(mode="json") if sample_batch else None,
         "nodes": nodes,
+        "training_config_version": released.content_sha256 if released else None,
+        "training_panels": [
+            PanelConfig(project_node_id=node.id, metrics=TRAINING_METRICS).model_dump(
+                mode="json"
+            )
+            for node in released.nodes
+            if node.type == "train"
+        ]
+        if released
+        else [],
+        "observation_reports": _observation_reports(nodes, report),
         "report_candidate_id": report.candidate_id if report else None,
         "report_status": report.report_status if report else None,
         "report_metrics": report.metrics

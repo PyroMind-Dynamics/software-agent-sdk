@@ -5,10 +5,15 @@ from uuid import UUID
 
 import pytest
 
-from pyromind_agent_server.echomind_sdk_eval_consolidation import sdk_evaluation_assets
+from pyromind_agent_server.echomind_script_consolidation import _select_eval_runtime
+from pyromind_agent_server.echomind_sdk_eval_consolidation import (
+    CustomEvalDefinition,
+    sdk_evaluation_assets,
+)
 from pyromind_common.platform.evaluation import staged_evaluation_digest
 from pyromind_common.platform.evaluation_core import INFERENCE_RUNTIME_FILENAMES
 from pyromind_common.platform.scene_core import runtime_bundle_fingerprint
+from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.pipeline import (
     PipelineRun,
     pipeline_definition_fingerprint,
@@ -103,14 +108,14 @@ def sdk_eval(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "case", ["current", "historical", "metrics", "signature", "script", "manifest"]
+    "case", ["current", "historical", "config", "signature", "script", "manifest"]
 )
 def test_sdk_eval_recovers_staged_definition_and_pins_scoring_assets(
     sdk_eval, tmp_path, case
 ):
     store, receipt, arguments, documents = sdk_eval
-    if case == "metrics":
-        documents["metrics.json"] = {"scores": [0.5]}
+    if case == "config":
+        documents["run_manifest.json"]["evaluation_config_sha256"] = "a" * 64
     elif case == "signature":
         store.verify_task_correlation.return_value = False
     elif case in {"historical", "script", "manifest"}:
@@ -129,7 +134,7 @@ def test_sdk_eval_recovers_staged_definition_and_pins_scoring_assets(
         return json.dumps(documents[name]).encode()
 
     if case not in ("current", "historical"):
-        with pytest.raises(ValueError, match="指标|签名|SHA-256"):
+        with pytest.raises(ValueError, match="评分标准|签名|SHA-256"):
             sdk_evaluation_assets(store, receipt, arguments, tmp_path, read)
         return
     definition, root, assets = sdk_evaluation_assets(
@@ -179,8 +184,8 @@ def test_sdk_eval_durable_result_is_bound_to_exact_attempt(sdk_eval, tmp_path, a
         definition=documents["evaluation-definition.json"],
         result={
             "status": "succeeded",
-            "evaluation_status": "validated",
-            "report_status": "ready",
+            "evaluation_status": "invalid",
+            "report_status": "failed",
             "receipt_source": source,
         },
         fingerprint=pipeline_definition_fingerprint(
@@ -199,3 +204,68 @@ def test_sdk_eval_durable_result_is_bound_to_exact_attempt(sdk_eval, tmp_path, a
         store, receipt, arguments, tmp_path, None
     )
     assert definition == run.definition and "runtime_script" in assets
+
+
+@pytest.mark.parametrize("report_exists", [False, True])
+def test_sdk_eval_extracts_only_workflow_inputs_with_an_unvalidated_source_report(
+    sdk_eval, tmp_path, report_exists
+):
+    store, receipt, arguments, docs = sdk_eval
+    if report_exists:
+        docs["report.json"]["evaluation_status"] = "invalid"
+        docs["report.json"]["report_status"] = "failed"
+    else:
+        del docs["report.json"]
+        del docs["metrics.json"]
+    reads = []
+
+    def read(path):
+        name = path.rsplit("/", 1)[1]
+        reads.append(name)
+        return json.dumps(docs[name]).encode()
+
+    definition, root, assets = sdk_evaluation_assets(
+        store, receipt, arguments, tmp_path, read
+    )
+    assert definition == docs["evaluation-definition.json"]
+    script = assets["runtime_script"]
+    assert isinstance(script, dict)
+    assert script["path"] == f"{root}/evaluate_inference.py"
+    assert reads == ["evaluation-definition.json", "run_manifest.json"]
+
+
+@pytest.mark.parametrize("different_run", [False, True])
+def test_custom_eval_keeps_its_review_path_only_with_verified_identity(
+    sdk_eval, tmp_path, different_run
+):
+    store, receipt, arguments, docs = sdk_eval
+    definition = docs["evaluation-definition.json"]
+    definition["business_scoring"] = {"mode": "custom"}
+    if different_run:
+        definition["run_id"] = str(UUID(int=99))
+    del docs["report.json"]
+    with pytest.raises(ValueError) as err:
+        sdk_evaluation_assets(
+            store,
+            receipt,
+            arguments,
+            tmp_path,
+            lambda path: json.dumps(docs[path.rsplit("/", 1)[1]]).encode(),
+        )
+    assert isinstance(err.value, CustomEvalDefinition) is not different_run
+
+
+def test_recognized_eval_uses_frozen_workflow_and_preserves_asset_blocker():
+    compiled: JsonObject = {
+        "workflow": {"nodes": [{"id": "bound"}]},
+        "output_uri": "run-specific",
+    }
+    authored: JsonObject = {"workflow": {"nodes": [{"id": "old"}]}}
+    standard: JsonObject = {"standard_sdk": True, "runtime_candidate": compiled}
+    assert _select_eval_runtime(authored, standard) == (compiled, None)
+    blocked: JsonObject = {
+        "standard_sdk": True,
+        "runtime_blocker": "评分脚本的 SHA-256 不匹配",
+    }
+    assert _select_eval_runtime(authored, blocked) == (None, blocked["runtime_blocker"])
+    assert _select_eval_runtime(authored, {}) == (authored, None)

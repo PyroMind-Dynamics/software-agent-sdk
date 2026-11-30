@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 import shlex
+from collections.abc import Mapping
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime
 from http.cookies import SimpleCookie
 from pathlib import PurePosixPath
@@ -33,6 +35,7 @@ from pyromind_runtime.domain.sft_reader import archived_sft_input
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, ExternalTaskState
 from pyromind_runtime.domain.storage_paths import (
     from_storage_api_path,
+    normalize_workspace_path,
     to_storage_api_path,
 )
 from pyromind_runtime.domain.task_correlation import (
@@ -519,53 +522,152 @@ def _bind_sdk_metadata(
     return saved, output_dir
 
 
-def _dataset_recipe_for_attempt(
+@dataclass(frozen=True)
+class _RetryEvidence:
+    input_identity: str
+    output_dirs: tuple[str, ...]
+    merged_model_path: str | None = None
+
+
+def _train_retry_evidence(workflow: JsonObject) -> _RetryEvidence | None:
+    inputs = archived_sft_input(workflow)
+    if not inputs:
+        return None
+    nodes, edges = workflow.get("nodes"), workflow.get("edges")
+    if not isinstance(nodes, list) or not isinstance(edges, list):
+        return None
+    graph = {
+        key: data
+        for node in nodes
+        if isinstance(node, dict)
+        and isinstance(key := node.get("id"), str)
+        and isinstance(data := node.get("data"), dict)
+    }
+
+    def of_type(node_type: str) -> list[str]:
+        return [key for key, data in graph.items() if data.get("nodeType") == node_type]
+
+    def sources(key: str, port: str) -> list[tuple[object, object]]:
+        return [
+            (edge.get("source"), edge.get("sourceHandle"))
+            for edge in edges
+            if isinstance(edge, dict)
+            and edge.get("target") == key
+            and edge.get("targetHandle") == port
+        ]
+
+    def fixed_path(key: str, port: str) -> str:
+        config = graph[key].get("config")
+        value = config.get(port) if isinstance(config, dict) else None
+        if (
+            sources(key, port)
+            or not isinstance(value, str)
+            or any(c in value for c in ("{", "}", "$", "[redacted]"))
+        ):
+            raise ValueError("No fixed Storage path")
+        return normalize_workspace_path(value)
+
+    (trainer,) = of_type("ModelTrainSFTNode")
+    models = sources(trainer, "model_config")
+    if len(models) != 1:
+        return None
+    model, port = models[0]
+    if (
+        not isinstance(model, str)
+        or port != "model_config"
+        or graph.get(model, {}).get("nodeType") != "ModelConfigBuilderNode"
+    ):
+        return None
+    merges = of_type("ModelMergeLoraNode")
+    if len(merges) > 1:
+        return None
+    merged = None
+    try:
+        base = fixed_path(model, "model_path")
+        outputs = (fixed_path(trainer, "output_path"),)
+        if merges:
+            merge = merges[0]
+            if sources(merge, "lora_path") != [(trainer, "model_output_path")]:
+                return None
+            if fixed_path(merge, "model_path") != base:
+                return None
+            merged = fixed_path(merge, "output_path")
+            outputs += (merged,)
+    except ValueError:
+        return None
+    return _RetryEvidence(fingerprint([inputs, base, bool(merges)]), outputs, merged)
+
+
+def _retry_evidence(
     task: ExternalTaskState,
     receipt: WorkflowExecutionRequest | None,
     store: FileProductStore,
     project: ProjectView,
     attempt: ProjectTaskReference,
-) -> DatasetRecipeReceipt | None:
+    stage_kind: str,
+) -> _RetryEvidence | None:
     corr = task.correlation
+    kind = "data_preparation" if stage_kind == "dataset" else "workflow_run"
     if (
         not receipt
-        or not receipt.dataset_recipe
-        or receipt.dataset_recipe.replay_of_task_id
         or receipt.request_id != "sdk:" + task.task_id
         or receipt.task_id != task.task_id
         or receipt.status != "submitted"
         or receipt.summary.get("metadata_source") != "studio_task"
         or receipt.conversation_id != project.conversation_id
-        or task.kind != "data_preparation"
+        or task.kind != kind
         or task.graph_run_id
         or not corr
         or receipt.correlation != corr
         or corr.execution != attempt
         or corr.type != "main"
         or corr.conversation_id != project.conversation_id
-        or corr.task_kind != "data_preparation"
+        or corr.task_kind != kind
         or (project.cluster and corr.cluster != project.cluster)
         or not store.verify_task_correlation(corr)
     ):
         return None
-    return receipt.dataset_recipe
+    if stage_kind == "train":
+        return _train_retry_evidence(receipt.workflow)
+    recipe = receipt.dataset_recipe
+    if not recipe or recipe.replay_of_task_id:
+        return None
+    return _RetryEvidence(recipe.source_path, (recipe.output_directory,))
 
 
-def verified_dataset_retries(
-    store: FileProductStore, snapshot: ConversationSnapshot, project: ProjectView
+def _follows_failed_callbacks(
+    ids: tuple[str, ...], tasks: Mapping[str, ExternalTaskState]
+) -> bool:
+    for previous, current in zip(ids, ids[1:], strict=False):
+        corr = tasks[current].correlation
+        if not corr or not (corr.origin_run_id or "").startswith(
+            f"callback:{previous}:{tasks[previous].status}:"
+        ):
+            return False
+    return True
+
+
+def verified_plan_retries(
+    store: FileProductStore,
+    snapshot: ConversationSnapshot,
+    project: ProjectView,
+    *,
+    stage_kinds: tuple[str, ...] = ("dataset", "train"),
 ) -> dict[str, DatasetRetrySource]:
-    """Select a successful rerun of the same Dataset input and signed plan attempt."""
+    """Recognize a single replacement, retaining all failed tasks as history."""
     tasks = {item.task_id: item for item in snapshot.external_tasks}
     requests = None
     selected = {}
     for run in snapshot.experiment_executions or ():
         ids = run.platform_task_ids
+        stage_kind = (run.stage_snapshot or {}).get("kind")
         if (
             run.role_id != "main"
             or run.project_id != project.project_id
             or run.plan_sequence != project.plan_sequence
             or not run.plan_attempt
-            or (run.stage_snapshot or {}).get("kind") != "dataset"
+            or not isinstance(stage_kind, str)
+            or stage_kind not in stage_kinds
             or len(ids) < 2
             or run.platform_task_id not in ids
             or project.conversation_id != snapshot.conversation_id
@@ -593,44 +695,72 @@ def verified_dataset_retries(
         )
         if requests is None:
             requests = store.load_workflow_execution_requests()
-        recipes = {
-            i: recipe
+        if stage_kind == "train" and (
+            winner != ids[-1] or not _follows_failed_callbacks(ids, tasks)
+        ):
+            continue
+        evidence = {
+            i: facts
             for i in ids
             if (
-                recipe := _dataset_recipe_for_attempt(
-                    tasks[i], requests.get("sdk:" + i), store, project, attempt
+                facts := _retry_evidence(
+                    tasks[i],
+                    requests.get("sdk:" + i),
+                    store,
+                    project,
+                    attempt,
+                    stage_kind,
                 )
             )
             is not None
         }
         if (
-            recipes.keys() != set(ids)
-            or len({r.source_path for r in recipes.values()}) != 1
+            len(evidence) != len(ids)
+            or len({facts.input_identity for facts in evidence.values()}) != 1
         ):
             continue
         try:
             dirs = tuple(
-                to_storage_api_path(recipes[i].output_directory) for i in failed
+                to_storage_api_path(path)
+                for i in failed
+                for path in evidence[i].output_dirs
             )
-            success_dir = PurePosixPath(
-                to_storage_api_path(recipes[winner].output_directory)
+            success_dirs = tuple(
+                PurePosixPath(to_storage_api_path(path))
+                for path in evidence[winner].output_dirs
             )
         except ValueError:
             continue
         if any(
-            success_dir.is_relative_to(d)
-            or PurePosixPath(d).is_relative_to(success_dir)
-            for d in dirs
+            success.is_relative_to(old) or PurePosixPath(old).is_relative_to(success)
+            for success in success_dirs
+            for old in dirs
         ):
             continue
-        selected[run.run_id] = DatasetRetrySource(ids, winner, dirs)
+        selected[run.run_id] = DatasetRetrySource(
+            ids,
+            winner,
+            dirs,
+            merged_model_path=evidence[winner].merged_model_path,
+            adapter_model_path=evidence[winner].output_dirs[0]
+            if evidence[winner].merged_model_path
+            else None,
+        )
     return selected
+
+
+def verified_dataset_retries(
+    store: FileProductStore, snapshot: ConversationSnapshot, project: ProjectView
+) -> dict[str, DatasetRetrySource]:
+    return verified_plan_retries(store, snapshot, project, stage_kinds=("dataset",))
 
 
 def verified_sdk_inference_paths(
     store: FileProductStore,
     project: ProjectView | None = None,
     model_evals: set[str] | None = None,
+    *,
+    plan_rows: list | None = None,
 ) -> dict[str, tuple[str, str]]:
     """Read frozen inference graphs owned by their signed Project task/attempt."""
     snapshot = store.load_snapshot()
@@ -645,7 +775,7 @@ def verified_sdk_inference_paths(
         if project
         else {}
     )
-    rows = None
+    rows = plan_rows
     for receipt in store.load_workflow_execution_requests().values():
         correlation = receipt.correlation
         if correlation is None:

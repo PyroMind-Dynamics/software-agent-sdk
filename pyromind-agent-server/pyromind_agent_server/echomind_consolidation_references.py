@@ -9,7 +9,10 @@ from hashlib import sha256
 from pathlib import Path, PurePosixPath
 
 from pyromind_agent_server.echomind_failure_evidence import redact_graph_failure_text
-from pyromind_agent_server.echomind_sdk_eval_consolidation import sdk_evaluation_assets
+from pyromind_agent_server.echomind_sdk_eval_consolidation import (
+    CustomEvalDefinition,
+    sdk_evaluation_assets,
+)
 from pyromind_agent_server.echomind_train_backend import (
     _WANDB_KEY_MARKER,
     _WANDB_KEY_PATTERN,
@@ -234,6 +237,16 @@ def consolidation_evaluation_reference(
                 evidence.conversation_id,
             )
             indexes, arguments = _evaluation_arguments(receipt.workflow)
+            if (
+                receipt.request_id != f"sdk:{evidence.eval.task_id}"
+                or PurePosixPath(arguments["script"]).name != "evaluate_inference.py"
+            ):
+                raise ValueError(
+                    "该 SDK 评测使用自定义执行器，需要已审阅的 Eval 配方。"
+                )
+        except (OSError, ValueError, TrainRuntimeError) as exc:
+            return {"runtime_blocker": _safe_text(str(exc))}
+        try:
             definition, directory, assets = sdk_evaluation_assets(
                 store, receipt, arguments, runtime_dir, read_asset
             )
@@ -248,9 +261,15 @@ def consolidation_evaluation_reference(
                 directory,
                 assets,
             )
-            return {"runtime_candidate": candidate, "assets": assets}
-        except (OSError, ValueError, TrainRuntimeError) as exc:
+            return {
+                "runtime_candidate": candidate,
+                "assets": assets,
+                "standard_sdk": True,
+            }
+        except CustomEvalDefinition as exc:
             return {"runtime_blocker": _safe_text(str(exc))}
+        except (OSError, ValueError, TrainRuntimeError) as exc:
+            return {"runtime_blocker": _safe_text(str(exc)), "standard_sdk": True}
     if versions is None:
         return {"runtime_blocker": "Eval 版本归档不可用。"}
     project = versions.project(evidence.conversation_id, context, create=False)

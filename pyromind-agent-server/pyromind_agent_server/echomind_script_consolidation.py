@@ -122,6 +122,16 @@ def save_script_compilation(
         return review
 
 
+def _select_eval_runtime(
+    authored: JsonObject | None, reference: JsonObject
+) -> tuple[JsonObject | None, object]:
+    candidate = reference.get("runtime_candidate")
+    generated = candidate if isinstance(candidate, dict) else None
+    if reference.get("standard_sdk") is not True and authored is not None:
+        return authored, None
+    return generated, reference.get("runtime_blocker")
+
+
 def build_script_compilation(
     project: ProjectInfo,
     context: ConsolidationContext,
@@ -175,15 +185,16 @@ def build_script_compilation(
             read_asset=read_replay_file,
         )
         if supplied.evaluator_runtime is None
+        or evidence.eval.source == "workflow_execution_request"
         else {}
     )
-    eval_candidate = evaluator.get("runtime_candidate")
+    eval_runtime, eval_blocker = _select_eval_runtime(
+        supplied.evaluator_runtime, evaluator
+    )
     candidates: dict[ConsolidationStageName, JsonObject | None] = {
         "dataset": source.runtime,
         "train": train_runtime,
-        "eval": supplied.evaluator_runtime
-        if supplied.evaluator_runtime is not None
-        else (eval_candidate if isinstance(eval_candidate, dict) else None),
+        "eval": eval_runtime,
     }
     assets: JsonObject = {
         "dataset": [asset.model_dump(mode="json") for asset in source.assets],
@@ -197,7 +208,7 @@ def build_script_compilation(
         "dataset": "缺少已验证的 Dataset 运行配方。",
         "train": "成功任务的训练工作流未匹配已知绑定，请补充 Train 配方。",
         "eval": _error_text(
-            evaluator.get("runtime_blocker"),
+            eval_blocker,
             request_context,
             "缺少可验证的评测工作流或版本资产，请补充 Eval 配方。",
         ),

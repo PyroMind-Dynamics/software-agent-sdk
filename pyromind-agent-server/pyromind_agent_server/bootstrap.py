@@ -370,6 +370,9 @@ def resource_limits_from_environment() -> ResourceLimits:
 
 def install_product_api(app: FastAPI) -> FastAPI:
     """Install the product API and own its runtime lifecycle."""
+    from pyromind_agent_server.api.batch_sample_runs import (
+        router as batch_sample_router,
+    )
     from pyromind_agent_server.api.demo_collection import (
         router as demo_collection_router,
     )
@@ -416,6 +419,7 @@ def install_product_api(app: FastAPI) -> FastAPI:
     app.include_router(create_product_router(ECHOMIND_PRODUCT_PROFILE))
     app.include_router(echomind_projects_router)
     app.include_router(lineage_router)
+    app.include_router(batch_sample_router)
     app.include_router(demo_collection_router)
     app.include_router(flywheel_router)
     app.include_router(echomind_chat_router)

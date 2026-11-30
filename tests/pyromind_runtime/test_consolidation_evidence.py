@@ -21,6 +21,7 @@ from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
+from pyromind_runtime.domain.experiment_plans import PlanInput, PlanOutput
 from pyromind_runtime.domain.pipeline import PipelineRun
 from pyromind_runtime.domain.preparation import PreparationPolicy, ProjectView
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, ExternalTaskState
@@ -242,8 +243,12 @@ def approved_evidence(evidence_store, request, inference_graph):
                 },
             }
         )
-        task = _task(identifier, "workflow_run").model_copy(
-            update={"correlation": correlation, "kind": kind}
+        task = ExternalTaskState.model_validate(
+            {
+                **_task(identifier, "workflow_run").model_dump(mode="json"),
+                "correlation": correlation,
+                "kind": "data_preparation" if kind == "evaluation" else kind,
+            }
         )
         tasks.append(task)
         receipt = _workflow(task).model_copy(
@@ -319,6 +324,50 @@ def test_sdk_consolidation_uses_frozen_graph_and_scoped_primary_receipt(
         select_consolidation_evidence(
             store, approved_project=project, task_ids={"train": "20"}
         )
+
+
+@pytest.mark.parametrize(
+    "approved_evidence", ["workflow_run", "evaluation"], indirect=True
+)
+def test_consolidation_uses_saved_train_outputs_without_a_plan_write(approved_evidence):
+    store, project = approved_evidence
+    train, eval_task = project.plan.tasks
+    train = train.model_copy(
+        update={"outputs": (PlanOutput(name="merged_model", kind="model"),)}
+    )
+    eval_task = eval_task.model_copy(
+        update={
+            "inputs": (
+                PlanInput(name="model", task_id=train.id, output_name="merged_model"),
+                eval_task.inputs[1],
+            )
+        }
+    )
+    project = project.model_copy(
+        update={"plan": project.plan.model_copy(update={"tasks": (train, eval_task)})}
+    )
+    snapshot = store.load_snapshot.return_value
+    train_run, eval_run = snapshot.experiment_executions
+    train_run = train_run.model_copy(
+        update={
+            "execution_outputs": {"merged_model": "/workspace/models/merged"},
+            "report_state": "not_started",
+        }
+    )
+    store.load_snapshot.return_value = snapshot.model_copy(
+        update={"experiment_executions": (train_run, eval_run)}
+    )
+    selected = select_consolidation_evidence(
+        store, approved_project=project, task_ids={"eval": "30"}
+    )
+    assert selected.eval.task_id == "30"
+
+    unverified = train_run.model_copy(update={"state": "failed"})
+    store.load_snapshot.return_value = snapshot.model_copy(
+        update={"experiment_executions": (unverified, eval_run)}
+    )
+    with pytest.raises(ConsolidationEvidenceError, match="No verified successful eval"):
+        select_consolidation_evidence(store, approved_project=project)
 
 
 def test_replay_is_verification_evidence_for_original_dataset(evidence_store: Mock):

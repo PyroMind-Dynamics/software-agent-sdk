@@ -1541,7 +1541,7 @@ def fixed_batch_validation(published: PublishedGraph) -> bool:
 
 
 def platform_run_inputs(
-    published: PublishedGraph, slot: RuntimeSlot
+    published: PublishedGraph, slot: RuntimeSlot | None
 ) -> tuple[str, dict[str, str]]:
     dataset = next((node for node in published.nodes if node.type == "dataset"), None)
     if dataset is None or "dataset_runtime" not in dataset.config:
@@ -1561,7 +1561,7 @@ def platform_run_inputs(
                     if isinstance(value, str)
                 }
             )
-    serving = slot.serving_inference
+    serving = slot.serving_inference if slot is not None else None
     frozen_models: set[str] | None = None
     for node in published.nodes:
         for name, input_port in node.inputs.items():

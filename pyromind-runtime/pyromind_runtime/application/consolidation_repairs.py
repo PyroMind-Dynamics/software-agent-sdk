@@ -107,7 +107,6 @@ def plan_repair(
         ), None
     command_id = f"{prefix}{digest}-{len(same) + 1}"
     path = repair_recipe_path(evidence, stage)
-    field = "evaluator_runtime" if stage == "eval" else "train_runtime"
     stage_instruction = (
         "按 data-processing 的 SDK 路径使用 prepare_pipeline、"
         "validate_workflow_dsl 和 submit_workflow，"
@@ -144,8 +143,20 @@ def plan_repair(
         "才完成本阶段。"
         if stage == "dataset"
         else (
+            "优先复用研发任务的实际工作流和版本化评分资产。"
+            f"将运行配置保存到 {path}，JSON 只含 evidence_sha256 和 evaluator_runtime。"
+            "workflow 直接内联带 nodes、edges 的完整平台图。"
+            "用 workflow_bindings 或 workflow_templates 绑定 candidate_model 和"
+            " validation_dataset。命令模板要同时指定 command_binding_path。"
+            "output_uri 使用包含 {graph_run_id} 的 Storage JSON 报告文件路径，"
+            "不是研发任务目录。将同一路径绑定到 workflow，"
+            "artifact_selection 填 evaluation_report。"
+            "校验结果、分析说明和取证记录写在配方之外。"
+        )
+        if stage == "eval"
+        else (
             "复用该研发任务的工作流、执行器端口和已归档的版本化资产。"
-            f"保存到 {path}，JSON 只含 evidence_sha256 和 {field}。"
+            f"保存到 {path}，JSON 只含 evidence_sha256 和 train_runtime。"
         )
     )
     prompt = (

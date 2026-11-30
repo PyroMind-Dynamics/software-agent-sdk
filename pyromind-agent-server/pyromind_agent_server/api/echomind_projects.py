@@ -133,6 +133,10 @@ from pyromind_agent_server.echomind_runtime_slots import (
     RuntimeSlotSetupRequest,
     RuntimeSlotStore,
 )
+from pyromind_agent_server.echomind_sample_batch import (
+    BatchSampleProgress,
+    read_run_sample_batch,
+)
 from pyromind_agent_server.echomind_sandbox_storage import (
     build_acquisition_storage,
     build_bound_evaluation_storage,
@@ -324,6 +328,7 @@ class EchoMindGraphRunDetail(BaseModel):
     run: GraphRun
     stage_runs: list[StageRun]
     task_runs: list[TaskRun]
+    sample_batch: BatchSampleProgress | None = None
 
 
 class CreateEchoMindCollectionSimulationRequest(BaseModel):
@@ -2251,6 +2256,7 @@ async def get_echomind_graph_run(
             )
     return EchoMindGraphRunDetail(
         run=run,
+        sample_batch=read_run_sample_batch(store.root, run),
         stage_runs=ProjectRunStore(store.root).list_for_graph_run(
             project_id=project_id,
             graph_run_id=run_id,

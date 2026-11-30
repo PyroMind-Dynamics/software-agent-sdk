@@ -608,12 +608,15 @@ class SnapshotProjector:
             update["execution"] = ExecutionBinding.model_validate(
                 event.payload["execution"]
             ).model_dump(mode="json")
-        if item.name == "ask_user" and isinstance(item.details, dict):
+        if isinstance(item.details, dict):
             user_input = item.details.get("user_input")
-            if isinstance(user_input, dict) and user_input.get("status") in {
-                "cancelled",
-                "interrupted",
-            }:
+            if isinstance(user_input, dict) and (
+                "questions" in user_input
+                or (
+                    item.name == "ask_user"
+                    and user_input.get("status") in {"cancelled", "interrupted"}
+                )
+            ):
                 details = update.get("details", item.details)
                 update["details"] = {
                     **(details if isinstance(details, dict) else {}),
@@ -726,6 +729,32 @@ class SnapshotProjector:
             event.run_id is not None and event.run_id != resolved.run_id
         ):
             return snapshot
+        operation = (
+            self._find(snapshot, "operation", resolved.operation_id)
+            if resolved.operation_id is not None
+            else None
+        )
+        if isinstance(operation, TimelineOperation):
+            details = operation.details if isinstance(operation.details, dict) else {}
+            snapshot = self._replace(
+                snapshot,
+                operation.model_copy(
+                    update={
+                        "details": {
+                            **details,
+                            "user_input": {
+                                "request_id": request_id,
+                                "status": outcome,
+                                "questions": [
+                                    question.model_dump(mode="json")
+                                    for question in resolved.questions
+                                ],
+                                "answers": event.payload.get("answers", []),
+                            },
+                        }
+                    }
+                ),
+            )
         if resolved.task_run_id is not None:
             return snapshot.model_copy(update={"pending_inputs": remaining})
         run_id = event.run_id or resolved.run_id
@@ -758,32 +787,6 @@ class SnapshotProjector:
             # Persist the gate with the resolution so a crash before the
             # execution.policy.updated event cannot reopen automatic turns.
             update["automatic_turns_suspended"] = True
-            operation = (
-                self._find(snapshot, "operation", resolved.operation_id)
-                if resolved.operation_id is not None
-                else None
-            )
-            if (
-                isinstance(operation, TimelineOperation)
-                and operation.name == "ask_user"
-            ):
-                details = (
-                    operation.details if isinstance(operation.details, dict) else {}
-                )
-                snapshot = self._replace(
-                    snapshot,
-                    operation.model_copy(
-                        update={
-                            "details": {
-                                **details,
-                                "user_input": {
-                                    "request_id": request_id,
-                                    "status": outcome,
-                                },
-                            }
-                        }
-                    ),
-                )
         return snapshot.model_copy(update=update)
 
     def _on_execution_policy_updated(

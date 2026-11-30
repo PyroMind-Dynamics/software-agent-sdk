@@ -168,6 +168,9 @@ class ObservationDatasetFile(ContractModel):
 
 class ObservationReportDetails(ContractModel):
     project_id: str
+    graph_run_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     project_node_id: str
     report_version_ids: tuple[str, ...]
     metrics: tuple[StageAnalysisMetric, ...] = ()
@@ -227,6 +230,7 @@ class SourcePage(ContractModel):
 
 class SeriesPage(ContractModel):
     project_id: str
+    graph_run_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
     project_node_id: str
     run_id: str
     config_version: str

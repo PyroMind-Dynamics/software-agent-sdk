@@ -40,7 +40,7 @@ from pyromind_runtime.ports.storage import (
 )
 
 
-_TRAINING_METRICS = tuple(
+TRAINING_METRICS = tuple(
     MetricConfig(key=key, title=key, axis="training_step", axis_key="step")
     for key in ("loss", "eval_loss", "learning_rate", "reward")
 )
@@ -119,7 +119,7 @@ def project_observations(
             current_runs[run.task_id] = run
     external = {task.task_id: task for task in snapshot.external_tasks}
     panels = tuple(
-        PanelConfig(project_node_id=stage.id, metrics=_TRAINING_METRICS)
+        PanelConfig(project_node_id=stage.id, metrics=TRAINING_METRICS)
         for stage in stages.values()
         if stage.kind == "train"
     )

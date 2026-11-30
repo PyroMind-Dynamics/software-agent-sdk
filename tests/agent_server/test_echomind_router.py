@@ -120,11 +120,17 @@ def test_echomind_manager_planning_and_development_capabilities_are_explicit():
         "terminal",
         "ask_user",
         "set_preparation_plan",
+        "validate_workflow_dsl",
+        "get_storage_url",
+        "review_reward_cases",
         "request_reward_bundle_review",
     }
     assert ECHOMIND_PRODUCT_PROFILE.skill_allowlist == (
         "model-evaluation-preparation",
         "rubric-elicitation",
+        "avi-baseline-evaluation",
+        "inference-evaluation",
+        "workflow-execution",
     )
     assert ECHOMIND_MANAGER_PROFILE.usage_id == "echomind-manager"
     assert "propose_runtime_resources" in ECHOMIND_MANAGER_DEVELOPMENT_TOOLS

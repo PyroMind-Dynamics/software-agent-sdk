@@ -218,10 +218,19 @@ _SECRET_VALUE = re.compile(
 )
 
 
-def _validate_credentials(value: object, *, wandb_reference: bool) -> None:
+def _validate_credentials(
+    value: object, *, wandb_reference: bool, path: tuple[str | int, ...] = ()
+) -> None:
     if isinstance(value, dict):
         for key, item in value.items():
+            field = (*path, key)
             if _SECRET_FIELD.search(re.sub(r"[^a-z0-9]", "", key.casefold())):
+                if item is False and field == (
+                    "verification",
+                    "output_uri_binding",
+                    "credential_assignment_in_command",
+                ):
+                    continue
                 if (
                     key == "dataflow_credential_task_id"
                     and isinstance(item, str)
@@ -236,10 +245,12 @@ def _validate_credentials(value: object, *, wandb_reference: bool) -> None:
                 ):
                     continue
                 raise ValueError("Persisted workflow contains a credential field.")
-            _validate_credentials(item, wandb_reference=wandb_reference)
+            _validate_credentials(item, wandb_reference=wandb_reference, path=field)
     elif isinstance(value, list):
-        for item in value:
-            _validate_credentials(item, wandb_reference=wandb_reference)
+        for index, item in enumerate(value):
+            _validate_credentials(
+                item, wandb_reference=wandb_reference, path=(*path, index)
+            )
     elif isinstance(value, str) and (
         _SECRET_VALUE.search(value)
         or any(
@@ -548,8 +559,6 @@ def _validate_stage_config(
     inputs: Mapping[str, ProjectNodeInput],
     task_id: str,
 ) -> JsonObject | None:
-    if not isinstance(config.get("workflow"), dict):
-        raise ValueError(f"Node {node.id} needs an inline frozen workflow.")
     validate_persisted_payload(config)
     _validate_credentials(
         config,
@@ -558,6 +567,8 @@ def _validate_stage_config(
         ),
     )
     if node.type == "dataset":
+        if not isinstance(config.get("workflow"), dict):
+            raise ValueError(f"Node {node.id} needs an inline frozen workflow.")
         DatasetWorkflowConfig.model_validate(config).validate_workflow_inputs(
             input_ports=inputs
         )
@@ -575,41 +586,65 @@ def _validate_workflow_render(
         "node_id": node.id,
         "graph_run_id": "consolidation-probe-run",
     }
-    output_uri = config.get("output_uri")
-    if not isinstance(output_uri, str) or not any(
-        field == "graph_run_id" for _, field, _, _ in Formatter().parse(output_uri)
+    errors: list[str] = []
+    workflow = config.get("workflow")
+    if not isinstance(workflow, dict) or not all(
+        isinstance(workflow.get(key), list) for key in ("nodes", "edges")
     ):
-        raise ValueError(f"Stage {node.id} needs a run-specific output_uri.")
-    try:
-        output_uri = normalize_workspace_path(output_uri.format_map(values))
-        artifact_uri = config.get("artifact_uri")
-        if artifact_uri is not None:
-            if not isinstance(artifact_uri, str):
-                raise ValueError("Invalid artifact_uri.")
-            artifact_uri = normalize_workspace_path(artifact_uri.format_map(values))
-            if (
-                not artifact_uri.startswith(f"{output_uri}/")
-                and artifact_uri != output_uri
-            ):
-                raise ValueError("Artifact must be inside the run-specific output.")
-    except (KeyError, ValueError) as exc:
-        raise ValueError(
-            f"Stage {node.id} has an invalid output or artifact path."
-        ) from exc
+        errors.append(
+            f"Node {node.id} needs an inline frozen workflow with workflow.nodes "
+            "and workflow.edges arrays."
+        )
     selection = "merged_model" if node.type == "train" else "evaluation_report"
     if config.get("artifact_selection") != selection:
-        raise ValueError(f"Stage {node.id} must select {selection}.")
-    if selection == "evaluation_report" and not output_uri.endswith(".json"):
-        raise ValueError(
-            f"Stage {node.id} output_uri must be the evaluation JSON report."
-        )
+        errors.append(f"Stage {node.id} must select {selection} in artifact_selection.")
+
+    template = config.get("output_uri")
+    output_uri = None
+    try:
+        if not isinstance(template, str) or not any(
+            field == "graph_run_id" for _, field, _, _ in Formatter().parse(template)
+        ):
+            errors.append(
+                f"Stage {node.id} needs a run-specific output_uri "
+                "with {graph_run_id}."
+            )
+        if isinstance(template, str):
+            output_uri = normalize_workspace_path(template.format_map(values))
+    except (AttributeError, IndexError, KeyError, ValueError):
+        errors.append(f"Stage {node.id} has an invalid output_uri template.")
+
+    artifact = config.get("artifact_uri")
+    artifact_uri = None
+    if artifact is not None:
+        try:
+            if not isinstance(artifact, str):
+                raise ValueError("Invalid artifact_uri.")
+            artifact_uri = normalize_workspace_path(artifact.format_map(values))
+        except (AttributeError, IndexError, KeyError, ValueError):
+            errors.append(f"Stage {node.id} has an invalid artifact_uri template.")
+
+    if output_uri is not None:
+        if selection == "evaluation_report" and not output_uri.endswith(".json"):
+            errors.append(
+                f"Stage {node.id} output_uri must be the evaluation JSON report."
+            )
+        if (
+            artifact_uri is not None
+            and artifact_uri != output_uri
+            and not artifact_uri.startswith(f"{output_uri}/")
+        ):
+            errors.append("Artifact must be inside the run-specific output.")
+    if errors:
+        raise ValueError(" ".join(errors))
+    assert output_uri is not None
     probes = {port: f"/workspace/consolidation-probe/{port}" for port in inputs}
     spec = TrainWorkflowSpec.model_validate(
         {
             "task_name": "consolidation-probe",
             "cluster": "probe",
             "conversation_id": "probe",
-            "workflow": config["workflow"],
+            "workflow": workflow,
             "workflow_path": config.get("workflow_path"),
             "wandb_credential_task_id": config.get("wandb_credential_task_id"),
             "bindings": config.get("workflow_bindings", {}),

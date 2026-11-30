@@ -20,6 +20,29 @@ from pyromind_runtime.domain.workflow_execution import WorkflowExecutionRequest
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 
 
+class CustomEvalDefinition(ValueError):
+    """An SDK definition which requires a reviewed custom evaluator."""
+
+
+def _require_standard_definition(
+    definition: JsonObject, run_id: str, arguments: dict[str, str]
+) -> None:
+    inference = definition.get("inference")
+    if (
+        definition.get("run_id") != run_id
+        or not isinstance(inference, dict)
+        or not isinstance(model := inference.get("model_path"), str)
+        or from_storage_api_path(model)
+        != from_storage_api_path(arguments["--model-reference"])
+    ):
+        raise ValueError("SDK 评测运行 ID 或模型与工作流不匹配。")
+    if any(
+        definition.get(key)
+        for key in ("report_spec", "business_scoring", "frozen_reward")
+    ):
+        raise CustomEvalDefinition("自定义评测定义需要提供已审阅的 Eval 配方。")
+
+
 def sdk_evaluation_assets(
     store: FileProductStore,
     receipt: WorkflowExecutionRequest,
@@ -70,21 +93,11 @@ def sdk_evaluation_assets(
     if definition is None:
         if read is None:
             raise ValueError("缺少已关联的评测定义，请登录 Project 读取 SDK 评测产物。")
-        definition, worker_digest = _read_verified_definition(
+        definition, worker_digest = _read_archived_definition(
             read, root, run_id, arguments
         )
-    inference = definition.get("inference")
-    if (
-        definition.get("run_id") != run_id
-        or not isinstance(inference, dict)
-        or not isinstance(model := inference.get("model_path"), str)
-        or from_storage_api_path(model)
-        != from_storage_api_path(arguments["--model-reference"])
-        or definition.get("report_spec")
-        or definition.get("business_scoring")
-        or definition.get("frozen_reward")
-    ):
-        raise ValueError("SDK 评测运行、模型或附加评分资产与工作流不匹配。")
+    else:
+        _require_standard_definition(definition, run_id, arguments)
     expected = definition.get("runtime_sha256")
     digests = _bundle_digests(runtime_dir, expected, worker_digest)
     if digests is None:
@@ -161,27 +174,18 @@ def _registered_definition(
         "plan_task_id": scope.task_id,
         "attempt": scope.attempt,
     }
-    paths = {
-        "definition_path": "evaluation-definition.json",
-        "report_path": "report.json",
-        "metrics_path": "metrics.json",
-    }
+    definition_path = source.get("definition_path")
     if (
         str(run.run_id) != run_id
         or pipeline_definition_fingerprint(run.definition) != run.fingerprint
         or from_storage_api_path(run.output_dir) != root
         or run.submission_status != "submitted"
-        or result.get("status") != "succeeded"
-        or result.get("evaluation_status") != "validated"
-        or result.get("report_status") != "ready"
         or any(source.get(key) != value for key, value in identity.items())
-        or any(
-            not isinstance(value := source.get(key), str)
-            or from_storage_api_path(value) != f"{root}/{name}"
-            for key, name in paths.items()
-        )
+        or not isinstance(definition_path, str)
+        or from_storage_api_path(definition_path)
+        != f"{root}/evaluation-definition.json"
     ):
-        raise ValueError("SDK 评测定义、报告或指标的回执与选定成功任务不一致。")
+        raise ValueError("SDK 评测运行定义的回执与选定成功任务不一致。")
     return run.definition
 
 
@@ -239,7 +243,7 @@ def _manifest_digest(
     return digest
 
 
-def _read_verified_definition(
+def _read_archived_definition(
     read: Callable[[str], bytes],
     root: str,
     run_id: str,
@@ -248,23 +252,5 @@ def _read_verified_definition(
     definition = _read_document(read, root, "evaluation-definition.json")
     manifest = _read_document(read, root, "run_manifest.json")
     worker_digest = _manifest_digest(manifest, definition, run_id, arguments)
-    report = _read_document(read, root, "report.json")
-    metrics = _read_document(read, root, "metrics.json")
-    artifacts = report.get("artifacts")
-    if report.get("metrics") != metrics or not metrics:
-        raise ValueError("SDK 评测报告与 metrics.json 的指标不一致。")
-    if (
-        not isinstance(artifacts, dict)
-        or any(
-            not isinstance(path := artifacts.get(name), str)
-            or from_storage_api_path(path) != f"{root}/{name}"
-            for name in ("metrics.json", "predictions.jsonl")
-        )
-        or report.get("status") != "succeeded"
-        or report.get("evaluation_status") != "validated"
-        or report.get("report_status") != "ready"
-    ):
-        raise ValueError(
-            "SDK 评测报告尚未验证通过，或报告引用的产物与本次任务目录不符。"
-        )
+    _require_standard_definition(definition, run_id, arguments)
     return definition, worker_digest

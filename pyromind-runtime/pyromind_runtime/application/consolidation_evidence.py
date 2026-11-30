@@ -71,7 +71,9 @@ def select_consolidation_evidence(
 
     snapshot = store.load_snapshot()
     tasks = _successful_development_tasks(
-        snapshot.external_tasks, conversation_id=snapshot.conversation_id
+        snapshot.external_tasks,
+        conversation_id=snapshot.conversation_id,
+        include_sdk_evaluations=approved_project is not None,
     )
     candidates: dict[Stage, list[ConsolidationStageEvidence]] = {
         stage: [] for stage in _STAGES
@@ -140,7 +142,11 @@ def select_consolidation_evidence(
             or workflow_contains_training_node(receipt.workflow)
         ):
             stage = "train"
-        elif task.kind == "data_preparation":
+        elif (
+            task.kind == "data_preparation"
+            and receipt.correlation
+            and receipt.correlation.task_kind == "data_preparation"
+        ):
             stage = "dataset"
         else:
             continue
@@ -209,10 +215,12 @@ def _approved_sdk_tasks(
         task = tasks.get(run.platform_task_id or "")
         correlation = task.correlation if task else None
         reference = correlation.execution if correlation else None
+        stage = stages[planned[run.task_id].stage_id] or ""
         if (
             task
             and correlation
             and correlation.type == "main"
+            and (correlation.task_kind != "evaluation" or stage == "eval")
             and (
                 not approved_project.cluster
                 or not correlation.cluster
@@ -225,12 +233,35 @@ def _approved_sdk_tasks(
             and reference.attempt == run.plan_attempt
             and store.verify_task_correlation(correlation)
         ):
-            scoped[task.task_id] = stages[planned[run.task_id].stage_id] or ""
+            scoped[task.task_id] = stage
     required = model_evaluation_tasks(approved_project, store.preparation_policy())
     if required:
-        rows = recover_plan_delivery_rows(snapshot, approved_project)
+        recovered = {
+            row["id"]: row
+            for row in recover_plan_delivery_rows(snapshot, approved_project)
+        }
+        for run in latest.values():
+            if (
+                run.state != "succeeded"
+                or scoped.get(run.platform_task_id or "") != "train"
+            ):
+                continue
+            outputs = {**run.execution_outputs, **run.delivery_outputs}
+            if not outputs:
+                continue
+            prior = recovered.get(run.task_id, {})
+            verified = prior.get("verified_outputs")
+            recovered[run.task_id] = {
+                **prior,
+                "id": run.task_id,
+                "verified_outputs": {
+                    **(verified if isinstance(verified, dict) else {}),
+                    **outputs,
+                },
+            }
+        rows = list(recovered.values())
         for identifier, paths in verified_sdk_inference_paths(
-            store, approved_project, required
+            store, approved_project, required, plan_rows=rows
         ).items():
             if scoped.get(identifier) != "eval":
                 continue
@@ -289,7 +320,10 @@ def successful_dataset_recipe_runs(
 
 
 def _successful_development_tasks(
-    tasks: tuple[ExternalTaskState, ...], *, conversation_id: str
+    tasks: tuple[ExternalTaskState, ...],
+    *,
+    conversation_id: str,
+    include_sdk_evaluations: bool = False,
 ) -> dict[str, ExternalTaskState]:
     counts = Counter(task.task_id for task in tasks)
     return {
@@ -301,7 +335,11 @@ def _successful_development_tasks(
         and task.graph_run_id is None
         and task.correlation is not None
         and task.correlation.conversation_id == conversation_id
-        and task.correlation.task_kind == task.kind
+        and task.correlation.external_task_kind == task.kind
+        and (
+            task.correlation.task_kind != "evaluation"
+            or (include_sdk_evaluations and task.correlation.execution is not None)
+        )
     }
 
 
