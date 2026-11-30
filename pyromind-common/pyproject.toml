@@ -19,7 +19,7 @@ dependencies = [
     "tree-sitter>=0.25",
     "tree-sitter-bash>=0.25",
     "binaryornot>=0.4.4",
-    "cachetools",
+    "cachetools>=7.1.7",
     "libtmux>=0.53.0",
     "PyJWT>=2",
     "func-timeout>=4.3.5",

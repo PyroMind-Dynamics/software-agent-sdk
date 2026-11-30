@@ -1,10 +1,13 @@
+import asyncio
 import json
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.plan_artifact_delivery import (
     InvalidPlanDelivery,
+    delivery_key,
     validate_plan_report,
 )
 from pyromind_runtime.application.plan_execution import (
@@ -14,7 +17,9 @@ from pyromind_runtime.application.plan_execution import (
     with_platform_states,
 )
 from pyromind_runtime.application.sdk_execution_metadata import verified_dataset_retries
-from pyromind_runtime.domain.preparation import ProjectView
+from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.events import ProductEvent
+from pyromind_runtime.domain.preparation import PreparationPolicy, ProjectView
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, ExternalTaskState
 from pyromind_runtime.domain.task_correlation import (
     ProjectTaskReference,
@@ -221,3 +226,122 @@ def test_ambiguous_dataset_tasks_never_collapse(dataset_attempt, variant):
     verified_store.load_workflow_execution_requests.return_value = receipts
     current = snapshot.model_copy(update={"external_tasks": (first, second)})
     assert not verified_dataset_retries(verified_store, current, project)
+
+
+@pytest.mark.parametrize("prior_state", ["succeeded", "failed"])
+async def test_train_waits_for_current_dataset_outputs_while_report_is_running(
+    dataset_attempt, monkeypatch, tmp_path, prior_state
+):
+    store, snapshot, project, run = dataset_attempt
+    definition = project.model_dump(mode="json")
+    definition["plan"]["stages"].append(
+        {"id": "training", "kind": "train", "name": "Training"}
+    )
+    definition["plan"]["tasks"].append(
+        {
+            "id": "train",
+            "name": "Train",
+            "stage_id": "training",
+            "kind": "train",
+            "inputs": [
+                {"name": "samples", "task_id": "prelabel", "output_name": "data"}
+            ],
+        }
+    )
+    project = ProjectView.model_validate(definition)
+    failed = "/workspace/1446/train.jsonl"
+    succeeded = "/workspace/1447/train.jsonl"
+    previous = run.model_copy(
+        update={
+            "report_state": "registering",
+            "report_evidence_key": "earlier-source",
+            "state": prior_state,
+            "execution_outputs": {"data": failed},
+            "delivery_outputs": {"data": failed},
+        }
+    )
+    for external in snapshot.external_tasks:
+        store.append(
+            ProductEvent(
+                conversation_id="chat",
+                type="external_task.submitted",
+                payload={
+                    **external.model_dump(mode="json"),
+                    "output_dir": f"/workspace/{external.task_id}",
+                },
+            )
+        )
+    store.append(
+        ProductEvent(
+            conversation_id="chat",
+            type="experiment_execution.changed",
+            payload={"execution": previous.model_dump(mode="json")},
+        )
+    )
+    policy = PreparationPolicy.model_validate(
+        {"workflow_nodes": [{"id": "prepare", "name": "Dataset"}]}
+    )
+    monkeypatch.setattr(store, "preparation_policy", lambda: policy)
+    adapter = Mock(
+        harness_id="pi",
+        prepare_project_report=AsyncMock(),
+        read_workspace_text=AsyncMock(),
+    )
+    runtime = ConversationRuntime(
+        tmp_path / "sessions",
+        {"pi": adapter},
+        versions=Mock(),
+        observation_storage_factory=Mock(),
+    )
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    monkeypatch.setattr(runtime, "_artifact_versions", lambda *_: [])
+    monkeypatch.setattr(runtime, "_queue_stage_analyses", AsyncMock())
+    queue = Mock()
+    monkeypatch.setattr(runtime, "_queue_task", queue)
+    active = Mock(
+        adapter=adapter,
+        context=RequestContext(user_id="owner", cookie="test-session"),
+        plan_projection_lock=asyncio.Lock(),
+        stopping=False,
+    )
+    active.handle.session_id = "chat"
+    report_finished = asyncio.Event()
+
+    async def wait_for_report():
+        await report_finished.wait()
+
+    worker = asyncio.create_task(wait_for_report())
+    runtime._stage_analysis_workers[delivery_key(run, "report")] = worker
+    try:
+        for path in (failed, succeeded):
+            row = {
+                "id": "prelabel",
+                "stage_id": "prepare",
+                "business_status": "failed"
+                if prior_state == "failed" and path == failed
+                else "completed",
+                "verified_outputs": {"data": path},
+                "attempt": 1,
+            }
+            adapter.read_workspace_text.return_value = json.dumps({"tasks": [row]})
+            rows = await runtime._capture_plan_progress(active, store)
+            assert rows
+            projected = runtime._plan_attempt(
+                store.load_snapshot(), project, "prelabel"
+            )
+            assert projected and projected.platform_task_id == "1447"
+            assert projected.report_state == "registering" and not worker.done()
+            assert failed not in [
+                *projected.execution_outputs.values(),
+                *projected.delivery_outputs.values(),
+            ]
+            if path == failed:
+                queue.assert_not_called()
+            else:
+                queue.assert_called_once()
+                assert json.loads(queue.call_args.args[4].splitlines()[-1])[
+                    "inputs"
+                ] == {"samples": succeeded}
+    finally:
+        report_finished.set()
+        await worker

@@ -2605,7 +2605,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "binaryornot", specifier = ">=0.4.4" },
-    { name = "cachetools" },
+    { name = "cachetools", specifier = ">=7.1.7" },
     { name = "cryptography", specifier = ">=44" },
     { name = "deprecation", specifier = ">=2.1.0" },
     { name = "filelock", specifier = ">=3.20.1" },
