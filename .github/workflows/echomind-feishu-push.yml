@@ -24,6 +24,7 @@ jobs:
                   import os
                   import uuid
                   from pathlib import Path
+                  from urllib.error import HTTPError
                   from urllib.request import Request, urlopen
 
                   def post(path, payload, token=None):
@@ -34,8 +35,14 @@ jobs:
                           "https://open.feishu.cn/open-apis/" + path,
                           data=json.dumps(payload).encode(), headers=headers,
                       )
-                      with urlopen(request, timeout=20) as response:
-                          result = json.load(response)
+                      try:
+                          with urlopen(request, timeout=20) as response:
+                              result = json.load(response)
+                      except HTTPError as error:
+                          detail = json.load(error)
+                          raise RuntimeError(
+                              f"Feishu returned HTTP {error.code}, API code {detail.get('code')}"
+                          ) from error
                       if result["code"] != 0:
                           raise RuntimeError(f"Feishu rejected the request (code {result['code']})")
                       return result
