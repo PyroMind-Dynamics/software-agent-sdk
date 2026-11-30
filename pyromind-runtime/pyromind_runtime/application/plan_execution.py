@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 
 from pyromind_runtime.application.model_evaluation_plan import (
@@ -261,17 +262,43 @@ def _platform_task_ids(run: ExperimentExecutionView) -> set[str]:
     return ids
 
 
+@dataclass(frozen=True)
+class DatasetRetrySource:
+    task_ids: tuple[str, ...]
+    selected: str
+    failed_output_dirs: tuple[str, ...]
+
+    def scope(self, run: ExperimentExecutionView) -> ExperimentExecutionView:
+        selected = run.model_copy(
+            update={
+                "platform_task_id": self.selected,
+                "platform_task_ids": (self.selected,),
+            }
+        )
+        if run.platform_task_id != self.selected and run.state in {
+            "failed",
+            "cancelled",
+        }:
+            return selected.model_copy(
+                update={"state": "waiting_analysis", "waiting_reason": None}
+            )
+        return selected
+
+
 def plan_delivery_source(
     run: ExperimentExecutionView,
     sdk_receipts: dict[str, tuple[str, str]] | None,
     *,
     task: ExperimentTask | None = None,
     statuses: Mapping[str, str] | None = None,
+    dataset_retry: DatasetRetrySource | None = None,
 ) -> ExperimentExecutionView:
     """Scope a report to receipts relevant to the current result."""
     identities = run.platform_task_ids
     if len(identities) < 2:
         return run
+    if dataset_retry is not None and dataset_retry.task_ids == identities:
+        return dataset_retry.scope(run)
     latest = identities[-1]
     if (
         task is not None
@@ -968,6 +995,7 @@ def with_platform_states(
     pipelines: Iterable[PipelineRun] = (),
     *,
     sdk_receipts: dict[str, tuple[str, str]] | None = None,
+    dataset_retries: Mapping[str, DatasetRetrySource] | None = None,
 ) -> ConversationSnapshot:
     receipts = {
         pipeline.task_id: pipeline for pipeline in pipelines if pipeline.task_id
@@ -989,12 +1017,13 @@ def with_platform_states(
             sdk_receipts if model_eval else None,
             task=plan_tasks.get(run.task_id) if run.role_id == "main" else None,
             statuses=statuses,
+            dataset_retry=dataset_retries.get(run.run_id) if dataset_retries else None,
         )
         identities = source.platform_task_ids or (
             (source.platform_task_id,) if source.platform_task_id else ()
         )
         if source.platform_task_id != run.platform_task_id:
-            run = run.model_copy(update={"platform_task_id": source.platform_task_id})
+            run = source.model_copy(update={"platform_task_ids": run.platform_task_ids})
         retry = (
             model_evaluation_retry(run, tasks, receipts, sdk_receipts)
             if model_eval

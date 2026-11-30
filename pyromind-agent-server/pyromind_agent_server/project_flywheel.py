@@ -18,6 +18,10 @@ from pyromind_agent_server.echomind_model_reports import GraphModelReportStore
 from pyromind_agent_server.echomind_platform_tracer import is_platform_tracer_script
 from pyromind_agent_server.echomind_projects import ProjectStore
 from pyromind_agent_server.echomind_publication import PublicationStore
+from pyromind_agent_server.echomind_run_lineage import (
+    observe_archived_batch,
+    reconcile_saved_report,
+)
 from pyromind_agent_server.echomind_runtime_access import platform_request_token
 from pyromind_agent_server.echomind_runtime_credentials import RuntimeCredentialStore
 from pyromind_agent_server.echomind_runtime_factory import (
@@ -98,7 +102,14 @@ class ProjectFlywheelServices:
         self.cipher = cipher
         self.recorded_storage = recorded_storage
         self.projects = ProjectStore(projects_root)
-        self.report_service = ProjectModelReports(GraphModelReportStore(projects_root))
+        self.report_service = ProjectModelReports(
+            GraphModelReportStore(
+                projects_root,
+                on_report_saved=lambda run: reconcile_saved_report(
+                    Path(projects_root), run
+                ),
+            )
+        )
         self.schedule_store = FileBatchScheduleStore(projects_root)
         self.deployment_store = FileDeploymentStore(projects_root)
 
@@ -497,6 +508,14 @@ class ProjectFlywheelServices:
                 sealed_before=receipt.created_at,
             )
             write_model(path, receipt)
+            if receipt.run_id:
+                observe_archived_batch(
+                    self.root,
+                    runtime.project.project.project_id,
+                    receipt.run_id,
+                    receipt.batch_id,
+                    archive_directory,
+                )
 
         if not runtime.admin_key:
             verify_archive()

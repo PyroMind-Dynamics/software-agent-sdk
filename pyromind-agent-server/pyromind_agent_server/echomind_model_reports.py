@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import shlex
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,13 @@ from pyromind_runtime.domain.storage_paths import normalize_workspace_path
 class GraphModelReportStore:
     """Adapt immutable GraphRun evidence to the product model-report catalog."""
 
-    def __init__(self, projects_root: Path | str) -> None:
+    def __init__(
+        self,
+        projects_root: Path | str,
+        *,
+        on_report_saved: Callable[[GraphRun], None] | None = None,
+    ) -> None:
+        self.on_report_saved = on_report_saved
         self.root = Path(projects_root)
         self.runs = GraphRunStore(self.root)
         self.stages = ProjectRunStore(self.root)
@@ -30,37 +37,48 @@ class GraphModelReportStore:
     def list_candidates(self, project_id: str) -> list[ModelEvaluationRecord]:
         records: list[ModelEvaluationRecord] = []
         for run in self.runs.list(project_id):
-            if run.status != "succeeded":
-                continue
-            record = self._candidate(run)
-            if record is None:
-                continue
-            try:
-                cached = read_model(
-                    self._cache_path(project_id, record.candidate_id),
-                    ModelEvaluationRecord,
-                )
-            except FileNotFoundError:
-                cached = None
-            if cached is not None and (
-                cached.project_id == record.project_id
-                and cached.candidate_id == record.candidate_id
-                and cached.release_digest == record.release_digest
-                and cached.report_uri == record.report_uri
-                and cached.model_uri == record.model_uri
-                and cached.report_artifact_id == record.report_artifact_id
-            ):
-                record = cached.model_copy(
-                    update={
-                        "training_base_uri": record.training_base_uri,
-                        "deployment_model_uri": record.deployment_model_uri,
-                    }
-                )
-            records.append(record)
+            record = self.candidate_for_run(run)
+            if record is not None:
+                records.append(record)
         return sorted(records, key=lambda item: item.created_at, reverse=True)
+
+    def candidate_for_run(
+        self, run: GraphRun, stages: list[StageRun] | None = None
+    ) -> ModelEvaluationRecord | None:
+        if run.status != "succeeded":
+            return None
+        record = self._candidate(run, stages)
+        if record is None:
+            return None
+        try:
+            cached = read_model(
+                self._cache_path(run.project_id, record.candidate_id),
+                ModelEvaluationRecord,
+            )
+        except FileNotFoundError:
+            cached = None
+        if cached is not None and (
+            cached.project_id == record.project_id
+            and cached.candidate_id == record.candidate_id
+            and cached.release_digest == record.release_digest
+            and cached.report_uri == record.report_uri
+            and cached.model_uri == record.model_uri
+            and cached.report_artifact_id == record.report_artifact_id
+        ):
+            record = cached.model_copy(
+                update={
+                    "training_base_uri": record.training_base_uri,
+                    "deployment_model_uri": record.deployment_model_uri,
+                }
+            )
+        return record
 
     def save_report(self, record: ModelEvaluationRecord) -> None:
         write_model(self._cache_path(record.project_id, record.candidate_id), record)
+        if self.on_report_saved is not None:
+            self.on_report_saved(
+                self.runs.load(project_id=record.project_id, run_id=record.run_id)
+            )
 
     def _cache_path(self, project_id: str, candidate_id: str) -> Path:
         return (
@@ -69,10 +87,13 @@ class GraphModelReportStore:
             / f"{canonical_uuid(candidate_id, kind='candidate')}.json"
         )
 
-    def _candidate(self, run: GraphRun) -> ModelEvaluationRecord | None:
-        stages = self.stages.list_for_graph_run(
-            project_id=run.project_id, graph_run_id=run.run_id
-        )
+    def _candidate(
+        self, run: GraphRun, stages: list[StageRun] | None = None
+    ) -> ModelEvaluationRecord | None:
+        if stages is None:
+            stages = self.stages.list_for_graph_run(
+                project_id=run.project_id, graph_run_id=run.run_id
+            )
         successful = [stage for stage in stages if stage.status == "succeeded"]
         evaluators = [stage for stage in successful if stage.node_type == "evaluator"]
         if not evaluators:

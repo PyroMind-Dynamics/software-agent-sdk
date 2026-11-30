@@ -7,6 +7,7 @@ from pathlib import PurePosixPath
 
 from pyromind_runtime.application.plan_artifact_delivery import (
     InvalidPlanDelivery,
+    is_superseded_output,
     validate_plan_report,
 )
 from pyromind_runtime.application.stage_analysis import ROLES
@@ -34,6 +35,8 @@ async def prepare_report_outputs(
     row: dict,
     directories: tuple[str, ...],
     on_tool: Callable[[str | None], None],
+    *,
+    failed_output_dirs: tuple[str, ...] = (),
 ) -> dict[str, str]:
     primary = task.report_output
     assert primary is not None
@@ -41,12 +44,24 @@ async def prepare_report_outputs(
     evidence_paths = row.get("evidence_paths") or []
     if not isinstance(outputs, dict) or not isinstance(evidence_paths, list):
         raise InvalidPlanDelivery("invalid_output", "evidence_paths")
+    outputs = {
+        key: path
+        for key, path in outputs.items()
+        if not isinstance(path, str)
+        or not is_superseded_output(path, failed_output_dirs)
+    }
     paths = {
         from_storage_api_path(v)
         for v in [*outputs.values(), *evidence_paths]
-        if isinstance(v, str) and v.startswith("/")
+        if isinstance(v, str)
+        and v.startswith("/")
+        and not is_superseded_output(v, failed_output_dirs)
     }
-    roots = {PurePosixPath(from_storage_api_path(p)) for p in directories}
+    roots = {
+        PurePosixPath(from_storage_api_path(p))
+        for p in directories
+        if not is_superseded_output(p, failed_output_dirs)
+    }
     ids: list[str] = list(
         dict.fromkeys(
             [
@@ -64,6 +79,8 @@ async def prepare_report_outputs(
         if not isinstance(value, str):
             raise ValueError("Expected an evidence path")
         path = from_storage_api_path(value)
+        if is_superseded_output(path, failed_output_dirs):
+            raise InvalidPlanDelivery("invalid_output", "superseded_platform_output")
         if path not in paths and not any(
             PurePosixPath(path).is_relative_to(root) for root in roots
         ):
@@ -75,7 +92,13 @@ async def prepare_report_outputs(
             workspace_path = scope_path(args.get("path"))
             path = to_storage_api_path(workspace_path)
             if method == "list_evidence":
-                names = sorted(storage.list(path))
+                names = sorted(
+                    name
+                    for name in storage.list(path)
+                    if not is_superseded_output(
+                        f"{workspace_path}/{name}", failed_output_dirs
+                    )
+                )
                 for name in names:
                     if name and name not in {".", ".."} and "/" not in name:
                         paths.add(f"{workspace_path}/{name}")
@@ -129,6 +152,12 @@ async def prepare_report_outputs(
             for file in files:
                 if isinstance(file, dict) and isinstance(file.get("path"), str):
                     scope_path(file["path"])
+        references = body.get("evidence_paths")
+        if isinstance(references, list) and any(
+            isinstance(path, str) and is_superseded_output(path, failed_output_dirs)
+            for path in references
+        ):
+            raise InvalidPlanDelivery("invalid_output", "superseded_platform_output")
         check_persistable(body)
         payload = canonical(body).encode()
         if len(payload) > 48 * 1024:
@@ -146,6 +175,7 @@ async def prepare_report_outputs(
             {k: to_storage_api_path(v) for k, v in mapped.items()},
             require_schema_version=True,
             draft_report=body,
+            failed_output_dirs=failed_output_dirs,
         )
         if (run.stage_snapshot or {}).get("kind") == "dataset":
             if not isinstance(files, list):

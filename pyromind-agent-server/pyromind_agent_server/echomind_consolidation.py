@@ -10,6 +10,10 @@ from typing import Literal
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, computed_field
 
 from pyromind_agent_server.echomind_dataset_runtime import DatasetWorkflowConfig
+from pyromind_agent_server.echomind_development_lineage import (
+    archive_adoption,
+    pin_adopted_nodes,
+)
 from pyromind_agent_server.echomind_graph_runs import GraphRunStore
 from pyromind_agent_server.echomind_projects import (
     ProjectGraph,
@@ -142,6 +146,7 @@ class _ReviewedReplay(BaseModel):
     evidence_sha256: str
     proposal: ConsolidationProposal | None = None
     dataset_replay: ConsolidationDatasetReplay | None = None
+    assets: JsonObject = Field(default_factory=dict)
 
 
 def compilation_path(store: ProjectStore, context: ConsolidationContext) -> Path:
@@ -704,11 +709,30 @@ def apply_consolidation(
             raise ValueError(
                 "此方案缺少与当前配方匹配的真实换批验证，请重新生成并验证。"
             )
-        return store.save(
+        replay = recorded.dataset_replay.model_dump(mode="json")
+        nodes = pin_adopted_nodes(
+            project_id,
+            draft.nodes,
+            context.evidence_sha256,
+            expected_proposal_sha256,
+            recorded.assets,
+            replay,
+        )
+        adopted = store.save(
             ProjectInfo(
                 project=current.project,
                 graph=current.graph.model_copy(
-                    update={"nodes": draft.nodes, "edges": draft.edges}
+                    update={"nodes": nodes, "edges": draft.edges}
                 ),
             )
         )
+        archive_adoption(
+            store.root,
+            adopted,
+            context.evidence_sha256,
+            expected_proposal_sha256,
+            recorded.assets,
+            replay,
+            conversations_root,
+        )
+        return adopted

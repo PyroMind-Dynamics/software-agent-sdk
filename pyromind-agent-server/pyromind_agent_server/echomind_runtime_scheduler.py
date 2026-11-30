@@ -11,6 +11,7 @@ from uuid import UUID, uuid4, uuid5
 from pydantic import BaseModel, ConfigDict, Field
 
 from pyromind_agent_server.echomind_dataset_runtime import DatasetRuntimeExecutor
+from pyromind_agent_server.echomind_development_lineage import archive_release
 from pyromind_agent_server.echomind_graph_runs import (
     ACTIVE_GRAPH_RUN_STATUSES,
     ActiveGraphRunExistsError,
@@ -26,6 +27,10 @@ from pyromind_agent_server.echomind_graph_runs import (
     RuntimeFailure,
     TaskRun,
 )
+from pyromind_agent_server.echomind_lineage_policy import lineage_enabled
+from pyromind_agent_server.echomind_lineage_submission import (
+    observe_platform_submission,
+)
 from pyromind_agent_server.echomind_projects import (
     ProjectInfo,
     ProjectNode,
@@ -35,6 +40,13 @@ from pyromind_agent_server.echomind_projects import (
 from pyromind_agent_server.echomind_publication import (
     PublicationStore,
     PublishedGraph,
+    ordered_graph_nodes,
+)
+from pyromind_agent_server.echomind_run_lineage import (
+    archive_graph_run,
+    bound_input_evidence,
+    mark_lineage_pending,
+    recover_pending_lineage,
 )
 from pyromind_agent_server.echomind_runtime_contracts import (
     ArtifactReplayRuntimeExecutor,
@@ -176,6 +188,8 @@ class RuntimeGraphScheduler:
                 require_runtime_slot=trigger == "tracer_batch",
             )
             run = self.graph_run_store.create(
+                lineage_recording=lineage_enabled(project_id),
+                lineage_cluster=project.project.cluster,
                 project_id=project_id,
                 release_id=published.release_id,
                 release_digest=published.content_sha256,
@@ -186,6 +200,8 @@ class RuntimeGraphScheduler:
                 source_tracer_resource_id=source_tracer_resource_id,
                 source_batch_id=source_batch_id,
             )
+            if run.lineage_recording:
+                archive_release(self.projects_root, published)
             if run.execution_mode != execution_mode:
                 raise RuntimeSchedulerError(
                     "This request ID belongs to a different GraphRun execution mode."
@@ -237,7 +253,7 @@ class RuntimeGraphScheduler:
             raise RuntimeSchedulerError("Failed stage belongs to another GraphRun")
         handoff = _repair_handoff_for_failure(run, stage, run.failure)
         if handoff is not None:
-            self.graph_run_store.save(
+            self._save_run(
                 run.model_copy(
                     update={"repair_handoffs": [*run.repair_handoffs, handoff]}
                 )
@@ -332,7 +348,7 @@ class RuntimeGraphScheduler:
                 original = self.graph_run_store.load(
                     project_id=project_id, run_id=original.run_id
                 )
-                original = self.graph_run_store.save(
+                original = self._save_run(
                     original.model_copy(
                         update={
                             "status": "failed",
@@ -355,6 +371,8 @@ class RuntimeGraphScheduler:
                     new_run_id=restart.run_id,
                 )
             run = self.graph_run_store.create(
+                lineage_recording=lineage_enabled(project_id),
+                lineage_cluster=project.project.cluster,
                 project_id=project_id,
                 release_id=published.release_id,
                 release_digest=published.content_sha256,
@@ -365,6 +383,8 @@ class RuntimeGraphScheduler:
                 repair_of_run_id=original.run_id,
                 run_id=restart.run_id,
             )
+            if run.lineage_recording:
+                archive_release(self.projects_root, published)
             return self._advance_locked(
                 project=project, published=published, run_id=run.run_id
             )
@@ -386,7 +406,7 @@ class RuntimeGraphScheduler:
         )
         reused: set[str] = set()
         reused_stage_ids: set[str] = set()
-        for node in _topological_nodes(published):
+        for node in ordered_graph_nodes(published):
             stage = _latest_stage_for_node(old_stages, node.id)
             if (
                 node != old_nodes.get(node.id)
@@ -602,7 +622,7 @@ class RuntimeGraphScheduler:
                             }
                         )
                     )
-            return self.graph_run_store.save(
+            return self._save_run(
                 run.model_copy(
                     update={
                         "status": "paused",
@@ -649,7 +669,7 @@ class RuntimeGraphScheduler:
                         }
                     )
                 )
-            self.graph_run_store.save(
+            self._save_run(
                 run.model_copy(update={"status": "running", "failure": None})
             )
         return self.advance(
@@ -756,7 +776,7 @@ class RuntimeGraphScheduler:
                         }
                     )
                 )
-                self.graph_run_store.save(
+                self._save_run(
                     run.model_copy(
                         update={
                             "status": "waiting_external",
@@ -767,7 +787,7 @@ class RuntimeGraphScheduler:
                     )
                 )
             else:
-                self.graph_run_store.save(
+                self._save_run(
                     run.model_copy(
                         update={
                             "status": "running",
@@ -791,7 +811,7 @@ class RuntimeGraphScheduler:
             )
             if run.status not in ACTIVE_GRAPH_RUN_STATUSES:
                 return run
-            run = self.graph_run_store.save(
+            run = self._save_run(
                 run.model_copy(
                     update={
                         "status": "paused",
@@ -844,7 +864,7 @@ class RuntimeGraphScheduler:
                         }
                     )
                 )
-            return self.graph_run_store.save(
+            return self._save_run(
                 run.model_copy(
                     update={
                         "status": "canceled",
@@ -893,6 +913,7 @@ class RuntimeGraphScheduler:
                     project_dir.name,
                     owner_user_id=None,
                 )
+                recover_pending_lineage(self.projects_root, project.project.project_id)
                 run = self.graph_run_store.active(project.project.project_id)
                 if run is None or run.status == "paused":
                     continue
@@ -1010,7 +1031,7 @@ class RuntimeGraphScheduler:
         if run.status in {"succeeded", "failed", "canceled", "paused"}:
             return run
         if run.status == "pending":
-            run = self.graph_run_store.save(
+            run = self._save_run(
                 run.model_copy(update={"status": "running", "started_at": utc_now()})
             )
 
@@ -1090,7 +1111,7 @@ class RuntimeGraphScheduler:
                 stage = self.stage_run_store.save(
                     stage.model_copy(update={"status": "waiting_external"})
                 )
-                run = self.graph_run_store.save(
+                run = self._save_run(
                     run.model_copy(
                         update={
                             "status": "waiting_external",
@@ -1109,6 +1130,11 @@ class RuntimeGraphScheduler:
                     or run
                 )
 
+            if run.lineage_recording and stage.lineage_inputs is None:
+                bindings = bound_input_evidence(run, node, stage, stages, inputs)
+                stage = self.stage_run_store.save(
+                    stage.model_copy(update={"lineage_inputs": bindings})
+                )
             context = self._stage_context(published, run, stage, inputs)
             executor = self.executor_registry.get(stage.executor)
             try:
@@ -1135,7 +1161,7 @@ class RuntimeGraphScheduler:
                         category="validation",
                         message=f"{type(exc).__name__}: {exc}",
                     )
-                run = self.graph_run_store.save(
+                run = self._save_run(
                     run.model_copy(
                         update={"status": "running", "current_stage_ids": []}
                     )
@@ -1166,7 +1192,7 @@ class RuntimeGraphScheduler:
             stage = self.stage_run_store.save(
                 stage.model_copy(update={"task_runs": [*stage.task_runs, task]})
             )
-            run = self.graph_run_store.save(
+            run = self._save_run(
                 run.model_copy(
                     update={
                         "status": "waiting_external",
@@ -1306,7 +1332,8 @@ class RuntimeGraphScheduler:
         uncertain = task.model_copy(update={"status": "unknown"})
         self._wait_for_task(run=run, stage=stage, task=uncertain, message=stage.message)
         try:
-            submitted = executor.submit(context, task)
+            with observe_platform_submission(self.projects_root, run, stage, task):
+                submitted = executor.submit(context, task)
         except RuntimeCredentialUnavailableError as exc:
             return self._wait_for_task(
                 run=run,
@@ -1385,7 +1412,7 @@ class RuntimeGraphScheduler:
         )
         self.stage_run_store.save(stage)
         self._save_task(run=run, task=task)
-        return self.graph_run_store.save(
+        return self._save_run(
             run.model_copy(
                 update={
                     "status": "waiting_external",
@@ -1430,6 +1457,12 @@ class RuntimeGraphScheduler:
                 ]
             }
         )
+
+    def _save_run(self, run: GraphRun) -> GraphRun:
+        mark_lineage_pending(self.projects_root, run)
+        saved = self.graph_run_store.save(run)
+        archive_graph_run(self.projects_root, saved)
+        return saved
 
     def _save_task(self, *, run: GraphRun, task: TaskRun) -> None:
         self.graph_run_store.save_task_run(
@@ -1534,7 +1567,7 @@ class RuntimeGraphScheduler:
             item.handoff_id != handoff.handoff_id for item in handoffs
         ):
             handoffs = [*handoffs, handoff]
-        return self.graph_run_store.save(
+        return self._save_run(
             run.model_copy(
                 update={
                     "status": "paused",
@@ -1574,7 +1607,7 @@ class RuntimeGraphScheduler:
                 category="infrastructure",
                 message=f"{type(exc).__name__}: {exc}",
             )
-        return self.graph_run_store.save(
+        return self._save_run(
             run.model_copy(
                 update={
                     "status": "succeeded",
@@ -1593,7 +1626,7 @@ class RuntimeGraphScheduler:
         stages: list[StageRun],
     ) -> ProjectNode | None:
         succeeded = {stage.node_id for stage in stages if stage.status == "succeeded"}
-        for node in _topological_nodes(published):
+        for node in ordered_graph_nodes(published):
             if node.id in succeeded:
                 continue
             predecessors = _predecessors(published, node.id)
@@ -1824,27 +1857,6 @@ def _artifact_ref_uri(value: Any) -> str | None:
         if isinstance(uri, str) and ("://" in uri or uri.startswith("/")):
             return uri
     return None
-
-
-def _topological_nodes(published: PublishedGraph) -> list[ProjectNode]:
-    nodes_by_id = {node.id: node for node in published.nodes}
-    indegree = {node.id: 0 for node in published.nodes}
-    adjacency = {node.id: [] for node in published.nodes}
-    for edge in published.edges:
-        indegree[edge.target] += 1
-        adjacency[edge.source].append(edge.target)
-    ready = [node.id for node in published.nodes if indegree[node.id] == 0]
-    ordered: list[ProjectNode] = []
-    while ready:
-        node_id = ready.pop(0)
-        ordered.append(nodes_by_id[node_id])
-        for target in adjacency[node_id]:
-            indegree[target] -= 1
-            if indegree[target] == 0:
-                ready.append(target)
-    if len(ordered) != len(published.nodes):
-        raise RuntimeSchedulerError("PublishedGraph is not acyclic")
-    return ordered
 
 
 def _latest_stage_for_node(

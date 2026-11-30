@@ -15,7 +15,6 @@ from harness_adapter.pi_adapter.adapter import _PiSession
 from harness_adapter.pi_adapter.persistence import PiSessionFiles
 from pyromind_agent_server.echomind_consolidation import TrainReaderProbe
 from pyromind_common.tools.utils import pyromind_api_client
-from pyromind_common.tools.workflow import task_submission
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.domain.commands import UserMessageCommand
 from pyromind_runtime.domain.content import TextContent
@@ -39,7 +38,19 @@ def pi_stop_session(tmp_path):
 
 
 @pytest.fixture
-def sdk_terminal_run(tmp_path, monkeypatch):
+def isolated_sdk_access_key_cache():
+    condition = pyromind_api_client._access_key_cache_condition
+    with condition:
+        pyromind_api_client._access_key_cache.clear()
+    try:
+        yield
+    finally:
+        with condition:
+            pyromind_api_client._access_key_cache.clear()
+
+
+@pytest.fixture
+def sdk_terminal_run(tmp_path, monkeypatch, isolated_sdk_access_key_cache):
     async def run(app: web.Application, script: str) -> str:
         key = "atomic-sdk-access-key"
         cluster = "cn-east-1#pre2"
@@ -75,7 +86,7 @@ def sdk_terminal_run(tmp_path, monkeypatch):
         app.middlewares.append(capture)
         app.router.add_post("/v1/chat/completions", model)
         monkeypatch.setenv("LLM_API_KEY", "atomic-local-model-key")
-        monkeypatch.setattr(task_submission, "get_api_key", lambda **kwargs: key)
+        monkeypatch.setattr(pyromind_api_client, "get_api_key", lambda **kwargs: key)
         root = tmp_path / "sdk-conversations"
         runtime = ConversationRuntime(
             root,

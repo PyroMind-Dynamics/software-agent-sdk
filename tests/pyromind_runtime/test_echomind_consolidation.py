@@ -1,3 +1,5 @@
+import hashlib
+import json
 from pathlib import Path
 from unittest.mock import Mock
 from uuid import uuid4
@@ -15,6 +17,8 @@ from pyromind_agent_server.echomind_consolidation import (
     compile_consolidation,
     consolidation_context,
 )
+from pyromind_agent_server.echomind_development_lineage import archive_release
+from pyromind_agent_server.echomind_lineage_storage import ArchiveOutbox
 from pyromind_agent_server.echomind_projects import (
     ProjectEdge,
     ProjectGraph,
@@ -322,6 +326,111 @@ def test_reviews_and_applies_original_project(
     assert platform_run_inputs(
         published, RuntimeSlot(project_id=project.project.project_id)
     ) == ("source_batch", {})
+
+
+def test_release_links_exact_reviewed_revision(
+    tmp_path, project, context, proposal, train_reader_probe, monkeypatch
+):
+    service = ProjectPublicationService(tmp_path)
+    store = ProjectStore(tmp_path)
+    box = ArchiveOutbox(tmp_path, project.project.project_id)
+
+    def adopt_and_publish(current, task_revision, replay_ids):
+        train = context.evidence.train.model_copy(update={"revision": task_revision})
+        evidence = context.evidence.model_copy(update={"train": train})
+        monkeypatch.setattr(
+            echomind_consolidation,
+            "select_consolidation_evidence",
+            lambda *_args, **_kwargs: evidence,
+        )
+        review = consolidation_context(current, tmp_path)
+        plan = proposal.model_copy(update={"evidence_sha256": review.evidence_sha256})
+        digest = canonical_sha256(plan.model_dump(mode="json"))
+        replay = ConsolidationDatasetReplay(
+            train_reader_probes=(train_reader_probe, train_reader_probe),
+            dataset_runtime_sha256=canonical_sha256(plan.dataset_runtime),
+            task_ids=replay_ids,
+            source_kinds=("jsonl", "jsonl"),
+            source_fingerprints=("a" * 64, "b" * 64),
+            train_fingerprints=("c" * 64, "d" * 64),
+            train_rows=(1, 1),
+            val_rows=(1, 1),
+        )
+        save_script_compilation(
+            store,
+            current,
+            review,
+            ConsolidationCompilation(
+                evidence_sha256=review.evidence_sha256,
+                proposal=plan,
+                stages=(),
+                blockers=(),
+                dataset_replay=replay,
+            ),
+            tmp_path,
+        )
+        adopted = apply_consolidation(
+            store,
+            current,
+            conversations_root=tmp_path,
+            task_ids={},
+            proposal=plan,
+            expected_proposal_sha256=digest,
+        )
+        return service.publish(
+            project=adopted, published_by="42", publication_mode="production"
+        ), digest
+
+    monkeypatch.setenv("PYROMIND_PROJECT_LINEAGE_ENABLED", "0")
+    legacy, _ = adopt_and_publish(project, 1, ("100", "101"))
+    monkeypatch.setenv("PYROMIND_PROJECT_LINEAGE_ENABLED", "1")
+    delayed_adoption = Mock()
+    with monkeypatch.context() as patch:
+        patch.setattr(echomind_consolidation, "archive_adoption", delayed_adoption)
+        first, first_digest = adopt_and_publish(
+            service.reopen(project=project), 1, ("100", "101")
+        )
+    documents = {}
+
+    def put(path, payload):
+        documents[path] = payload
+        return hashlib.sha256(payload).hexdigest(), len(payload)
+
+    def links(release):
+        nodes = json.loads(documents[f"releases/{release.release_id}/assets.json"])[
+            "nodes"
+        ]
+        return {n["node_id"]: n["adoption_file"] for n in nodes}
+
+    writer = Mock()
+    writer.put.side_effect = put
+    box.flush(writer)
+    first_manifest = f"releases/{first.release_id}/assets.json"
+    original_digest = hashlib.sha256(documents[first_manifest]).hexdigest()
+    assert all(path and box.entry(path) is None for path in links(first).values())
+    delayed_adoption.assert_called_once()
+    echomind_consolidation.archive_adoption(*delayed_adoption.call_args.args)
+    latest, latest_digest = adopt_and_publish(
+        service.reopen(project=project), 2, ("102", "103")
+    )
+
+    archive_release(tmp_path, first)
+    archive_release(tmp_path, legacy)
+    box.flush(writer)
+    assert box.status() == "verified"
+    entry = box.entry(first_manifest)
+    assert entry and entry["sha256"] == original_digest
+    assert set(links(legacy).values()) == {None}
+    for release, digest, train_revision, replay_ids in (
+        (first, first_digest, 1, ["100", "101"]),
+        (latest, latest_digest, 2, ["102", "103"]),
+    ):
+        receipts = {
+            node: json.loads(documents[path]) for node, path in links(release).items()
+        }
+        assert {r["proposal_sha256"] for r in receipts.values()} == {digest}
+        assert receipts["train"]["development_evidence"]["revision"] == train_revision
+        assert receipts["prepare"]["dataset_replay"]["task_ids"] == replay_ids
 
 
 @pytest.mark.parametrize("authored_dataset", [False, True])

@@ -7,13 +7,13 @@ import json
 import shlex
 from pathlib import Path
 
+import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from harness_adapter.pi_adapter import PiAdapter
 from pyromind_agent_server.agent_profiles.pyromind import PYROMIND_TOOL_ALLOWLIST
 from pyromind_common.tools.utils import pyromind_api_client
-from pyromind_common.tools.workflow import task_submission
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.domain.commands import UserMessageCommand
 from pyromind_runtime.domain.content import TextContent
@@ -22,6 +22,8 @@ from pyromind_runtime.ports.harness import SessionSpec
 
 from .test_native_preparation import stream
 
+
+pytestmark = pytest.mark.usefixtures("isolated_sdk_access_key_cache")
 
 SDK_KEY = "platform-sdk-test-access-key"
 CLUSTER = "cn-east-1#pre2"
@@ -144,7 +146,7 @@ async def test_main_terminal_uses_sdk_after_file_tools_are_withdrawn(
     app.router.add_get("/api/v1/sandboxes/existing/files/read", sandbox_file)
     app.router.add_delete("/api/v1/sandboxes/existing/files/delete", delete_file)
     monkeypatch.setenv("LLM_API_KEY", "local-model-key")
-    monkeypatch.setattr(task_submission, "get_api_key", access_key)
+    monkeypatch.setattr(pyromind_api_client, "get_api_key", access_key)
     root = tmp_path / "conversations"
     adapter = PiAdapter(root, terminal_backend="os-sandbox")
     runtime = ConversationRuntime(root, adapter, default_harness_id="pi")

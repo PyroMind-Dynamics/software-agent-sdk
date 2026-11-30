@@ -22,6 +22,8 @@ from pyromind_agent_server.config import (
 from pyromind_agent_server.echomind_acquisition_tasks import (
     EchoMindAcquisitionTaskManager,
 )
+from pyromind_agent_server.echomind_development_lineage import build_development_archive
+from pyromind_agent_server.echomind_lineage_storage import run_lineage_delivery
 from pyromind_agent_server.echomind_projects import ProjectStore
 from pyromind_agent_server.echomind_publication import (
     ProjectLifecycleError,
@@ -203,6 +205,7 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
     runtime = ConversationRuntime(
         service.conversations_dir,
         adapters,
+        development_lineage=build_development_archive(projects_root, versions),
         default_harness_id=backend,
         preparation_store=preparation_store,
         graph_repair_submitter=GraphRepairProposals(projects_root),
@@ -371,6 +374,7 @@ def install_product_api(app: FastAPI) -> FastAPI:
         router as demo_collection_router,
     )
     from pyromind_agent_server.api.echomind_chat import router as echomind_chat_router
+    from pyromind_agent_server.api.echomind_lineage import router as lineage_router
     from pyromind_agent_server.api.echomind_observations import (
         router as observations_router,
     )
@@ -411,6 +415,7 @@ def install_product_api(app: FastAPI) -> FastAPI:
     app.include_router(create_product_router())
     app.include_router(create_product_router(ECHOMIND_PRODUCT_PROFILE))
     app.include_router(echomind_projects_router)
+    app.include_router(lineage_router)
     app.include_router(demo_collection_router)
     app.include_router(flywheel_router)
     app.include_router(echomind_chat_router)
@@ -501,6 +506,17 @@ async def start_product_runtime(app: FastAPI) -> None:
             )
             app.state.echomind_graph_poller = graph_poller
             await graph_poller.start()
+            app.state.echomind_lineage_task = asyncio.create_task(
+                run_lineage_delivery(
+                    projects_root,
+                    build_runtime_credential_store(
+                        projects_root, getattr(app.state, "config", None)
+                    ),
+                    stop,
+                    recorded_storage=runtime.recorded_lineage_storage,
+                ),
+                name="echomind-lineage-delivery",
+            )
 
         if (
             runtime.task_monitor is not None
@@ -520,6 +536,10 @@ async def stop_product_runtime(app: FastAPI) -> None:
     if flywheel_stop is not None:
         flywheel_stop.set()
         await app.state.echomind_flywheel_task
+        lineage_task = getattr(app.state, "echomind_lineage_task", None)
+        if lineage_task is not None:
+            await lineage_task
+            app.state.echomind_lineage_task = None
         app.state.echomind_flywheel_stop = None
         app.state.echomind_flywheel_task = None
     graph_poller = getattr(app.state, "echomind_graph_poller", None)

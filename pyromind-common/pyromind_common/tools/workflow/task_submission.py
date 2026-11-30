@@ -23,6 +23,7 @@ from pyromind_common.tools.utils.platform_env import (
 )
 from pyromind_common.tools.utils.pyromind_api_client import (
     get_api_key,
+    get_cached_api_key,
     get_pyromind_api_client,
 )
 from pyromind_runtime.domain.task_correlation import TaskCorrelation, TaskOrigin
@@ -151,6 +152,7 @@ def create_workflow_api_client(
     auth_token: str | None,
     headers: dict[str, str],
     timeout: int = 30,
+    cache_access_key: bool = False,
 ) -> PyroMindAPIClient:
     """Create the authenticated client used by every workflow-producing tool."""
     if not auth_token:
@@ -158,8 +160,9 @@ def create_workflow_api_client(
     route = platform_client_route(headers, cluster=cluster, env=env)
     env, _ = platform_cluster_target(route)
 
+    resolve_key = get_cached_api_key if cache_access_key else get_api_key
     access_key = _retry_transient(
-        lambda: get_api_key(
+        lambda: resolve_key(
             env=env,
             auth_token=auth_token,
             origin_headers=platform_headers(headers, route=route),

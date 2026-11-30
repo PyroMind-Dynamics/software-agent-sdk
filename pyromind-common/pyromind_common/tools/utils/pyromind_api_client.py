@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import base64
 import gzip
+import hashlib
 import json
 import os
 import time
 from functools import lru_cache
+from threading import Condition
 from typing import TYPE_CHECKING, Any
 
 import httpx
 import jwt
+from cachetools import TTLCache, cached
+from pydantic import SecretStr
 
 from pyromind_common.tools.utils.platform_env import (
     cluster_header,
@@ -36,6 +40,11 @@ _SENSITIVE_DATA_REQUEST_TTL_SECONDS = 60
 _SENSITIVE_DATA_REQUEST_SECRET_ENV = "PYROMIND_SENSITIVE_DATA_REQUEST_SECRET"
 _LEGACY_AGENT_REQUEST_SECRET_ENV = "PYROMIND_AGENT_ACCESS_KEY_REQUEST_SECRET"
 _DEV_SECRET_KEY = "Kij823420JITRE21i21248cbsxhuexvS"
+
+_access_key_cache: TTLCache[tuple[str, str], SecretStr] = TTLCache(
+    maxsize=256, ttl=1800, timer=lambda: time.monotonic()
+)
+_access_key_cache_condition = Condition()
 
 
 class AccessKeyExchangeError(RuntimeError):
@@ -205,6 +214,52 @@ def get_api_key(
         raise AccessKeyExchangeError("Portal response is missing accessKey")
 
     return access_key
+
+
+def _access_key_cache_key(
+    env: str | None,
+    auth_token: str,
+    origin_headers: dict[str, str],
+    _timeout: int,
+) -> tuple[str, str]:
+    if route := cluster_header(origin_headers):
+        env, _ = platform_cluster_target(route)
+    headers = _build_access_key_request_headers(origin_headers, auth_token=auth_token)
+    fingerprint = hashlib.sha256(
+        json.dumps(headers, sort_keys=True).encode()
+    ).hexdigest()
+    return _access_key_url(env), fingerprint
+
+
+@cached(
+    cache=_access_key_cache,
+    key=_access_key_cache_key,
+    condition=_access_key_cache_condition,
+)
+def _cached_api_key(
+    env: str | None,
+    auth_token: str,
+    origin_headers: dict[str, str],
+    timeout: int,
+) -> SecretStr:
+    return SecretStr(
+        get_api_key(
+            env=env,
+            auth_token=auth_token,
+            origin_headers=origin_headers,
+            timeout=timeout,
+        )
+    )
+
+
+def get_cached_api_key(
+    env: str | None,
+    auth_token: str,
+    origin_headers: dict[str, str],
+    timeout: int = 30,
+) -> str:
+    """Reuse the account key for thirty minutes within the same login and route."""
+    return _cached_api_key(env, auth_token, origin_headers, timeout).get_secret_value()
 
 
 def decompress_gzip_base64_data(value: str) -> Any:

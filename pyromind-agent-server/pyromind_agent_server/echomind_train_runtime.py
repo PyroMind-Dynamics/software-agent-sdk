@@ -45,6 +45,9 @@ class TrainRuntimeError(RuntimeError):
 
 
 class TrainTaskState(BaseModel):
+    observed_model_files: tuple[str, ...] = Field(
+        default=(), exclude_if=lambda v: not v
+    )
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     status: TrainTaskStatus
@@ -281,6 +284,11 @@ class TrainRuntimeExecutor:
                     metadata={
                         "source_uri": artifact_uri,
                         "provider_task_id": task_run.provider_run_id,
+                        **(
+                            {"observed_model_files": list(state.observed_model_files)}
+                            if state.observed_model_files
+                            else {}
+                        ),
                     },
                 )
             ],

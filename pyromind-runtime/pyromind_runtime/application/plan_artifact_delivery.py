@@ -25,6 +25,7 @@ from pyromind_runtime.domain.experiment_plans import ExperimentTask
 from pyromind_runtime.domain.observations import ObservationDatasetFile
 from pyromind_runtime.domain.stage_analysis import ReportIssue
 from pyromind_runtime.domain.storage_paths import (
+    StoragePathError,
     normalize_workspace_path,
     to_storage_api_path,
 )
@@ -55,6 +56,19 @@ class InvalidPlanDelivery(ValueError):
         super().__init__(code)
         self.code = code
         self.field = field
+
+
+def is_superseded_output(path: str, failed_output_dirs: tuple[str, ...]) -> bool:
+    if not failed_output_dirs or not path.startswith("/"):
+        return False
+    try:
+        normalized = PurePosixPath(to_storage_api_path(path))
+        return any(
+            normalized.is_relative_to(to_storage_api_path(directory))
+            for directory in failed_output_dirs
+        )
+    except StoragePathError:
+        return True
 
 
 def delivery_key(run: ExperimentExecutionView, name: str) -> str:
@@ -109,6 +123,7 @@ def register_plan_delivery(
     context: RequestContext,
     *,
     platform_output_dirs: tuple[str, ...] = (),
+    failed_output_dirs: tuple[str, ...] = (),
 ) -> ArtifactVersion:
     project = versions.project(scope, context)
     assert project is not None
@@ -172,6 +187,7 @@ def register_plan_delivery(
         paths,
         referenced_outputs=frozenset(replacements),
         platform_output_dirs=platform_output_dirs,
+        failed_output_dirs=failed_output_dirs,
         require_schema_version=report_output is not None,
         freeze_attribution=True,
     )
@@ -223,6 +239,7 @@ def validate_plan_report(
     *,
     referenced_outputs: frozenset[str] = frozenset(),
     platform_output_dirs: tuple[str, ...] = (),
+    failed_output_dirs: tuple[str, ...] = (),
     require_schema_version: bool = False,
     freeze_attribution: bool = False,
     draft_report: dict | None = None,
@@ -277,6 +294,11 @@ def validate_plan_report(
         check_paths.update(
             to_storage_api_path(file.path) for file in dataset_report_files(document)
         )
+    if any(
+        is_superseded_output(path, failed_output_dirs)
+        for path in check_paths.union(paths.values())
+    ):
+        raise InvalidPlanDelivery("invalid_output", "superseded_platform_output")
     for path in sorted(check_paths):
         parent = str(PurePosixPath(path).parent)
         if parent not in directories:

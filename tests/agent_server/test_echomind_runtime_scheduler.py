@@ -13,6 +13,12 @@ from pyromind_agent_server.echomind_evaluator_runtime import (
     EvaluatorTaskState,
 )
 from pyromind_agent_server.echomind_graph_runs import RuntimeFailure
+from pyromind_agent_server.echomind_lineage_storage import ArchiveOutbox
+from pyromind_agent_server.echomind_lineage_submission import (
+    attempt_prefix,
+    observe_platform_submission,
+    record_prepared_workflow,
+)
 from pyromind_agent_server.echomind_projects import (
     ProjectEdge,
     ProjectGraph,
@@ -29,6 +35,10 @@ from pyromind_agent_server.echomind_publication import (
     PublicationStore,
     PublishedGraph,
     RuntimeRequirements,
+)
+from pyromind_agent_server.echomind_run_lineage import (
+    get_lineage_run,
+    list_lineage_runs,
 )
 from pyromind_agent_server.echomind_runtime_contracts import (
     ExternalTaskIntent,
@@ -1542,3 +1552,102 @@ def test_graph_start_waits_for_manual_deployment_under_project_lease(tmp_path):
             inputs=_run_inputs("batch"),
         )
     assert scheduler.graph_run_store.list(project_id) == []
+
+
+def test_new_lineage_pins_consumed_stage_and_legacy_read_never_backfills(tmp_path):
+    root = tmp_path / "projects"
+    project, published = _published_project(root, with_runtime_slot=True)
+    pid = project.project.project_id
+    scheduler = RuntimeGraphScheduler(projects_root=root)
+    run = scheduler.start(
+        project=project,
+        published=published,
+        request_id="new",
+        inputs=_run_inputs("batch-1"),
+        trigger="tracer_batch",
+        source_tracer_resource_id="tracer-1",
+        source_batch_id="batch-1",
+    )
+    box = ArchiveOutbox(root, pid)
+    assert box.entry(f"runs/{run.run_id}/manifest.json")
+    detail = get_lineage_run(root, pid, run.run_id)
+    by_node = {n["node_id"]: n["attempts"][0] for n in detail["nodes"]}
+    training = by_node["train"]
+    source = next(b for b in training["input_bindings"] if b["port"] == "train_dataset")
+    assert source["producer_stage_run_id"] == by_node["dataset"]["stage_run_id"]
+    assert source["producer_port"] == "train_messages"
+    assert detail["run"]["source_batch_id"] == "batch-1"
+    assert detail["run"]["lineage_cluster"] == project.project.cluster
+    assert detail["restore_capabilities"]["replay_verified"] is False
+
+    legacy = scheduler.graph_run_store.create(
+        project_id=pid,
+        release_id=run.release_id,
+        release_digest=run.release_digest,
+        request_id="legacy",
+        trigger="manual",
+        inputs={},
+    )
+    first = list_lineage_runs(root, pid, limit=1)
+    assert first["items"][0]["archive_status"] == "historical"
+    assert "lineage_cluster" not in first["items"][0]
+    assert first["production_release_id"] is None
+    assert (
+        list_lineage_runs(root, pid, cursor=first["next_cursor"])["items"][0]["run_id"]
+        == run.run_id
+    )
+    assert get_lineage_run(root, pid, legacy.run_id)["archive_uri"] is None
+    assert box.status(f"runs/{legacy.run_id}") == "historical"
+
+
+def test_prepared_lineage_rejects_sensitive_payload_and_survives_storage_failure(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "projects"
+    project, published = _published_project(root, train_runtime=True)
+    pid = project.project.project_id
+    backend = _SchedulerTrainBackend()
+    scheduler = RuntimeGraphScheduler(
+        projects_root=root,
+        executors={
+            "train_runtime": TrainRuntimeExecutor(
+                projects_root=str(root), backend=backend
+            ),
+        },
+    )
+    run = scheduler.start(
+        project=project,
+        published=published,
+        request_id="prepared",
+        inputs=_run_inputs("batch-1"),
+    )
+    stage = _stage_for_node(scheduler, project, run.run_id, "train")
+    task = stage.task_runs[0]
+    prefix = f"{attempt_prefix(run, stage)}/tasks/{task.task_run_id}"
+    box = ArchiveOutbox(root, pid)
+    assert box.entry(f"{prefix}/observations/accepted.json")
+    with observe_platform_submission(root, run, stage, task):
+        record_prepared_workflow(
+            {"command": "export WANDB_API_KEY=not-a-real-key"},
+            task_name="train",
+            context=None,
+        )
+        assert box.entry(f"{prefix}/prepared.json") is None
+        record_prepared_workflow({"epochs": 3}, task_name="train", context=None)
+        assert box.entry(f"{prefix}/prepared.json")
+
+    monkeypatch.setattr(ArchiveOutbox, "record", Mock(side_effect=OSError("offline")))
+    scheduler.callback_by_provider_task(
+        provider_run_id="train-task-1", status="Succeeded"
+    )
+    completed = scheduler.callback_by_provider_task(
+        provider_run_id="train-task-1", status="Succeeded"
+    )
+    assert completed and completed.status == "succeeded"
+    assert backend.submit_count == 1
+    monkeypatch.undo()
+    pending = root / pid / "lineage_pending" / run.run_id
+    assert pending.exists()
+    scheduler.recover_all()
+    assert not pending.exists()
+    assert backend.submit_count == 1
