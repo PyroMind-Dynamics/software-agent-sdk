@@ -1,0 +1,79 @@
+---
+name: EchoMind push notification
+
+on:
+    push:
+        branches: [feat/echomind_v0]
+
+permissions: {}
+
+jobs:
+    notify:
+        if: ${{ !github.event.deleted }}
+        runs-on: ubuntu-latest
+        timeout-minutes: 3
+        steps:
+            - name: Send a private Feishu card
+              shell: python
+              env:
+                  FEISHU_APP_ID: ${{ secrets.ECHOMIND_FEISHU_APP_ID }}
+                  FEISHU_APP_SECRET: ${{ secrets.ECHOMIND_FEISHU_APP_SECRET }}
+                  FEISHU_RECIPIENT_EMAIL: ${{ secrets.ECHOMIND_FEISHU_RECIPIENT_EMAIL }}
+              run: |
+                  import json
+                  import os
+                  import uuid
+                  from pathlib import Path
+                  from urllib.request import Request, urlopen
+
+                  def post(path, payload, token=None):
+                      headers = {"Content-Type": "application/json"}
+                      if token:
+                          headers["Authorization"] = f"Bearer {token}"
+                      request = Request(
+                          "https://open.feishu.cn/open-apis/" + path,
+                          data=json.dumps(payload).encode(), headers=headers,
+                      )
+                      with urlopen(request, timeout=20) as response:
+                          result = json.load(response)
+                      if result["code"] != 0:
+                          raise RuntimeError(f"Feishu rejected the request (code {result['code']})")
+                      return result
+
+                  app_id = os.environ["FEISHU_APP_ID"]
+                  secret = os.environ["FEISHU_APP_SECRET"]
+                  email = os.environ["FEISHU_RECIPIENT_EMAIL"]
+                  if not all((app_id, secret, email)):
+                      raise SystemExit("Configure the three ECHOMIND_FEISHU repository secrets.")
+
+                  event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+                  branch = event["ref"].removeprefix("refs/heads/")
+                  commits = event.get("commits", [])
+                  lines = [event["repository"]["full_name"]]
+                  for commit in commits[:10]:
+                      subject = commit["message"].partition("\n")[0][:160]
+                      lines.append(f"• {commit['id'][:7]}  {subject}")
+                  if len(commits) > 10:
+                      lines.append("更多提交请查看完整变更")
+                  if not commits:
+                      lines.append("分支已更新，详情见 GitHub。")
+                  title = f"{event['sender']['login']} 向 {branch} 推送了代码"
+                  card = {
+                      "header": {"title": {"tag": "plain_text", "content": title}},
+                      "elements": [
+                          {"tag": "div", "text": {"tag": "plain_text", "content": "\n".join(lines)}},
+                          {"tag": "action", "actions": [{
+                              "tag": "button", "text": {"tag": "plain_text", "content": "查看完整变更"},
+                              "url": event["compare"],
+                          }]},
+                      ],
+                  }
+                  token = post("auth/v3/tenant_access_token/internal", {
+                      "app_id": app_id, "app_secret": secret,
+                  })["tenant_access_token"]
+                  run = f"{event['repository']['full_name']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+                  post("im/v1/messages?receive_id_type=email", {
+                      "receive_id": email, "msg_type": "interactive",
+                      "content": json.dumps(card, ensure_ascii=False),
+                      "uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, run)),
+                  }, token)
