@@ -391,6 +391,8 @@ def build_inference_dsl(
             ),
         ]
     )
+    if prefix := definition.get("reward_environment"):
+        command = f"{prefix} {command}"
     node_config = {
         key: options[key]
         for key in ("port", "gpu_count", "gpu_product", "max_model_len")
@@ -653,6 +655,8 @@ def build_prediction_evaluation_dsl(
             output,
         )
     )
+    if prefix := definition.get("reward_environment"):
+        command = f"{prefix} {command}"
     return (
         f"evaluation = CustomCommandCPUNode(id=1, command={command!r}, "
         f"cpu={definition['cpu']}, memory={definition['memory']})\n"

@@ -95,6 +95,7 @@ from pyromind_runtime.application.preparation_baseline import (
     import_init_receipt,
     matches_validated_init,
     read_init_receipt,
+    receipt_score,
     validated_init_graphs,
 )
 from pyromind_runtime.application.project_observations import (
@@ -1480,7 +1481,6 @@ class ConversationRuntime:
                 not self._external_task_query
                 or not self._accepted_workflow_reader
                 or not graphs
-                or any(t.task_id == task_id for t in snapshot.external_tasks)
                 or self.resolve_external_task_owner(task_id)
                 not in (None, owner.conversation_id)
             ):
@@ -1488,19 +1488,73 @@ class ConversationRuntime:
             name = f"agent-evaluation-{str(UUID(pending['run_id']))[:8]}"
             detail = await self._external_task_query.query(task_id, context)
             status = _normalize_external_status(str(detail.get("status")))
-            if detail.get("name") == name and status in {"pending", "running"}:
-                accepted = await self._accepted_workflow_reader(task_id, context)
-                if matches_validated_init(accepted, graphs, name):
-                    self.register_external_task(
-                        owner.conversation_id,
-                        {
-                            "task_id": task_id,
-                            "kind": "workflow_run",
-                            "status": status,
-                            "resume_auto_run": False,
-                            "x_cluster": self._project_cluster(context),
-                        },
+            if detail.get("name") != name or status == "succeeded":
+                return state
+            accepted = await self._accepted_workflow_reader(task_id, context)
+            if not matches_validated_init(accepted, graphs, name):
+                return state
+            terminal = status in _TERMINAL_EXTERNAL_TASK_STATUSES
+            known = next(
+                (t for t in snapshot.external_tasks if t.task_id == task_id),
+                None,
+            )
+            if known is None:
+                self.register_external_task(
+                    owner.conversation_id,
+                    {
+                        "task_id": task_id,
+                        "kind": "workflow_run",
+                        "status": "pending" if terminal else status,
+                        "resume_auto_run": bool(receipt.get("score")),
+                        "x_cluster": self._project_cluster(context),
+                    },
+                )
+            if terminal and (
+                not known or known.status not in _TERMINAL_EXTERNAL_TASK_STATUSES
+            ):
+                await self.deliver_external_task_status(
+                    owner.conversation_id,
+                    task_id=task_id,
+                    status=status,
+                    error_summary=f"Studio evaluation {task_id}: {status}",
+                    trusted_platform=True,
+                )
+            if state.baseline and state.approved_reward and receipt.get("score"):
+                score = receipt_score(
+                    pending,
+                    state.baseline,
+                    state.approved_reward,
+                    owner.conversation_id,
+                )
+                if score.task_id == state.baseline.task_id:
+                    raise ValueError("Scoring requires a separate Studio task")
+                score = score.model_copy(
+                    update={
+                        "status": "failed" if terminal else "submitted",
+                        "error": f"Studio task {task_id}: {status}"
+                        if terminal
+                        else None,
+                    }
+                )
+                if state.baseline.scoring != score:
+                    assert self._preparations
+                    updated = state.model_copy(
+                        update={
+                            "baseline": state.baseline.model_copy(
+                                update={"scoring": score}
+                            )
+                        }
                     )
+                    saved = await self._plan_io(
+                        self._preparations.store.save,
+                        owner,
+                        updated,
+                        state.revision,
+                    )
+                    self._notify_preparation(
+                        owner.conversation_id, "preparation.changed"
+                    )
+                    return saved
             return state
         if updated == state:
             return state
@@ -1551,7 +1605,7 @@ class ConversationRuntime:
         task_id = f"preparation-evidence:{job.run_id}"
         if any(event.event_id == f"queued:{task_id}" for event in store.replay()):
             return
-        evidence = {
+        evidence: dict[str, Any] = {
             "baseline_run_id": baseline.run_id,
             "task_id": baseline.task_id,
             "model": baseline.request.model_path,
@@ -1561,6 +1615,10 @@ class ConversationRuntime:
         }
         if baseline.scoring:
             evidence["score_dir"] = baseline.scoring.output_dir
+            if baseline.scoring.differences:
+                evidence["calibration_differences"] = [
+                    row.model_dump() for row in baseline.scoring.differences
+                ]
             evidence["reward_approval_id"] = (
                 state.approved_reward.approval_id if state.approved_reward else None
             )

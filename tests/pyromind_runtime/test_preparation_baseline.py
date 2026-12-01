@@ -75,7 +75,7 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
     accepted = {**validated, "id": str(uuid4())}
 
     async def read_archive(task_id, context):
-        assert task_id == "task-123"
+        assert task_id in {"task-123", "failed-score"}
         return accepted if context.x_cluster == "test" else {}
 
     platform_status = "Succeeded"
@@ -355,6 +355,37 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                     plan,
                     replace(ctx, preparation_revision=current.revision),
                 )
+            # A short-lived score can fail before the first monitor observation.
+            validated.update(name=f"agent-evaluation-{score_id[:8]}")
+            accepted.update(validated)
+            for kind in ("operation.started", "operation.completed"):
+                runtime._store(scope).append(
+                    ProductEvent(
+                        conversation_id=scope,
+                        type=kind,
+                        payload={
+                            "operation_id": "validate-score",
+                            "name": "validate_workflow_dsl",
+                            "details": {
+                                "valid": True,
+                                "workflow_id": validated["id"],
+                                "raw_response": {"data": {"workflow": validated}},
+                            },
+                        },
+                    )
+                )
+            receipt["score"] = {"task_id": "failed-score", "run_id": score_id}
+            storage[receipt_path] = json.dumps(receipt).encode()
+            platform_status = "Failed"
+            failed = await runtime.get_preparation(scope, ctx)
+            assert failed.baseline and failed.baseline.scoring
+            assert failed.baseline.scoring.status == "failed"
+            assert failed.baseline.scoring.task_id == "failed-score"
+            assert any(
+                t.task_id == "failed-score" and t.status == "failed"
+                for t in runtime._store(scope).load_snapshot().external_tasks
+            )
+            platform_status = "Succeeded"
             receipt["score"] = {"task_id": "task-124", "run_id": score_id}
             storage[receipt_path] = json.dumps(receipt).encode()
             callback("task-124")
@@ -383,6 +414,15 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                     "overall_score": 0.75,
                 }
             ).encode()
+            prediction_file = folder + "/steps/0/predictions.jsonl"
+            approved = storage[prediction_file]
+            storage[prediction_file] = approved.replace(b"0.75", b"0.5")
+            rescored = await runtime.get_preparation(scope, ctx)
+            assert rescored.baseline and rescored.baseline.scoring
+            assert rescored.baseline.scoring.status == "completed"
+            (diff,) = rescored.baseline.scoring.differences
+            assert (diff.case_id, diff.reviewed, diff.observed) == ("A", 0.75, 0.5)
+            storage[prediction_file] = approved
             await runtime.close()
             runtime = restart()
             view = await runtime.get_preparation(scope, ctx)

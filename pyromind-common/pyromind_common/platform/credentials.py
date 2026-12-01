@@ -100,6 +100,34 @@ def runtime_environment_prefix(
     )
 
 
+def matches_bound_profile_command(declared: str, accepted: str) -> bool:
+    """Verify the canonical transport expansion without retaining any credentials."""
+    marker, space, command = declared.partition(" ")
+    match = _BINDING.fullmatch(marker)
+    if not space or not match or match[1] not in {"text", "vision"} or not match[3]:
+        return False
+    prefix = "true && unset DF_API_KEY DF_API_URL DF_API_BASE_URL DF_MODEL_NAME && "
+    suffix = " && " + command
+    if not accepted.startswith(prefix) or not accepted.endswith(suffix):
+        return False
+    assignments = accepted[len(prefix) : -len(suffix)]
+    try:
+        tokens = shlex.split(assignments)
+    except ValueError:
+        return False
+    # Re-render with the submission binder. Equality also checks shell quoting,
+    # command boundaries, the public model fingerprint and the allowed names.
+    values = dict(token.split("=", 1) for token in tokens if "=" in token)
+    graph = {"nodes": [{"data": {"config": {"command": declared}}}]}
+    try:
+        prepared = materialize_runtime_environment(
+            graph, {"PYROMIND_DATAFLOW_PROFILES": json.dumps({match[1]: values})}
+        )
+    except ValueError:
+        return False
+    return prepared["nodes"][0]["data"]["config"]["command"] == accepted
+
+
 def _bind_dataset_key(
     param: str, recipe: RecipeReceipt, environment: Mapping[str, str]
 ) -> str:

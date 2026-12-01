@@ -55,7 +55,16 @@ class BaselineJob(ContractModel):
     error: str | None = None
 
 
+class CalibrationDifference(ContractModel):
+    case_id: str
+    reviewed: float
+    observed: float
+
+
 class BaselineScore(BaselineJob):
+    differences: tuple[CalibrationDifference, ...] = Field(
+        default=(), exclude_if=lambda rows: not rows
+    )
     reward_directory: str
     reward_manifest_sha256: str
 

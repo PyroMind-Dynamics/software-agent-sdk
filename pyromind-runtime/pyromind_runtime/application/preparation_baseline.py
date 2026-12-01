@@ -4,16 +4,20 @@ import hashlib
 import json
 import math
 from pathlib import PurePosixPath
+from typing import Any, cast
 from uuid import UUID
 
+from pyromind_common.platform.credentials import matches_bound_profile_command
 from pyromind_runtime.application.sdk_execution_metadata import portable_sdk_workflow
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.preparation import (
     BaselineInputs,
     BaselineScore,
+    CalibrationDifference,
     PreparationBaseline,
     PreparationState,
 )
+from pyromind_runtime.domain.reward_bundle import RewardBundle
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, TimelineOperation
 from pyromind_runtime.domain.storage_paths import to_storage_api_path
 from pyromind_runtime.ports.storage import (
@@ -135,17 +139,25 @@ def verify_baseline_score(
     if hashlib.sha256(manifest).hexdigest() != score.reward_manifest_sha256:
         raise ValueError("Approved Reward manifest changed")
     scores = {row["id"]: row["overall_score"] for row in scored}
+    differences = []
     for reviewed in json.loads(manifest)["calibration"]:
         case_id = reviewed["case_id"]
         if (
             reviewed.get("predictions_sha256") != baseline.predictions_sha256
             or case_id not in scores
-            or not math.isclose(scores[case_id], reviewed["score"], abs_tol=1e-8)
         ):
-            raise ValueError(
-                "Frozen Reward disagrees with its reviewed calibration score"
+            raise ValueError("Reviewed case belongs to a different baseline")
+        if not math.isclose(scores[case_id], reviewed["score"], abs_tol=1e-8):
+            differences.append(
+                CalibrationDifference(
+                    case_id=case_id,
+                    reviewed=reviewed["score"],
+                    observed=scores[case_id],
+                )
             )
-    return score.model_copy(update={"status": "completed"})
+    return score.model_copy(
+        update={"status": "completed", "differences": tuple(differences)}
+    )
 
 
 def _run_directory(receipt: dict, default: str, conversation_id: str) -> str:
@@ -164,6 +176,26 @@ def _run_directory(receipt: dict, default: str, conversation_id: str) -> str:
             "Evaluation output directory belongs outside this conversation"
         )
     return str(path)
+
+
+def receipt_score(
+    score_receipt: dict,
+    baseline: PreparationBaseline,
+    reward: RewardBundle,
+    conversation_id: str,
+) -> BaselineScore:
+    score_id = str(UUID(score_receipt["run_id"]))
+    score_task = str(score_receipt["task_id"])
+    output = baseline.output_dir
+    return BaselineScore(
+        run_id=score_id,
+        task_id=score_task,
+        output_dir=_run_directory(
+            score_receipt, f"{output}/scores/{score_id}", conversation_id
+        ),
+        reward_directory=reward.snapshot.storage_ref,
+        reward_manifest_sha256=reward.manifest_digest,
+    )
 
 
 def validated_init_graphs(snapshot: ConversationSnapshot) -> dict[str, JsonObject]:
@@ -194,6 +226,19 @@ def matches_validated_init(
     if not original or accepted.get("name") != name or original.get("name") != name:
         return False
     before, after = portable_sdk_workflow(original), portable_sdk_workflow(accepted)
+    for expected, actual in zip(
+        cast(list[dict[str, Any]], before["nodes"]),
+        cast(list[dict[str, Any]], after["nodes"]),
+    ):
+        config = expected["data"].get("config", {})
+        other = actual["data"].get("config", {})
+        declared, bound = config.get("command"), other.get("command")
+        if (
+            isinstance(declared, str)
+            and isinstance(bound, str)
+            and matches_bound_profile_command(declared, bound)
+        ):
+            other["command"] = declared
     return all(before.get(field) == after.get(field) for field in ("nodes", "edges"))
 
 
@@ -273,19 +318,10 @@ def import_init_receipt(
     score_receipt = receipt.get("score")
     if score_receipt and state.approved_reward:
         reward = state.approved_reward
-        score_id = str(UUID(score_receipt["run_id"]))
         score_task = str(score_receipt["task_id"])
         if score_task == task_id or reward.cluster != cluster:
             raise ValueError("Rescoring awaits its own successful Studio callback")
-        score = BaselineScore(
-            run_id=score_id,
-            task_id=score_task,
-            output_dir=_run_directory(
-                score_receipt, f"{output}/scores/{score_id}", conversation_id
-            ),
-            reward_directory=reward.snapshot.storage_ref,
-            reward_manifest_sha256=reward.manifest_digest,
-        )
+        score = receipt_score(score_receipt, baseline, reward, conversation_id)
         if baseline.scoring == score.model_copy(update={"status": "completed"}):
             return state
         score = verify_baseline_score(baseline, score, storage)
