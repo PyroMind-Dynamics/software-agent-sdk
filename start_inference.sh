@@ -130,6 +130,16 @@ fi
 
 
 # ----------------------------------------------------------
+# Langfuse Configuration
+# ----------------------------------------------------------
+LANGFUSE_ENV_FILE="${LANGFUSE_ENV_FILE:-${SCRIPT_DIR}/.env.langfuse.local}"
+if [[ -f "${LANGFUSE_ENV_FILE}" ]]; then
+  set -a
+  source "${LANGFUSE_ENV_FILE}"
+  set +a
+fi
+
+# ----------------------------------------------------------
 # Agent Server Configuration
 # ----------------------------------------------------------
 # Session API key for authenticating requests (leave empty for unsecured dev mode)
