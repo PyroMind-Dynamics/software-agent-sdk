@@ -333,6 +333,13 @@ function createSandboxLaneTools(
       env: { ...options.terminalEnvironment, PYTHONDONTWRITEBYTECODE: "1" },
     }),
   });
+  terminal.description +=
+    " Search for this conversation's scripts, configs, and outputs under public_data/ " +
+    "or use an exact path from this conversation's recorded artifacts. " +
+    "Never search the shared agent directory or another conversation's workspace for examples, settings, or credentials. " +
+    "For external inputs, search only the dataset or project directory specified for this task. " +
+    "If a file or credential is missing, ask for its approved source instead of broadening the search. " +
+    "Use documented secret references or configured credentials without printing their values.";
   return [
     bindPathTool(
       read,
