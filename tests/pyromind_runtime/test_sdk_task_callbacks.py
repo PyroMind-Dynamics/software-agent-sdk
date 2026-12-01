@@ -12,8 +12,10 @@ from pyromind_runtime.application.conversation_runtime import ConversationRuntim
 from pyromind_runtime.application.plan_execution import plan_executions
 from pyromind_runtime.application.preparation import Preparations
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.preparation import PreparationPolicy, ProjectView
 from pyromind_runtime.domain.session_policy import SessionPolicy
+from pyromind_runtime.domain.snapshot import ExternalTaskState
 from pyromind_runtime.domain.task_correlation import TaskCorrelation
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.ports.harness import SessionSpec
@@ -63,6 +65,131 @@ def correlation(environment, kind="workflow_run"):
     return TaskCorrelation.model_validate_json(
         json.loads(environment["PYROMIND_TASK_CONTEXTS"])[kind]
     )
+
+
+async def test_failed_baseline_retry_is_projected_signed_and_dispatched_once(
+    sdk_project_runtime, monkeypatch
+):
+    runtime, context, active_project = sdk_project_runtime
+    task = {"id": "bench", "stage_id": "init", "kind": "bench", "name": "Baseline"}
+    project = ProjectView.model_validate(
+        {
+            **active_project.model_dump(),
+            "plan": {
+                "stages": [{"id": "init", "kind": "init", "name": "Init"}],
+                "tasks": [task],
+            },
+        }
+    )
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    monkeypatch.setattr(runtime, "_uses_report_agents", lambda _: True)
+    monkeypatch.setattr(runtime, "_schedule_notification_retry", lambda _: None)
+    scope = project.conversation_id
+    store = runtime._store(scope)
+    active = runtime._active[scope]
+    (first,) = plan_executions(
+        project, [{**task, "attempt": 1, "business_status": "in_progress"}]
+    )
+    runtime._record_execution(
+        store, first.model_copy(update={"platform_task_ids": ("1493",)})
+    )
+    prior_command = f"project-continue:{project.project_id}:bench"
+    store.append(
+        ProductEvent(
+            conversation_id=scope,
+            type="status.changed",
+            run_id="initial-bench-turn",
+            task_id=prior_command,
+            payload={"status": "idle"},
+        )
+    )
+    tracked = ExternalTaskState(
+        task_id="1493",
+        kind="workflow_run",
+        status="pending",
+        submitted_at="2026-11-30T00:00:00Z",
+        updated_at="2026-11-30T00:00:00Z",
+    )
+    store.append(
+        ProductEvent(
+            conversation_id=scope,
+            type="external_task.submitted",
+            payload=tracked.model_dump(mode="json"),
+        )
+    )
+    plan_file = store.conversation_dir / "public_data/workflowPLAN.json"
+    plan_file.parent.mkdir(exist_ok=True)
+
+    def write_attempt(attempt):
+        plan_file.write_text(
+            json.dumps(
+                {"tasks": [{**task, "attempt": attempt, "business_status": "pending"}]}
+            )
+        )
+
+    async def execution_context():
+        environment = await runtime.platform_sdk_context(scope, context)
+        return json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])[0]
+
+    write_attempt(2)
+    await runtime._capture_plan_progress(active, store)
+    assert (await execution_context())["attempt"] == 1
+    assert not store.load_snapshot().experiment_queue
+
+    store.append(
+        ProductEvent(
+            conversation_id=scope,
+            type="external_task.completed",
+            payload=tracked.model_copy(update={"status": "failed"}).model_dump(
+                mode="json"
+            ),
+        )
+    )
+    write_attempt(3)
+    await runtime._capture_plan_progress(active, store)
+    assert (await execution_context())["attempt"] == 1
+
+    write_attempt(2)
+    assert isinstance(active.adapter, FakeAdapter)
+    active.adapter.emit(
+        scope,
+        "operation.started",
+        {
+            "operation_id": "retry-plan-write",
+            "name": "edit",
+            "arguments": {"path": "public_data/workflowPLAN.json"},
+        },
+    )
+    active.adapter.emit(
+        scope,
+        "operation.completed",
+        {"operation_id": "retry-plan-write", "name": "edit"},
+    )
+    async with asyncio.timeout(2):
+        while not store.load_snapshot().experiment_queue:
+            await asyncio.sleep(0.01)
+    await runtime._capture_plan_progress(active, store)
+    queued = store.load_snapshot().experiment_queue
+    assert queued and len(queued) == 1
+    assert queued[0]["task_id"] != prior_command
+    sdk = await execution_context()
+    assert sdk["attempt"] == 2
+    address = TaskCorrelation.model_validate_json(sdk["out_ids"]["evaluation"])
+    assert address.execution and address.execution.attempt == 2
+    assert store.verify_task_correlation(address)
+
+    await runtime._dispatch_queued_tasks(active, store)
+    await runtime._capture_plan_progress(active, store)
+    await runtime._dispatch_queued_tasks(active, store)
+    (notification,) = [n for _, n, _ in active.adapter.external_task_notifications]
+    assert notification.correlation and notification.correlation.execution
+    assert notification.correlation.execution == address.execution
+    assert not store.load_snapshot().experiment_queue
+    runs = store.load_snapshot().experiment_executions or ()
+    assert [(r.plan_attempt, r.platform_task_ids) for r in runs] == [
+        (1, ("1493",)),
+        (2, ()),
+    ]
 
 
 async def test_training_waits_for_baseline_execution_and_only_consumed_reports(

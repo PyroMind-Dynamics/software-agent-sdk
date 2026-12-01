@@ -191,8 +191,9 @@ targeted changes. Use terminal for shell commands and scripts. Keep generated fi
 under public_data/. Every terminal call starts at the workspace root (`.`). You may
 use cd within one command, but never rely on a directory change from an earlier call.
 Workspace files use public_data/... paths; authorized absolute paths are also accepted.
-The read tool maps .agents/skills/ and knowledge/ to shared read-only resource
-directories outside the workspace; terminal commands use their absolute paths.
+For documentation, pass the relative path starting with knowledge/ or
+.agents/skills/ directly to read. These prefixes select shared read-only resources.
+Do not prepend a workspace or Actor path, or search the filesystem for the docs.
 """
 _PLAN_TOOL_INSTRUCTIONS = """\
 Use update_plan for complex, multi-step work. Each call must contain the complete
@@ -966,6 +967,29 @@ class PiAdapter:
             path,
             max_bytes=max_bytes,
         )
+
+    async def initialize_workspace_text(
+        self,
+        handle: SessionHandle,
+        path: str,
+        text: str,
+        context: RequestContext,
+    ) -> None:
+        relative = Path(path)
+        if (
+            not relative.is_relative_to("public_data")
+            or relative == Path("public_data")
+            or ".." in relative.parts
+            or "\\" in path
+        ):
+            raise ValueError("Workspace initialization requires a public_data file")
+        session = replace(self._sessions[handle.session_id], context=context)
+        workspace = await self._workspace(session)
+        existing = await self._read_session_workspace_text(
+            session, path, max_bytes=1024 * 1024
+        )
+        if existing is None:
+            await asyncio.to_thread(_write_workspace_text, workspace, relative, text)
 
     def _recorded_actor_workspace(self, conversation_id: str) -> ActorWorkspace | None:
         if self._terminal_backend != "sandbox" or not isinstance(

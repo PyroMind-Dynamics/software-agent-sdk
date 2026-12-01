@@ -628,4 +628,38 @@ def test_get_storage_url_reports_per_path_failures(monkeypatch, tmp_path) -> Non
     assert not observation.is_error
     assert [entry.path for entry in observation.urls] == ["/workspace/ok.png"]
     assert observation.failures == ["/workspace/missing.png: Storage object not found"]
+    assert not observation.invalid_arguments
     assert "--- failed ---" in observation.text
+
+
+def test_get_storage_url_keeps_valid_links_and_marks_wrong_path(monkeypatch, tmp_path):
+    requests = []
+
+    def fake_post(url, *, headers, json, timeout):
+        requests.append(json["path"])
+        return _Response(
+            200, {"success": True, "data": {"url": "https://download.test/report"}}
+        )
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    conversation = _fake_conversation(
+        tmp_path,
+        workspace=_StorageWorkspace(tmp_path),
+    )
+    observation = GetStorageUrlExecutor()(
+        GetStorageUrlAction(
+            paths=[
+                "/workspace/datasets/run/report.json",
+                "/workspace/public_data/workflowPLAN.json",
+            ]
+        ),
+        cast(Any, conversation),
+    )
+
+    assert not observation.is_error
+    assert observation.invalid_arguments
+    assert [entry.path for entry in observation.urls] == [
+        "/workspace/datasets/run/report.json"
+    ]
+    assert requests == ["/datasets/run/report.json"]
+    assert "Retry only the corrected paths" in observation.text

@@ -6,8 +6,10 @@ import argparse
 import base64
 import hashlib
 import json
+import sys
 from collections import Counter
 from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 
 
@@ -332,7 +334,83 @@ def approved_members(source: Path, approved: Path) -> bool:
     return False
 
 
+def verify_existing_splits(
+    splits: dict[str, Path], mount: Path, prompt_field: str, answer_field: str
+) -> dict:
+    """Check existing splits in place, using byte identity for cross-split images."""
+    mount = mount.resolve(strict=True)
+    seen: dict[str, str] = {}
+    summary = {}
+
+    @cache
+    def image_sha(path: Path) -> str:
+        if path.stat().st_size == 0:
+            raise ValueError(f"Empty image: {path}")
+        return file_sha(path)
+
+    for split, path in splits.items():
+        if not path.is_absolute() or not path.is_relative_to(mount):
+            raise ValueError(f"{split} requires an absolute Storage path: {path}")
+        fingerprint = file_sha(path)
+        count = 0
+        for count, row in enumerate(rows(path), 1):
+            try:
+                if "messages" in row:
+                    read_message_row(row, path.parent, mount, image_sha)
+                elif not all(
+                    isinstance(row.get(field), str) and row[field].strip()
+                    for field in (prompt_field, answer_field)
+                ):
+                    raise ValueError(f"Missing {prompt_field} or {answer_field}")
+                images = row.get("images", [])
+                if not isinstance(images, list):
+                    raise ValueError("Expected an images list")
+                identities = {
+                    "image:" + image_sha(media_path(image, path.parent, mount))
+                    for image in images
+                }
+                identities.update(
+                    "id:" + value
+                    for value in strings(row, ("id", "source_id", "sample_id"))
+                )
+                for identity in identities:
+                    previous = seen.setdefault(identity, split)
+                    if previous != split:
+                        raise ValueError(f"Image or ID also appears in {previous}")
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"{split} ({path.name}) row {count}: {exc}") from exc
+        if count == 0:
+            raise ValueError(f"{split} contains no records: {path}")
+        summary[split] = {"file": str(path), "n_records": count, "sha256": fingerprint}
+    return {"schema_version": 1, "splits": summary}
+
+
+def _existing_splits_cli() -> None:
+    parser = argparse.ArgumentParser(
+        description="Verify train, validation and test splits without editing them"
+    )
+    for split in ("train", "val", "test"):
+        parser.add_argument(f"--{split}", type=Path, required=True)
+    parser.add_argument("--mount-root", type=Path, default=Path("/workspace"))
+    parser.add_argument("--prompt-field", default="user_prompt")
+    parser.add_argument("--answer-field", default="gt")
+    args = parser.parse_args(sys.argv[2:])
+    try:
+        report = verify_existing_splits(
+            {"train": args.train, "val": args.val, "test": args.test},
+            args.mount_root,
+            args.prompt_field,
+            args.answer_field,
+        )
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"Dataset verification failed: {exc}\n")
+    print(json.dumps(report, ensure_ascii=False))
+
+
 def main() -> None:
+    if sys.argv[1:2] == ["existing-splits"]:
+        _existing_splits_cli()
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-batch", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)

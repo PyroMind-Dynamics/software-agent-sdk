@@ -235,6 +235,13 @@ test("only the main Sandbox terminal receives dynamic platform SDK credentials",
     assert.equal(result.details.resultCategory, "success");
     assert.equal(lane.access.env?.PYROMIND_API_KEY, undefined);
   }
+  const mainTerminal = sandbox.main.tools.find((tool) => tool.name === "terminal");
+  assert(mainTerminal);
+  const misplaced = await mainTerminal.execute("misplaced-plan", {
+    command: "cd /workspace && cp /tmp/plan.json public_data/workflowPLAN.json",
+  });
+  assert.equal(misplaced.details.resultCategory, "failure");
+  assert.match(JSON.stringify(misplaced.content), /conversation read\/write\/edit tools/);
   assert.equal(contexts, 1);
   assert.deepEqual(environments.map((environment) => environment?.PYROMIND_API_KEY),
     ["main-sdk-key", undefined, undefined]);

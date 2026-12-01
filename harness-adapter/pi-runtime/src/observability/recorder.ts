@@ -6,47 +6,12 @@ import type { LangfuseGeneration, LangfuseSpan, LangfuseTool } from "@langfuse/t
 import { startObservation } from "@langfuse/tracing";
 
 const SECRET_FIELD = /^(authorization|cookie|set-cookie|api[-_]?key|.*secret.*|.*password.*|(?:access|refresh|auth)[-_]?token|token|thinkingSignature)$/i;
-const DEFAULT_LIMIT = 20_000;
 const MAX_CONTENT_BYTES = 2 * 1024 * 1024;
 const MAX_RUN_BYTES = 32 * 1024 * 1024;
 const MAX_PENDING = 64;
 
-function previewLimit(): number {
-  const configured = Number(process.env.PI_LANGFUSE_MAX_CHARS ?? DEFAULT_LIMIT);
-  return Number.isSafeInteger(configured) && configured > 0 ? configured : DEFAULT_LIMIT;
-}
-
 export function observationRunKind(): "scripted_test" | "live" {
   return process.env.PYROMIND_OBSERVABILITY_RUN_KIND === "scripted_test" ? "scripted_test" : "live";
-}
-
-function structuredExcerpt(value: unknown, budget: { remaining: number }): unknown {
-  if (budget.remaining <= 0) return "[omitted: display budget]";
-  if (typeof value === "string") {
-    const text = value.slice(0, Math.max(0, budget.remaining));
-    budget.remaining -= text.length;
-    return text.length < value.length ? `${text}… [truncated]` : text;
-  }
-  if (Array.isArray(value)) {
-    const result: unknown[] = [];
-    for (const entry of value) {
-      if (budget.remaining <= 0) { result.push("[remaining items omitted]"); break; }
-      budget.remaining -= 2;
-      result.push(structuredExcerpt(entry, budget));
-    }
-    return result;
-  }
-  if (value && typeof value === "object") {
-    const result: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value)) {
-      if (budget.remaining <= key.length + 4) { result._omitted = "remaining fields exceed display budget"; break; }
-      budget.remaining -= key.length + 4;
-      result[key] = structuredExcerpt(entry, budget);
-    }
-    return result;
-  }
-  budget.remaining -= JSON.stringify(value)?.length ?? 4;
-  return value;
 }
 
 export function redact(value: string, secrets?: readonly string[]): string;
@@ -152,16 +117,6 @@ export class ObservationRecorder {
 
   safe(value: unknown): unknown { return redact(value, this.options.secrets); }
 
-  preview(value: unknown): unknown {
-    const clean = this.safe(value);
-    const text = JSON.stringify(clean);
-    const limit = previewLimit();
-    return text.length > limit ? {
-      preview: structuredExcerpt(clean, { remaining: limit }), truncated: true, original_chars: text.length,
-      sha256: createHash("sha256").update(text).digest("hex"),
-    } : clean;
-  }
-
   attach(root: LangfuseSpan): void {
     this.root = root;
     root.update({ metadata: {
@@ -204,8 +159,8 @@ export class ObservationRecorder {
       if (outcome === "no_operation") return;
       this.attempt(() => {
         const obs = startObservation(`Hook: ${name}`, {
-          input: this.preview({ event, input, tool_call_id: callId }),
-          output: this.preview({ outcome, result }),
+          input: this.safe({ event, input, tool_call_id: callId }),
+          output: this.safe({ outcome, result }),
           ...(outcome === "exception" ? { level: "ERROR" as const, statusMessage: "Hook threw" } : {}),
         }, { asType: "span", startTime: startedAt, parentSpanContext: parent.otelSpan.spanContext() });
         this.storeOn(obs, detail, "hook_evidence");
@@ -237,14 +192,14 @@ export class ObservationRecorder {
       returned_text_present: serialized.includes(JSON.stringify(read.text).slice(1, -1)),
     }));
     this.attempt(() => observation.update({
-      input: this.preview(Array.isArray(messages) ? messages : clean),
+      input: Array.isArray(messages) ? messages : clean,
       metadata: {
         request_source: "provider_onPayload_after_extensions",
         request_sha256: hash,
         provider_payload_sha256: createHash("sha256").update(raw).digest("hex"),
         redaction_changed: raw !== serialized,
         evidence_url: this.evidenceUrl(hash),
-        request_parameters: this.preview(parameters),
+        request_parameters: parameters,
         tool_definitions_count: Array.isArray(tools) ? tools.length : 0,
         tool_definitions_source: "complete provider payload in request_evidence",
         skill_context: skillContext,
@@ -267,7 +222,7 @@ export class ObservationRecorder {
     if (!parent) return;
     this.attempt(() => {
       const clean = this.safe(input);
-      const obs = parent.startObservation(name, { input: this.preview(clean) });
+      const obs = parent.startObservation(name, { input: clean });
       this.storeOn(obs, clean, "evidence");
       this.endObservation(obs);
     });
@@ -319,7 +274,7 @@ export class ObservationRecorder {
     const blocked = this.blockedCalls.has(callId);
     this.attempt(() => tool?.update({ metadata: {
       execution_state: blocked ? "blocked_before_execution" : "execution_returned",
-      hook_checks: this.preview(this.hookChecks.get(callId) ?? []),
+      hook_checks: this.safe(this.hookChecks.get(callId) ?? []),
     } }));
     if (!args || typeof args !== "object") return;
     const record = args as Record<string, unknown>;
@@ -492,6 +447,6 @@ export class ObservationRecorder {
     await mkdir(this.options.directory, { recursive: true, mode: 0o700 });
     await writeFile(join(this.options.directory, hash + ".json"), text, { mode: 0o600, flag: "wx" }).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
     return { status: "saved", sha256: hash, bytes: size, local_reference: `.observability/${hash}.json`,
-      url: this.evidenceUrl(hash), preview_limit: previewLimit() };
+      url: this.evidenceUrl(hash) };
   }
 }

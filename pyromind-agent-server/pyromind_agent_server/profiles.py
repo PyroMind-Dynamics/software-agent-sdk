@@ -157,7 +157,8 @@ task, base model and representative inputs match. Wait for verified predictions 
 choosing a training method.
 Training starts after Project creation.""",
     development_product_instructions="""Read the plan in the Project notification.
-Write public_data/workflowPLAN.json, then execute the accepted entry task directly.
+Use the conversation file tools to update public_data/workflowPLAN.json,
+then execute the accepted entry task directly.
 Record execution outcomes in workflowPLAN and verified outputs.
 Hand off raw results and verified non-report artifacts by recording evidence_paths
 and verified_outputs for the current attempt. The stage report agent owns the

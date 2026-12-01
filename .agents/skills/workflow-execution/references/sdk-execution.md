@@ -84,6 +84,8 @@ Pipeline 的准备修订只记录冻结输入，不代表平台已接受一次�
 评测默认调用 `stage_evaluation`，以返回的 `workflow_path` 相对于工作区的路径和 `name`
 调用保留的 `validate_workflow_dsl`。直接读取其 content 返回的
 `validated_workflow_path`，其中保存的服务端实际图才是提交图。
+从 `pyromind_common.platform.evaluation` 导入 `stage_evaluation`，直接使用返回值。
+遇到找不到文件时，先核对这个返回路径和目标工具使用的目录，再调用一次修正后的路径。
 用 `pyromind_common.platform.scene_core.validate_pipeline_topology` 检查该图，
 传 `require_inference=staged.requires_inference`，沿用评测的推理→CPU 评分拓扑约束。
 `prepare_evaluation(..., validator=...)` 是已有校验登录身份时的便捷包装；不假设 SDK
@@ -97,6 +99,8 @@ Access Key 可以替代旧校验路由的 Cookie。
 不要直接把未检查资源的原始图交给 create。当前清洗/EDP 单节点图没有额外顶层执行参数；
 含其他执行语义的图不能假定 DSL 转换会保留所有字段。
 发布所需文件、完成服务端校验后，用普通提交函数调用 SDK 创建一次任务。
+内置推理评测提交前会按评分命令指定的 Storage 路径检查脚本和配置。若提示缺文件，
+先补齐报错列出的路径，再提交。留在会话目录中的准备文件还需要发布到运行目录。
 
 ### Pipeline 准备示例
 
@@ -244,6 +248,8 @@ Project 任务读取 `PYROMIND_PROJECT_EXECUTIONS`：它是包含
 `project_id`、`task_id`、`attempt`、`out_ids` 的 JSON 列表。选择已获授权的 Project
 任务和当前 attempt，再从该项的 `out_ids` 选择任务类型。不要用普通会话关联替代
 Project 关联；新业务尝试需要新的 attempt 上下文，旧 attempt 的迟到回调不代表新尝试完成。
+基座评测已失败且允许重试时，用会话文件工具把该任务的下一次 attempt 写成 `pending`，
+清除新记录上的旧平台任务 ID。后端登记后，为新尝试提供相应的 `out_ids`。
 如果任务有 `blocked_by`，检查所列执行前置条件和任务声明的具体输入。执行结果和所需输入到位后，从新终端调用读取 `out_ids`。只有显式使用报告的输入需要等待报告交付。
 有 `waiting_for` 的任务等待所列平台任务的回调，同次尝试暂时不会取得新的提交关联。
 其他节点可以继续已获授权的工作和报告登记。没有可推进的工作时结束本轮。
@@ -251,6 +257,9 @@ Project 关联；新业务尝试需要新的 attempt 上下文，旧 attempt 的
 执行计划内的模型评测时，使用该评测任务当前尝试的 `out_ids["evaluation"]`，让工作台能将推理回执关联到对应的模型和验证集。
 
 ### Project 任务状态
+
+用会话的 read/write/edit 文件工具读写相对路径 `public_data/workflowPLAN.json`。
+计划由后端初始化在当前会话目录，数据和产物仍可放在共享 Storage。
 
 保留获批的 `plan.tasks`，在 `public_data/workflowPLAN.json` 的
 `runtime.tasks[计划任务ID]` 更新当前 `attempt`。Dataset、Init、Train、Eval 等阶段统一使用以下 `business_status` 值。

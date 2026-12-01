@@ -2472,6 +2472,41 @@ async def test_sandbox_reads_staged_workflow_before_container_exists(tmp_path) -
     assert await adapter._read_workflow(session) == "workflow = InputNode()"
 
 
+async def test_project_plan_initialization_is_isolated_and_preserves_progress(
+    tmp_path, monkeypatch
+) -> None:
+    conversations = tmp_path / "conversations"
+    adapter = PiAdapter(conversations, terminal_backend="sandbox")
+    storage = tmp_path / "storage"
+    shared_plan = storage / "public_data/workflowPLAN.json"
+    shared_plan.parent.mkdir(parents=True)
+    shared_plan.write_text("historical plan")
+    context = RequestContext(user_id="42")
+
+    async def local_workspace(_context, files):
+        return LocalWorkspace(working_dir=str(files.directory.parent))
+
+    monkeypatch.setattr(adapter._sandbox, "workspace", local_workspace)
+    for name in ("first", "second"):
+        root = conversations / name
+        (root / "public_data").mkdir(parents=True)
+        files = PiSessionFiles(root)
+        files.initialize({"session_id": name})
+        files.save_sandbox({"sandbox_id": name})
+        session = pi_adapter_module._PiSession(name, root, files, {}, context)
+        await adapter._register(session)
+        handle = adapter._handle(session)
+        path = "public_data/workflowPLAN.json"
+        await adapter.initialize_workspace_text(handle, path, name, context)
+        assert (root / path).read_text() == name
+        (root / path).write_text(f"{name} progressed")
+        await adapter.initialize_workspace_text(handle, path, "initial", context)
+
+    assert (conversations / "first" / path).read_text() == "first progressed"
+    assert (conversations / "second" / path).read_text() == "second progressed"
+    assert shared_plan.read_text() == "historical plan"
+
+
 async def test_sandbox_reads_project_request_through_workspace_port(
     tmp_path, monkeypatch
 ) -> None:

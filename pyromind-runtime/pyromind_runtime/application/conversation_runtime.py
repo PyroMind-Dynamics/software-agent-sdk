@@ -127,6 +127,7 @@ from pyromind_runtime.application.reward_workflows import (
 from pyromind_runtime.application.sdk_execution_metadata import (
     IndependentReplayNeedsStudio,
     bind_sdk_execution_metadata,
+    get_evaluation_registration,
     verified_plan_retries,
     verified_sdk_inference_paths,
 )
@@ -282,6 +283,7 @@ from pyromind_runtime.domain.versions import (
 )
 from pyromind_runtime.domain.workflow_execution import (
     DatasetRecipeReceipt,
+    EvaluationNodeRegistration,
     WorkflowExecutionRequest,
     workflow_contains_training_node,
 )
@@ -314,6 +316,7 @@ from pyromind_runtime.ports.harness import (
     SessionModelReader,
     SessionSpec,
     WorkflowStorageProvider,
+    WorkspaceTextInitializer,
 )
 from pyromind_runtime.ports.lineage_storage import (
     LineageWorkspaceProvider,
@@ -1780,8 +1783,8 @@ class ConversationRuntime:
                     conversation_id,
                     "project-start:" + project.project_id,
                     "project_start",
-                    "The user created this Project. Write the accepted plan to "
-                    "public_data/workflowPLAN.json. "
+                    "The user created this Project. Maintain the accepted plan at "
+                    f"{PLAN_PATH} with the conversation file tools. "
                     f"{action} within the approved scope. "
                     f"{plan_evidence_instruction(project)}"
                     "Reuse existing submissions on recovery.\n"
@@ -2047,7 +2050,34 @@ class ConversationRuntime:
             task_id = str(item["task_id"])
             command_id = task_id.removeprefix("requirement:")
             instruction = str(item["instruction"])
-            if kind == "report_handoff":
+            if kind == "project_start" and isinstance(
+                active.adapter, WorkspaceTextInitializer
+            ):
+                project = await self.get_project(
+                    snapshot.conversation_id, active.context
+                )
+                if project is not None:
+                    async with active.plan_projection_lock:
+                        await active.adapter.initialize_workspace_text(
+                            active.handle,
+                            PLAN_PATH,
+                            json.dumps(
+                                {
+                                    "plan": project.plan.model_dump(mode="json"),
+                                    "runtime": {
+                                        "project_id": project.project_id,
+                                        "conversation_id": project.conversation_id,
+                                        "plan_sequence": project.plan_sequence,
+                                        "tasks": {},
+                                    },
+                                },
+                                ensure_ascii=False,
+                                indent=2,
+                            )
+                            + "\n",
+                            active.context,
+                        )
+            elif kind == "report_handoff":
                 instruction = await self._report_handoff_instruction(
                     snapshot.conversation_id,
                     task_id.removeprefix(REPORT_HANDOFF_PREFIX),
@@ -4849,6 +4879,22 @@ class ConversationRuntime:
             self._experiment_catalog, conversation_id, context
         )
 
+    async def get_evaluation_registration(
+        self,
+        conversation_id: str,
+        context: RequestContext,
+        *,
+        task_id: str,
+        node_code: str,
+    ) -> EvaluationNodeRegistration | None:
+        return await asyncio.to_thread(
+            get_evaluation_registration,
+            self._store(conversation_id),
+            context,
+            task_id=task_id,
+            node_code=node_code,
+        )
+
     async def record_training_artifacts(
         self,
         conversation_id: str,
@@ -6409,6 +6455,29 @@ class ConversationRuntime:
         if recover_inputs and conversation_id not in self._active:
             await self._user_input.coordinate_recovery(store, conversation_id)
         snapshot = await asyncio.to_thread(store.load_snapshot)
+        if snapshot.status == "paused":
+            for permission in snapshot.pending_permissions:
+                if not permission.operation_ids or permission.permission_id.startswith(
+                    "workflow-run:"
+                ):
+                    continue
+                event, snapshot = await asyncio.to_thread(
+                    store.append,
+                    ProductEvent(
+                        conversation_id=conversation_id,
+                        event_id=(
+                            f"{conversation_id}:permission:{permission.permission_id}"
+                            ":resolved"
+                        ),
+                        type="permission.resolved",
+                        payload={
+                            "permission_id": permission.permission_id,
+                            "decision": "deny",
+                            "reason": "execution_interrupted",
+                        },
+                    ),
+                )
+                self._publish(event)
         policy = await asyncio.to_thread(store.preparation_policy)
         if policy is None or self._preparations is None:
             return snapshot

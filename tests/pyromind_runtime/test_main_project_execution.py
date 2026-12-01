@@ -306,6 +306,14 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
             )
         if len(requests) == 2:
             return stream()
+        if len(requests) == 3:
+            ledger = json.loads(
+                (root / scope / "public_data/workflowPLAN.json").read_text()
+            )
+            project = await runtime.get_project(scope, context)
+            assert project is not None
+            assert ledger["plan"]["goal"] == plan["goal"]
+            assert ledger["runtime"]["project_id"] == project.project_id
         if not actions and not review_started.is_set():
             review_started.set()
             await asyncio.wait_for(finish_review.wait(), timeout=10)

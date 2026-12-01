@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.storage_paths import StoragePathError, to_storage_api_path
 from pyromind_runtime.domain.versions import (
     ArtifactVersion,
     RunSource,
@@ -35,6 +36,33 @@ def snapshot_result(version: ArtifactVersion) -> SnapshotResult:
         digest=version.manifest.digest,
         reference_only=version.state == "reference_only",
     )
+
+
+def unique_input_version(
+    artifacts: list[ArtifactVersion], path: str, kinds: set[str]
+) -> str | None:
+    if not path.startswith("/"):
+        return None
+    try:
+        observed = to_storage_api_path(path)
+    except StoragePathError:
+        return None
+    matches: set[str] = set()
+    for artifact in artifacts:
+        if artifact.kind not in kinds or artifact.state not in {
+            "ready",
+            "reference_only",
+        }:
+            continue
+        reference = artifact.manifest.storage_ref
+        if not reference or not reference.startswith("/"):
+            continue
+        try:
+            if to_storage_api_path(reference) == observed:
+                matches.add(artifact.id)
+        except StoragePathError:
+            continue
+    return next(iter(matches)) if len(matches) == 1 else None
 
 
 class VersionSnapshotError(ValueError):
@@ -429,6 +457,7 @@ class Versions:
             "model_path": "model",
             "base_model": "base_model",
         }
+        artifacts = self.store.list_versions(project.id)
 
         def visit(value: Any, trail: str, field: str = "") -> Any:
             if isinstance(value, dict):
@@ -459,7 +488,18 @@ class Versions:
                 ) + result.storage_ref
             if isinstance(value, str) and value.startswith("version://"):
                 raise ValueError(f"no selected version for {slot}")
+            if field in {"train_data_path", "val_data_path"} and isinstance(value, str):
+                identity = unique_input_version(artifacts, value, {"dataset"})
+                if identity:
+                    inputs[trail] = identity
+                return value
             if field in roles and isinstance(value, str) and value.startswith("/"):
+                kinds = (
+                    {"dataset", "annotation"} if field == "input_path" else {"model"}
+                )
+                if identity := unique_input_version(artifacts, value, kinds):
+                    inputs[trail] = identity
+                    return value
                 version = self.save(
                     project,
                     key + ":input:" + trail,

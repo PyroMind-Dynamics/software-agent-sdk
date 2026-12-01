@@ -18,7 +18,10 @@ from pyromind_common.platform.recipe import (
     compose_recipe,
     read_prepared_dataset_recipe,
 )
+from pyromind_common.tools.utils.training_source import node_id
 from pyromind_runtime.application.model_evaluation_plan import (
+    SDKInferenceNode,
+    sdk_evaluation_node,
     sdk_inference_paths,
     validate_evaluation_inputs,
 )
@@ -26,7 +29,7 @@ from pyromind_runtime.application.plan_execution import (
     DatasetRetrySource,
     recover_plan_delivery_rows,
 )
-from pyromind_runtime.application.versions import Versions
+from pyromind_runtime.application.versions import Versions, unique_input_version
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
@@ -34,6 +37,7 @@ from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.sft_reader import archived_sft_input
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, ExternalTaskState
 from pyromind_runtime.domain.storage_paths import (
+    StoragePathError,
     from_storage_api_path,
     normalize_workspace_path,
     to_storage_api_path,
@@ -43,11 +47,14 @@ from pyromind_runtime.domain.task_correlation import (
     TaskCorrelation,
 )
 from pyromind_runtime.domain.versions import (
+    ArtifactVersion,
     RunSource,
     fingerprint,
 )
 from pyromind_runtime.domain.workflow_execution import (
+    TRAINING_NODE_TYPES,
     DatasetRecipeReceipt,
+    EvaluationNodeRegistration,
     WorkflowExecutionRequest,
 )
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
@@ -358,6 +365,60 @@ def bind_sdk_execution_metadata(
         )
 
 
+def get_evaluation_registration(
+    store: FileProductStore,
+    context: RequestContext,
+    *,
+    task_id: str,
+    node_code: str,
+) -> EvaluationNodeRegistration | None:
+    store.authorize(context.user_id, context.profile_id)
+    receipt = store.load_workflow_execution_requests().get("sdk:" + task_id)
+    if (
+        receipt is None
+        or receipt.task_id != task_id
+        or receipt.status != "submitted"
+        or (correlation := receipt.correlation) is None
+        or correlation.type != "main"
+        or correlation.task_kind not in {"evaluation", "workflow_run"}
+        or not store.verify_task_correlation(correlation)
+    ):
+        return None
+    task = next(
+        (
+            task
+            for task in store.load_snapshot().external_tasks
+            if task.task_id == task_id and task.correlation == correlation
+        ),
+        None,
+    )
+    if task is None:
+        return None
+    cluster = task.x_cluster or correlation.cluster
+    if context.x_cluster and context.x_cluster != cluster:
+        return None
+    registered_node, result_dir = (
+        receipt.evaluation_node_code,
+        receipt.evaluation_output_dir,
+    )
+    if registered_node is None:
+        # Older receipts can still identify the scorer from the frozen graph.
+        evaluation = sdk_evaluation_node(receipt.workflow)
+        if evaluation is not None:
+            registered_node, result_dir = evaluation.node_code, evaluation.output_dir
+    if registered_node != node_code or not result_dir:
+        return None
+    if task.output_dir:
+        try:
+            if to_storage_api_path(task.output_dir) != to_storage_api_path(result_dir):
+                return None
+        except StoragePathError:
+            return None
+    return EvaluationNodeRegistration(
+        task_id=task_id, node_code=node_code, result_dir=result_dir, cluster=cluster
+    )
+
+
 def _bind_sdk_metadata(
     store: FileProductStore,
     versions: Versions,
@@ -413,6 +474,22 @@ def _bind_sdk_metadata(
     ):
         raise PermissionError("SDK task does not match its Project/task/attempt")
     output_dir = request.output_dir
+    evaluation = (
+        sdk_evaluation_node(request.workflow)
+        if correlation.task_kind in {"evaluation", "workflow_run"}
+        else None
+    )
+    evaluation_dir = None
+    if evaluation is not None and evaluation.output_dir:
+        evaluation_dir = evaluation.output_dir
+        if (
+            output_dir is not None
+            and from_storage_api_path(output_dir) != evaluation_dir
+        ):
+            raise ValueError(
+                "evaluation output directory does not match the scoring node"
+            )
+        output_dir = evaluation_dir
     if request.dataset_recipe is not None:
         if correlation.task_kind != "data_preparation" or task.graph_run_id is not None:
             raise ValueError(
@@ -474,9 +551,14 @@ def _bind_sdk_metadata(
             return previous, output_dir
         request.workflow = previous.workflow
         request.dataset_recipe = request.dataset_recipe or previous.dataset_recipe
+    project = versions.project(snapshot.conversation_id, context)
+    assert project is not None
+    inputs = observed_input_versions(
+        request, evaluation, versions.store.list_versions(project.id)
+    )
+    if previous is not None:
+        inputs.update(previous.input_versions)
     if platform_archive:
-        project = versions.project(snapshot.conversation_id, context)
-        assert project is not None
         version = versions.save_run_config(
             project, identity, "workflow", request.workflow, context
         )
@@ -490,8 +572,14 @@ def _bind_sdk_metadata(
             request.workflow,
             code=request.code,
             resolved_inputs={},
+            fixed_inputs=inputs,
         )
         workflow_path = "version://" + run.id
+        inputs = {
+            role: version
+            for role, version in run.spec.inputs.items()
+            if role not in {"config", "code"}
+        }
     train_input = archived_sft_input(request.workflow)
     receipt = WorkflowExecutionRequest(
         request_id=identity,
@@ -500,6 +588,11 @@ def _bind_sdk_metadata(
         fingerprint=digest,
         workflow=request.workflow,
         dataset_recipe=request.dataset_recipe,
+        evaluation_node_code=evaluation.node_code
+        if evaluation_dir and evaluation
+        else None,
+        evaluation_output_dir=evaluation_dir,
+        input_versions=inputs,
         summary={
             "name": str(request.workflow.get("name", "workflow")),
             **({"train_input": train_input} if train_input else {}),
@@ -753,6 +846,104 @@ def verified_dataset_retries(
     store: FileProductStore, snapshot: ConversationSnapshot, project: ProjectView
 ) -> dict[str, DatasetRetrySource]:
     return verified_plan_retries(store, snapshot, project, stage_kinds=("dataset",))
+
+
+def observed_input_versions(
+    request: _ExecutionMetadata,
+    evaluation: SDKInferenceNode | None,
+    artifacts: list[ArtifactVersion],
+) -> dict[str, str]:
+    inputs = {}
+    if evaluation:
+        for role, path, kinds in (
+            ("model", evaluation.model, {"model"}),
+            ("evaluation_dataset", evaluation.dataset, {"dataset", "annotation"}),
+        ):
+            if version := unique_input_version(artifacts, path, kinds):
+                inputs[role] = version
+    if request.dataset_recipe:
+        if version := unique_input_version(
+            artifacts, request.dataset_recipe.source_path, {"dataset", "annotation"}
+        ):
+            inputs["source_batch"] = version
+    for role, path in _training_data_paths(request.workflow).items():
+        if version := unique_input_version(artifacts, path, {"dataset"}):
+            inputs[role] = version
+    return inputs
+
+
+def _training_data_paths(workflow: JsonObject) -> dict[str, str]:
+    nodes, edges = workflow.get("nodes"), workflow.get("edges")
+    if not isinstance(nodes, list) or not isinstance(edges, list):
+        return {}
+    graph: dict[str, tuple[str, JsonObject]] = {}
+    for node in nodes:
+        if (
+            isinstance(node, dict)
+            and isinstance(identity := node.get("id"), str)
+            and isinstance(data := node.get("data"), dict)
+        ):
+            graph[identity] = node_id(node), data
+    connections: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for edge in edges:
+        if not isinstance(edge, dict):
+            continue
+        source, target = edge.get("source"), edge.get("target")
+        source_port, target_port = edge.get("sourceHandle"), edge.get("targetHandle")
+        if (
+            isinstance(source, str)
+            and isinstance(target, str)
+            and isinstance(source_port, str)
+            and isinstance(target_port, str)
+        ):
+            connections.setdefault((target, target_port), []).append(
+                (source, source_port)
+            )
+
+    def source_node(target: str, port: str, source_port: str, kind: str) -> str | None:
+        links = connections.get((target, port), [])
+        if len(links) != 1 or links[0][1] != source_port:
+            return None
+        source = links[0][0]
+        match = graph.get(source)
+        return source if match and match[1].get("nodeType") == kind else None
+
+    paths = {}
+    for target, (code, data) in graph.items():
+        kind = data.get("nodeType")
+        if not isinstance(kind, str) or kind not in TRAINING_NODE_TYPES:
+            continue
+        builder = source_node(
+            target, "dataset_config", "dataset_config", "DatasetConfigBuilderNode"
+        )
+        if builder is None:
+            continue
+        config = graph[builder][1].get("config", {})
+        if not isinstance(config, dict):
+            config = {}
+        for field in ("train_data_path", "val_data_path"):
+            path = config.get(field)
+            if (builder, field) in connections:
+                path = None
+                join = source_node(builder, field, "joined_path", "PathJoinNode")
+                if join is not None and not (
+                    (join, "base_path") in connections
+                    or (join, "subpath") in connections
+                ):
+                    join_config = graph[join][1].get("config")
+                    if isinstance(join_config, dict):
+                        base = join_config.get("base_path")
+                        subpath = join_config.get("subpath")
+                        if (
+                            isinstance(base, str)
+                            and isinstance(subpath, str)
+                            and base.startswith("/")
+                            and not subpath.startswith("/")
+                        ):
+                            path = str(PurePosixPath(base, subpath))
+            if isinstance(path, str):
+                paths[f"{code}.{field}"] = path
+    return paths
 
 
 def verified_sdk_inference_paths(

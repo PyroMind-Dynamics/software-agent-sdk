@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
 from pyromind_sdk import PyroMindAPIClient
 from pyromind_sdk.client.base import PyroMindAPIError
 
+from pyromind_common.platform import workflows as sdk_workflows
 from pyromind_common.platform.credentials import (
     materialize_runtime_environment,
     runtime_environment_prefix,
@@ -24,6 +27,123 @@ from pyromind_common.platform.workflows import (
     submit_workflow,
     submit_workflow_batch,
 )
+
+
+@pytest.mark.parametrize(
+    "builder", ["WandbConfigBuilderNode", "PyroMindWandbConfigBuilderNode"]
+)
+def test_submission_requires_platform_wandb_builder(builder, studio_http, direct_sdk):
+    graph = {
+        "name": "training",
+        "nodes": [{"id": "10", "data": {"nodeType": builder, "config": {}}}],
+        "edges": [],
+    }
+    if builder == "WandbConfigBuilderNode":
+        with pytest.raises(ValueError, match="Use PyroMindWandbConfigBuilderNode"):
+            submit_workflow(direct_sdk, graph, out_id="signed-context")
+        assert studio_http.requests == []
+    else:
+        studio_http.responses.append(
+            (200, {"data": {"task_id": "111", "name": "training", "status": "Pending"}})
+        )
+        assert (
+            submit_workflow(direct_sdk, graph, out_id="signed-context").task_id == "111"
+        )
+        assert len(studio_http.requests) == 1
+
+
+def _inference_graph():
+    output = "/workspace/datasets/eval/run with spaces"
+    paths = (
+        f"{output}/evaluate_inference.py",
+        f"{output}/dataset_config.json",
+        f"{output}/evaluation_config.json",
+        f"{output}/report_spec.json",
+    )
+    graph = {
+        "name": "baseline",
+        "nodes": [
+            {
+                "data": {
+                    "nodeType": "CustomCommandCPUNode",
+                    "config": {
+                        "command": shlex.join(
+                            [
+                                "python3",
+                                paths[0],
+                                "--dataset-config",
+                                paths[1],
+                                "--evaluation-config",
+                                paths[2],
+                                "--report-spec",
+                                paths[3],
+                                "--output-dir",
+                                output,
+                            ]
+                        )
+                    },
+                }
+            }
+        ],
+        "edges": [],
+    }
+    return graph, paths
+
+
+@pytest.mark.parametrize("missing_index", [0, 2, None])
+def test_sdk_inference_submission_checks_platform_paths(
+    missing_index, tmp_path, studio_http, direct_sdk, monkeypatch
+):
+    graph, paths = _inference_graph()
+    workspace = tmp_path / "mounted-storage"
+    monkeypatch.setattr(sdk_workflows, "WORKSPACE_ROOT", str(workspace))
+    session = tmp_path / "session"
+    session.mkdir()
+    for index, path in enumerate(paths):
+        target = workspace / path.removeprefix("/workspace/")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        (session / target.name).write_text("local staged file")
+        if index != missing_index:
+            target.write_text("published file")
+
+    if missing_index is not None:
+        with pytest.raises(FileNotFoundError) as exc:
+            submit_workflow(direct_sdk, graph, out_id="signed-context")
+        assert paths[missing_index] in str(exc.value)
+        assert studio_http.requests == []
+        return
+
+    studio_http.responses.append(
+        (200, {"data": {"task_id": "111", "name": "baseline", "status": "Pending"}})
+    )
+    assert submit_workflow(direct_sdk, graph, out_id="signed-context").task_id == "111"
+    assert len(studio_http.requests) == 1
+
+
+def test_sdk_inference_submission_can_verify_published_files_without_mount(
+    tmp_path, studio_http, direct_sdk, monkeypatch
+):
+    graph, paths = _inference_graph()
+    monkeypatch.setattr(sdk_workflows, "WORKSPACE_ROOT", str(tmp_path / "absent"))
+    get_info = MagicMock()
+    monkeypatch.setattr(direct_sdk.profile, "get_storage_info", get_info)
+    storage = MagicMock()
+    file_exists = storage.return_value.__enter__.return_value.file_exists
+    file_exists.side_effect = [
+        True,
+        False,
+        True,
+        True,
+    ]
+    monkeypatch.setattr(sdk_workflows, "StorageClient", storage)
+
+    with pytest.raises(FileNotFoundError) as exc:
+        submit_workflow(direct_sdk, graph, out_id="signed-context")
+    assert paths[1] in str(exc.value)
+    assert studio_http.requests == []
+    assert [call.args[0] for call in file_exists.call_args_list] == [
+        path.removeprefix("/workspace/") for path in paths
+    ]
 
 
 def test_sdk_binds_worker_values_only_in_transport(
@@ -457,3 +577,79 @@ def test_frozen_score_transports_the_declared_profile(
         command, bound.replace("DF_MODEL_NAME=judge", "DF_MODEL_NAME=other")
     )
     assert not matches_bound_profile_command(command, bound.replace("python3", "echo"))
+
+
+@pytest.mark.parametrize("missing", ["train", "val", None])
+@pytest.mark.parametrize("joined", [False, True])
+def test_sft_submission_checks_answer_field_in_both_inputs(
+    missing, joined, tmp_path, studio_http, direct_sdk, monkeypatch
+):
+    monkeypatch.setattr(sdk_workflows, "WORKSPACE_ROOT", str(tmp_path))
+    for split in ("train", "val"):
+        record = {"gt": "A"} if split == missing else {"cot_target": "A"}
+        (tmp_path / f"{split}.jsonl").write_text(json.dumps(record) + "\n")
+    graph = {
+        "name": "sft",
+        "nodes": [
+            {
+                "id": "data",
+                "data": {
+                    "nodeType": "DatasetConfigBuilderNode",
+                    "config": {
+                        "train_data_path": "/workspace/train.jsonl",
+                        "val_data_path": "/workspace/val.jsonl",
+                    },
+                },
+            },
+            {
+                "id": "reader",
+                "data": {
+                    "nodeType": "DatasetConfigBuilderVisionNode",
+                    "config": {"assistant_response_field": "cot_target"},
+                },
+            },
+            {"id": "train", "data": {"nodeType": "ModelTrainSFTNode"}},
+        ],
+        "edges": [
+            {"source": "data", "target": "train", "targetHandle": "dataset_config"},
+            {
+                "source": "reader",
+                "target": "data",
+                "targetHandle": "dataset_kind_config",
+            },
+        ],
+    }
+    if joined:
+        for split in ("train", "val"):
+            del graph["nodes"][0]["data"]["config"][f"{split}_data_path"]
+            graph["nodes"].append(
+                {
+                    "id": f"path_{split}",
+                    "data": {
+                        "nodeType": "PathJoinNode",
+                        "config": {
+                            "base_path": "/workspace/",
+                            "subpath": f"{split}.jsonl",
+                        },
+                    },
+                }
+            )
+            graph["edges"].append(
+                {
+                    "source": f"path_{split}",
+                    "target": "data",
+                    "targetHandle": f"{split}_data_path",
+                }
+            )
+    if missing:
+        with pytest.raises(ValueError, match=f"SFT {missing}_data_path.*cot_target"):
+            submit_workflow(direct_sdk, graph, out_id="signed-context")
+        assert studio_http.requests == []
+    else:
+        studio_http.responses.append(
+            (200, {"data": {"task_id": "111", "name": "sft", "status": "Pending"}})
+        )
+        assert (
+            submit_workflow(direct_sdk, graph, out_id="signed-context").task_id == "111"
+        )
+        assert len(studio_http.requests) == 1

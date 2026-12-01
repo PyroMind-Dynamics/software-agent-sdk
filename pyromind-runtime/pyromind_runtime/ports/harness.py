@@ -270,6 +270,19 @@ class DatasetReplayProvider(Protocol):
 
 
 @runtime_checkable
+class WorkspaceTextInitializer(Protocol):
+    async def initialize_workspace_text(
+        self,
+        handle: SessionHandle,
+        path: str,
+        text: str,
+        context: RequestContext,
+    ) -> None:
+        """Initialize a workspace-relative file, preserving any existing file."""
+        ...
+
+
+@runtime_checkable
 class PersistedWorkspaceReader(Protocol):
     async def read_persisted_workspace_text(
         self,

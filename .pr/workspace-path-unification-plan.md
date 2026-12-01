@@ -30,6 +30,19 @@ Skill 或工具返回结果中。旧会话和历史轨迹中的该前缀仅在�
 模型输入 `/workspace/models/a` 时，Storage 工具转换为 `/models/a`；工具向模型返回
 Storage 路径时转换回 `/workspace/models/a`。
 
+## 2026-11-30 · 工作流计划误写共享目录
+
+MME-Industry 视觉 SFT 会话 `61c559028e054be3a6c3ecf941fc494a` 已完成数据划分和校验，但 EchoMind 后端仍显示 `split_data` 为 `queued`。基座评测和 SFT 没有提交到平台。
+
+| 计划位置 | 完整路径 | 用途 |
+|---|---|---|
+| 当前会话计划 | `/workspace/.pyromind-agent/<conversation_id>/public_data/workflowPLAN.json` | 同一项目的阶段进度。Agent 使用相对路径 `public_data/workflowPLAN.json` 更新，EchoMind 后端从这里读取。 |
+| 共享目录里的计划 | `/workspace/public_data/workflowPLAN.json` | 同一账号下多个会话共用。后端仅为旧会话兼容读取，并核验项目归属。 |
+
+Main Agent 先读取共享目录里的旧计划做参考，随后把新计划和完成记录写回了同一绝对路径。文件工具接受了写入，会话自己的计划文件却没有创建。共享副本的项目 ID 为空，未通过 EchoMind 后端的归属校验。结果是聊天里报了完成，后端没有登记这次划分，也就没有进入后续任务。这发生在平台任务提交之前，Kafka 回调未参与该阶段。
+
+后续修复应由 EchoMind 后端为当前会话初始化并定位计划文件，接收阶段结果时返回明确的登记结果。写入共享计划路径、项目归属不匹配或登记失败时，任务卡应显示原因。验收时，用两个会话分别运行到数据划分完成，确认各自的计划互不覆盖，且当前会话登记后能接续提交下一个任务。
+
 ## 实施阶段
 
 ### 1. 验证挂载能力

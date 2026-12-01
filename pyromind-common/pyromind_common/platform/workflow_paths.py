@@ -1,6 +1,51 @@
-"""Validate persistent output locations in platform workflow definitions."""
+"""Storage paths used by platform workflow definitions."""
 
+import shlex
 from pathlib import PurePosixPath
+
+from pyromind_common.platform.paths import WORKSPACE_ROOT, to_agent_storage_path
+
+
+def inference_runtime_paths(nodes: object) -> tuple[str, ...]:
+    """Read the frozen file arguments of the built-in inference scorer."""
+    if not isinstance(nodes, list):
+        return ()
+    required = ("--dataset-config", "--evaluation-config")
+    optional = ("--report-spec", "--frozen-reward", "--business-scoring")
+    paths = []
+    for node in nodes:
+        data = node.get("data") if isinstance(node, dict) else None
+        if not isinstance(data, dict) or data.get("nodeType") != "CustomCommandCPUNode":
+            continue
+        config = data.get("config")
+        command = config.get("command") if isinstance(config, dict) else None
+        if not isinstance(command, str) or "evaluate_inference.py" not in command:
+            continue
+        arguments = shlex.split(command)
+        if (
+            len(arguments) < 2
+            or arguments[0] != "python3"
+            or PurePosixPath(arguments[1]).name != "evaluate_inference.py"
+        ):
+            continue
+        paths.append(arguments[1])
+        for flag in (*required, *optional):
+            if flag in optional and flag not in arguments:
+                continue
+            if (
+                arguments.count(flag) != 1
+                or arguments.index(flag) == len(arguments) - 1
+            ):
+                raise ValueError(
+                    f"Inference scorer requires one Storage path for {flag}"
+                )
+            paths.append(arguments[arguments.index(flag) + 1])
+    for path in paths:
+        if not path.startswith(f"{WORKSPACE_ROOT}/"):
+            raise ValueError(
+                f"Inference scorer requires a /workspace Storage path: {path}"
+            )
+    return tuple(dict.fromkeys(to_agent_storage_path(path) for path in paths))
 
 
 _PERSISTENT_OUTPUT_PATH_FIELDS = {

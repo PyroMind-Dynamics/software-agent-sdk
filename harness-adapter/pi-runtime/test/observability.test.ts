@@ -211,21 +211,20 @@ test("credential text is redacted in tool messages, JSON and header arrays", () 
   assert.equal(JSON.stringify(payload), original);
 });
 
-test("large fact input is bounded and refused evidence marks the turn partial", async () => {
+test("large fact input stays complete and refused evidence marks the turn partial", async () => {
   const capture = await recorder("large-fact");
   const root = startObservation("large-root");
   capture.begin("large-run"); capture.attach(root);
   const text = "x".repeat(2 * 1024 * 1024 + 1);
-  const preview = capture.preview({ content: text }) as { preview: { content: string }; truncated: boolean };
-  assert.equal(preview.truncated, true);
-  assert.ok(preview.preview.content.length <= 20_050);
-  assert.ok(preview.preview.content.endsWith("[truncated]"));
   capture.fact("oversized", { content: text });
   await capture.finish();
   const span = root.otelSpan as unknown as { attributes: Record<string, string> };
   assert.equal(span.attributes["langfuse.observation.metadata.capture_state"], "partial");
   assert.ok(span.attributes["langfuse.observation.metadata.gap_reasons"].includes("content_budget"));
   root.end();
+  const recorded = exporter.getFinishedSpans().find(span =>
+    span.name === "oversized" && span.spanContext().traceId === root.otelSpan.spanContext().traceId)!;
+  assert.deepEqual(JSON.parse(String(recorded.attributes["langfuse.observation.input"])), { content: text });
 });
 
 test("tool evidence and normal hook checks stay on their tool while snapshots remain children", async () => {
@@ -258,7 +257,7 @@ test("tool evidence and normal hook checks stay on their tool while snapshots re
   }
 });
 
-test("model records expose message structure, references and skill matches without helper spans", async () => {
+test("long model inputs preserve replayable messages, redaction and evidence references", async () => {
   const directory = await mkdtemp(join(tmpdir(), "pi-request-evidence-"));
   const capture = await recorder("request", directory);
   const root = startObservation("request-root");
@@ -269,19 +268,27 @@ test("model records expose message structure, references and skill matches witho
   capture.toolEnded("skill-id"); capture.endObservation(tool);
   const generation = root.startObservation("LLM Call", {}, { asType: "generation" });
   capture.generation = generation;
-  const payload = { model: "example", messages: [{ role: "system", content: "skill instructions" }], tools: [{ name: "read" }] };
+  const payload = { model: "example", messages: [
+    { role: "system", content: "skill instructions" },
+    { role: "user", content: "x".repeat(21_000) + "private-model-credential" },
+    { role: "assistant", content: null, tool_calls: [{ id: "call-read", type: "function",
+      function: { name: "read", arguments: JSON.stringify({ path: "public_data/input.txt" }) } }] },
+    { role: "tool", content: "file contents", tool_call_id: "call-read" },
+  ], tools: [{ name: "read" }] };
+  const before = JSON.stringify(payload);
   capture.request(payload); capture.endObservation(generation);
   await capture.finish(); root.end();
   const spans = exporter.getFinishedSpans().filter(span => span.spanContext().traceId === root.otelSpan.spanContext().traceId);
   assert.ok(!spans.some(span => ["Evidence storage", "Skill read", "Skill request evidence", "File operation evidence"].includes(span.name)));
   const recorded = spans.find(span => span.name === "LLM Call")!;
-  assert.deepEqual(JSON.parse(String(recorded.attributes["langfuse.observation.input"])), payload.messages);
+  assert.deepEqual(JSON.parse(String(recorded.attributes["langfuse.observation.input"])), redact(payload.messages, ["private-model-credential"]));
+  assert.equal(JSON.stringify(payload), before);
   const matches = JSON.parse(String(recorded.attributes["langfuse.observation.metadata.skill_context"]));
   assert.equal(matches[0].returned_text_present, true);
   assert.equal(matches[0].read_evidence.tool_call_id, "skill-id");
   const evidence = JSON.parse(String(recorded.attributes["langfuse.observation.metadata.request_evidence"]));
   assert.equal(evidence.status, "saved");
-  assert.deepEqual(JSON.parse(await readFile(join(directory, `${evidence.sha256}.json`), "utf8")), payload);
+  assert.deepEqual(JSON.parse(await readFile(join(directory, `${evidence.sha256}.json`), "utf8")), redact(payload, ["private-model-credential"]));
 });
 
 test("artifact snapshots distinguish missing files and unsupported binary content", async () => {

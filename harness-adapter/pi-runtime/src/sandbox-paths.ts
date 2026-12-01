@@ -3,6 +3,8 @@ import { realpath } from "node:fs/promises";
 
 import { inside } from "./workspace-policy.js";
 
+export const PROJECT_PLAN_PATH = "public_data/workflowPLAN.json";
+
 export type SandboxPathOperation = "read" | "write";
 
 export interface SandboxPathAlias {
@@ -171,6 +173,13 @@ export class SandboxPathPolicy {
   resolvePath(input: string, operation: SandboxPathOperation): string {
     if (!input) throw pathScopeError(operation, this.storageRoot);
     const target = posix.resolve(this.resolveInput(input));
+    if (
+      operation === "write" &&
+      this.storageRoot &&
+      target === posix.join(this.storageRoot, PROJECT_PLAN_PATH)
+    ) {
+      throw new Error(`PATH_SCOPE_ERROR: Use the conversation file tools with relative path ${PROJECT_PLAN_PATH}.`);
+    }
     if (this.insideAgentArea(target)) {
       const refusal = this.agentAreaRefusal(target);
       if (refusal !== undefined) {

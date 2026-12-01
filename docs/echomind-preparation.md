@@ -19,6 +19,12 @@ SQL 只保存计划、入口任务、审阅状态和版本；快照额外提供�
 历史会话已清空，不再接收旧 Checklist 字段，也不保留 facts/missing 展示适配。
 本次同步更新前后端契约，不修改数据库表或运行中的平台任务。
 
+### 2026-11-30 · 准备阶段误读执行技能
+
+会话 `dd28134c6deb4bf4a19590cfefee64a3` 在创建项目之前阅读了[通用 SDK 操作指南](../knowledge/sdk/agent-operations.mdx)，随后沿「准备模型评测」的链接读取评测执行技能，被工具拒绝。其他会话也出现过同类错误。准备阶段只开放实验准备和评分规则两项技能，拒绝符合当时的权限配置。[Langfuse 执行轨迹](https://lanfuse-cn-aliyun.pyromind-asia.cn/project/cmw0ftaxy00fie734q269wngc/traces/627dde3fb6b8b23c72836c1fa22c6512)
+
+指南和准备阶段指令已明确只读取当前可用的技能。当前版本支持在准备阶段先跑 Init。准备阶段的基座评测按准备 Skill 的 Init 流程执行，训练在项目启动后执行。
+
 ## Project 创建
 
 用户提交 create_project(command_id, expected_preparation_revision)。

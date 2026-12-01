@@ -645,7 +645,12 @@ class SnapshotProjector:
             for item in snapshot.pending_permissions
             if item.permission_id != permission_id
         )
-        if snapshot.foreground_inputs:
+        if (
+            snapshot.status == "paused"
+            and event.payload.get("reason") == "execution_interrupted"
+        ):
+            status = "paused"
+        elif snapshot.foreground_inputs:
             status = "waiting_for_input"
         elif pending:
             status = "waiting_for_confirmation"

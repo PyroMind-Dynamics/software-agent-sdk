@@ -22,14 +22,17 @@ from pyromind_sdk.client.models import (
     TrainingTaskCreateRequest,
     TrainingTaskCreateResponse,
 )
+from pyromind_sdk.client.storage import StorageClient
 from requests import RequestException
 from requests.adapters import HTTPAdapter
 
 from pyromind_common.platform.credentials import materialize_runtime_environment
+from pyromind_common.platform.paths import WORKSPACE_ROOT, to_storage_api_path
 from pyromind_common.platform.scene_core import (
     prepare_debug_workflow as prepare_debug_workflow,
 )
 from pyromind_common.platform.workflow_paths import (
+    inference_runtime_paths,
     validate_persistent_output_paths,
 )
 
@@ -141,6 +144,116 @@ def validate_resources(validator: httpx.Client, workflow: dict[str, Any]) -> Non
     )
 
 
+def _check_inference_storage(
+    client: PyroMindAPIClient, workflow: dict[str, Any]
+) -> None:
+    paths = inference_runtime_paths(workflow.get("nodes"))
+    if not paths:
+        return
+    workspace = Path(WORKSPACE_ROOT)
+    missing = []
+    if workspace.is_dir():
+        root = workspace.resolve()
+        for path in paths:
+            target = root / to_storage_api_path(path).lstrip("/")
+            try:
+                if not target.resolve().is_relative_to(root) or not target.is_file():
+                    missing.append(path)
+                    continue
+                with target.open("rb") as file:
+                    file.read(1)
+            except (OSError, RuntimeError):
+                missing.append(path)
+    else:
+        try:
+            with sdk_request_logging():
+                info = client.profile.get_storage_info()
+            with StorageClient(
+                endpoint=info.url,
+                access_key=None if info.credentials_masked else info.access_key,
+                secret_key=None if info.credentials_masked else info.secret_key,
+                bucket_name=info.bucket_name or (str(info.uid) if info.uid else None),
+            ) as storage:
+                missing = [
+                    path
+                    for path in paths
+                    if not storage.file_exists(to_storage_api_path(path).lstrip("/"))
+                ]
+        except Exception:
+            raise ValueError(
+                "Cannot verify inference files in Storage. Check Storage access "
+                "or run submission from the mounted /workspace."
+            ) from None
+    if missing:
+        raise FileNotFoundError(
+            "Inference files are missing or unreadable in Storage: "
+            + ", ".join(missing)
+            + ". Publish the files at the paths used by the workflow before submitting."
+        )
+
+
+def _check_sft_answer_fields(workflow: dict[str, Any]) -> None:
+    """Check existing mounted SFT inputs against their configured answer field."""
+    nodes = {
+        str(n["id"]): n["data"]
+        for n in workflow.get("nodes", [])
+        if "id" in n and isinstance(n.get("data"), dict)
+    }
+    edges = workflow.get("edges", [])
+
+    def source(target: str, port: str) -> dict[str, Any] | None:
+        matches = [
+            e
+            for e in edges
+            if str(e.get("target")) == target and e.get("targetHandle") == port
+        ]
+        return nodes.get(str(matches[0]["source"])) if len(matches) == 1 else None
+
+    for identity, data in nodes.items():
+        if data.get("nodeType") != "DatasetConfigBuilderNode":
+            continue
+        if not any(
+            str(e.get("source")) == identity
+            and e.get("targetHandle") == "dataset_config"
+            and nodes.get(str(e.get("target")), {}).get("nodeType")
+            == "ModelTrainSFTNode"
+            for e in edges
+        ):
+            continue
+        reader = source(identity, "dataset_kind_config")
+        if not reader or reader.get("nodeType") != "DatasetConfigBuilderVisionNode":
+            continue
+        field = reader.get("config", {}).get("assistant_response_field", "gt")
+        for port in ("train_data_path", "val_data_path"):
+            path = data.get("config", {}).get(port)
+            upstream = source(identity, port)
+            if upstream:
+                if upstream.get("nodeType") != "PathJoinNode":
+                    continue  # An earlier workflow node produces the data at runtime.
+                config = upstream.get("config", {})
+                base, sub = config.get("base_path"), config.get("subpath")
+                if not isinstance(base, str) or not isinstance(sub, str):
+                    continue
+                path = base.rstrip("/") + "/" + sub.lstrip("/")
+            if not isinstance(path, str) or not path.startswith("/workspace/"):
+                continue
+            local = Path(WORKSPACE_ROOT) / to_storage_api_path(path).lstrip("/")
+            if not local.is_file():
+                continue  # Non-mounted inputs cannot be inspected locally.
+            with local.open(encoding="utf-8") as stream:
+                for line_number, line in enumerate(stream, 1):
+                    if not line.strip():
+                        continue
+                    record = json.loads(line)
+                    if not isinstance(record, dict) or field not in record:
+                        raise ValueError(
+                            f"SFT {port} {path}, line {line_number}: missing "
+                            f"answer field {field!r}. Train and validation use the "
+                            "same assistant_response_field; prepare matching "
+                            "datasets or correct the reader before submission."
+                        )
+
+
 def submit_workflow(
     client: PyroMindAPIClient,
     workflow: dict[str, Any],
@@ -154,9 +267,18 @@ def submit_workflow(
     workflow_name = name or workflow.get("name")
     if not isinstance(workflow_name, str) or not workflow_name.strip():
         raise ValueError("Workflow name must not be empty")
+    for node in workflow.get("nodes", []):
+        if node.get("data", {}).get("nodeType") == "WandbConfigBuilderNode":
+            raise ValueError(
+                "WandbConfigBuilderNode uses the public W&B service. "
+                "Use PyroMindWandbConfigBuilderNode for the platform WORB instance "
+                "before submitting this workflow."
+            )
     adapter = client.studio.session.get_adapter(client.studio.base_url)
     if not isinstance(adapter, HTTPAdapter) or adapter.max_retries.total != 0:
         raise ValueError("Construct the SDK client with max_retries=0 for submission")
+    _check_sft_answer_fields(workflow)
+    _check_inference_storage(client, workflow)
     prepared = materialize_runtime_environment(workflow)
     request = TrainingTaskCreateRequest(
         name=workflow_name, workflow=prepared, out_id=out_id

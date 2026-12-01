@@ -21,7 +21,7 @@ import {
   SandboxFileClient,
   type SandboxEndpointProvider,
 } from "./sandbox-operations.js";
-import { SandboxPathPolicy, type SandboxReadMirror } from "./sandbox-paths.js";
+import { PROJECT_PLAN_PATH, SandboxPathPolicy, type SandboxReadMirror } from "./sandbox-paths.js";
 import {
   LazySandboxTerminalOperations,
   SANDBOX_SCRIPT_CHUNK_CHARS,
@@ -327,11 +327,17 @@ function createSandboxLaneTools(
     operations: access.operations,
     environmentProvider: options.platformSdkEnvironment,
     exposeSessionEnvironment: false,
-    spawnHook: ({ command }) => ({
-      command,
-      cwd: sandboxCwd,
-      env: { ...options.terminalEnvironment, PYTHONDONTWRITEBYTECODE: "1" },
-    }),
+    spawnHook: ({ command }) => {
+      // Shell-relative paths can change after cd; file tools stay session-relative.
+      if (/(?:^|[^\w.-])workflowPLAN\.json(?![\w.-])/.test(command)) {
+        throw new Error(`Use the conversation read/write/edit tools with relative path ${PROJECT_PLAN_PATH}.`);
+      }
+      return {
+        command,
+        cwd: sandboxCwd,
+        env: { ...options.terminalEnvironment, PYTHONDONTWRITEBYTECODE: "1" },
+      };
+    },
   });
   terminal.description +=
     " Search for this conversation's scripts, configs, and outputs under public_data/ " +

@@ -13,20 +13,24 @@ DATASET_COMMAND_TEMPLATE_MAX_LENGTH = 20_000
 
 type BatchLabelSource = Literal["dataset", "collection"]
 
+TRAINING_NODE_TYPES = frozenset(
+    {
+        "ModelTrainSFTNode",
+        "ModelTrainDPONode",
+        "ModelTrainGRPONode",
+        "ModelTrainOPDNode",
+        "ModelTrainYoloNode",
+    }
+)
+
 
 def workflow_contains_training_node(workflow: JsonObject) -> bool:
     nodes = workflow.get("nodes")
     return isinstance(nodes, list) and any(
         isinstance(node, dict)
         and isinstance(data := node.get("data"), dict)
-        and data.get("nodeType")
-        in (
-            "ModelTrainSFTNode",
-            "ModelTrainDPONode",
-            "ModelTrainGRPONode",
-            "ModelTrainOPDNode",
-            "ModelTrainYoloNode",
-        )
+        and isinstance(kind := data.get("nodeType"), str)
+        and kind in TRAINING_NODE_TYPES
         for node in nodes
     )
 
@@ -53,6 +57,13 @@ class DatasetRecipeReceipt(ContractModel):
     uses_labeling_gateway: bool
 
 
+class EvaluationNodeRegistration(ContractModel):
+    task_id: str
+    node_code: str
+    result_dir: str
+    cluster: str | None = None
+
+
 class WorkflowExecutionRequest(ContractModel):
     request_id: str = Field(min_length=1)
     conversation_id: str = Field(min_length=1)
@@ -61,6 +72,15 @@ class WorkflowExecutionRequest(ContractModel):
     workflow: JsonObject
     dataset_recipe: DatasetRecipeReceipt | None = Field(
         default=None, exclude_if=lambda value: value is None
+    )
+    evaluation_node_code: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    evaluation_output_dir: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    input_versions: dict[str, str] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
     )
     summary: JsonObject
     status: Literal["submitting", "submitted", "uncertain"] = "submitting"

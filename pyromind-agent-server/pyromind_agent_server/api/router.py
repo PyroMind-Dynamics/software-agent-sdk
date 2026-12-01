@@ -42,6 +42,7 @@ from pyromind_runtime.domain.experiments import (
 )
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, ConversationSummary
+from pyromind_runtime.domain.workflow_execution import EvaluationNodeRegistration
 from pyromind_runtime.infrastructure.file_product_store import (
     CommandConflictError,
     FileProductStore,
@@ -140,6 +141,29 @@ def create_product_router(
         tags=["Product API"],
         dependencies=[Depends(check_session_api_key)],
     )
+
+    @router.get("/{conversation_id}/evaluation-node-registration")
+    async def evaluation_node_registration(
+        conversation_id: str,
+        request: Request,
+        task_id: Annotated[str, Query(min_length=1)],
+        node_code: Annotated[str, Query(min_length=1)],
+    ) -> EvaluationNodeRegistration:
+        _require_profile(request, conversation_id, profile)
+        try:
+            registration = await get_product_runtime(
+                request
+            ).get_evaluation_registration(
+                conversation_id,
+                context_for(request),
+                task_id=task_id,
+                node_code=node_code,
+            )
+        except (FileNotFoundError, PermissionError, ProductStoreError) as exc:
+            raise _not_found(conversation_id) from exc
+        if registration is None:
+            raise HTTPException(status_code=404, detail="Evaluation node was not found")
+        return registration
 
     @router.get("/{conversation_id}/experiments", response_model=ExperimentCatalog)
     async def get_experiments(

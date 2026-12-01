@@ -993,6 +993,58 @@ async def test_debug_repair_http_hands_off_failed_attempt_once(
         await runtime.close()
 
 
+async def test_snapshot_clears_interrupted_terminal_permission(tmp_path) -> None:
+    root = tmp_path / "conversations"
+    runtime = ConversationRuntime(root, {"pi": FakeAdapter()})
+    context = RequestContext(user_id="42")
+    directory = root / "interrupted"
+    directory.mkdir(parents=True)
+    store = FileProductStore(directory)
+    store.create(
+        ConversationSnapshot(
+            conversation_id="interrupted", capabilities=HarnessCapabilities()
+        ),
+        user_id=context.user_id,
+        harness_id="pi",
+    )
+    for permission_id, operation_id in (
+        ("terminal-permission", "terminal-operation"),
+        ("workflow-run:approval", "workflow-operation"),
+    ):
+        store.append(
+            ProductEvent(
+                conversation_id="interrupted",
+                run_id="run",
+                type="permission.requested",
+                payload={
+                    "permission_id": permission_id,
+                    "operation_ids": [operation_id],
+                },
+            )
+        )
+    assert (
+        len((await runtime.get_snapshot("interrupted", context)).pending_permissions)
+        == 2
+    )
+    store.append(
+        ProductEvent(
+            conversation_id="interrupted",
+            run_id="run",
+            type="status.changed",
+            payload={"status": "paused"},
+        )
+    )
+    snapshot = await runtime.get_snapshot("interrupted", context)
+    assert snapshot.status == "paused"
+    assert [item.permission_id for item in snapshot.pending_permissions] == [
+        "workflow-run:approval"
+    ]
+    assert (await runtime.get_snapshot("interrupted", context)).through_seq == (
+        snapshot.through_seq
+    )
+    await runtime.close()
+
+
 async def test_http_create_list_snapshot_and_command(tmp_path) -> None:
     conversations = tmp_path / "conversations"
     conversations.mkdir()

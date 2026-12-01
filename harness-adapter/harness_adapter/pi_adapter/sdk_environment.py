@@ -27,7 +27,8 @@ PLATFORM_SDK_INSTRUCTIONS = """\
 Platform SDK access is enabled for this main terminal. Run SDK Python scripts
 with "$PYROMIND_SDK_PYTHON"; authentication, base URL and cluster are supplied
 automatically. SDK requests use the current signed-in platform account permissions.
-For data preparation and workflow submission, use these Python imports:
+Import the SDK client and platform helpers from their respective packages:
+from pyromind_sdk import PyroMindAPIClient
 from pyromind_common.platform.preparation import prepare_pipeline
 from pyromind_common.platform.workflows import submit_workflow
 For Studio submissions, use PyroMindAPIClient(max_retries=0) and an unchanged out_id
@@ -44,9 +45,10 @@ PYROMIND_SANDBOX_DEFAULT_IMAGE. Follow the sandbox skill's SDK references for
 request models, bounded output, and execution status. When sandbox_terminal is
 listed, use it for sandbox commands. A stop response acknowledges the request;
 query the task to confirm termination.
-For workflow task and node status or bounded node logs, use the ordinary Python
-inspection helpers described in knowledge/sdk/agent-operations.mdx. They query
-the SDK directly and do not submit tasks or create Project execution records.
+For workflow task and node status or bounded node logs, use read on
+.agents/skills/workflow-execution/references/sdk-inspection.md for the SDK examples.
+These inspection helpers query the SDK without submitting tasks or creating
+Project execution records.
 In the remote sandbox, Storage is already mounted: publish and read files through
 the actual mount rather than upload/download tools. Read progress.json and report
 files in the known run output directory; use get_storage_url for artifact links.

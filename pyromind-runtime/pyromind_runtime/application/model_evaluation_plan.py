@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import shlex
 from pathlib import PurePosixPath
+from typing import NamedTuple
 
+from pyromind_common.tools.utils.training_source import node_id
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.experiment_plans import ExperimentTask, PlanInput
 from pyromind_runtime.domain.pipeline import PipelineRun
 from pyromind_runtime.domain.preparation import PreparationPolicy, ProjectView
-from pyromind_runtime.domain.storage_paths import StoragePathError, to_storage_api_path
+from pyromind_runtime.domain.storage_paths import (
+    StoragePathError,
+    from_storage_api_path,
+    to_storage_api_path,
+)
 
 
 _MODEL_INPUTS = {"model", "merged_model", "checkpoint"}
@@ -188,18 +194,44 @@ def check_inference_receipt(
 
 def sdk_inference_paths(workflow: JsonObject) -> tuple[str, str] | None:
     """Recognize the frozen inference topology emitted by the SDK evaluation helper."""
+    paths = {(match.model, match.dataset) for match in _sdk_inference_matches(workflow)}
+    return next(iter(paths)) if len(paths) == 1 else None
+
+
+class SDKInferenceNode(NamedTuple):
+    node_code: str
+    model: str
+    dataset: str
+    output_dir: str | None
+
+
+def sdk_evaluation_node(workflow: JsonObject) -> SDKInferenceNode | None:
+    matches = _sdk_inference_matches(workflow)
+    if len(matches) != 1:
+        return None
+    match = next(iter(matches))
+    output = match.output_dir
+    try:
+        output = from_storage_api_path(output) if output and "$" not in output else None
+    except StoragePathError:
+        output = None
+    return match._replace(output_dir=output)
+
+
+def _sdk_inference_matches(workflow: JsonObject) -> set[SDKInferenceNode]:
     nodes = workflow.get("nodes")
     edges = workflow.get("edges")
     if not isinstance(nodes, list) or not isinstance(edges, list):
-        return None
-    data = {
-        str(node["id"]): node["data"]
+        return set()
+    graph_nodes = {
+        str(node["id"]): node
         for node in nodes
         if isinstance(node, dict)
         and isinstance(node.get("id"), str)
         and isinstance(node.get("data"), dict)
     }
-    matches = set()
+    data = {identity: node["data"] for identity, node in graph_nodes.items()}
+    matches: set[SDKInferenceNode] = set()
     for edge in edges:
         if not isinstance(edge, dict) or (
             edge.get("sourceHandle"),
@@ -268,5 +300,12 @@ def sdk_inference_paths(workflow: JsonObject) -> tuple[str, str] | None:
         except StoragePathError:
             continue
         if same:
-            matches.add((model, dataset))
-    return next(iter(matches)) if len(matches) == 1 else None
+            matches.add(
+                SDKInferenceNode(
+                    node_id(graph_nodes[str(edge.get("target"))]),
+                    model,
+                    dataset,
+                    flags.get("--output-dir"),
+                )
+            )
+    return matches

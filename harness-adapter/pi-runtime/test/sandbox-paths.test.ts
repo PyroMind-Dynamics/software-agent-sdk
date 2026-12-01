@@ -67,6 +67,18 @@ test("sandbox paths address the Storage mount by its absolute path", () => {
   );
 });
 
+test("the project plan is writable only in the session while Storage outputs stay writable", () => {
+  const plan = "public_data/workflowPLAN.json";
+  assert.equal(policy().resolvePath(plan, "write"), `${WORKSPACE}/${plan}`);
+  assert.equal(policy().resolvePath(`${STORAGE}/${plan}`, "read"), `${STORAGE}/${plan}`);
+  assert.throws(
+    () => policy().resolvePath(`${STORAGE}/public_data/./workflowPLAN.json`, "write"),
+    /Use the conversation file tools/,
+  );
+  assert.equal(policy().resolvePath("/workspace/public_data/report.json", "write"),
+    "/workspace/public_data/report.json");
+});
+
 test("sandbox paths reject the former Pi mount", () => {
   assert.throws(
     () => policy().resolvePath("/target-workspace/datasets/train.jsonl", "read"),

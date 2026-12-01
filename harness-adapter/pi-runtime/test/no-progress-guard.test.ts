@@ -228,3 +228,16 @@ test("transient errors can be retried", () => {
   assert.equal(guard.result(resultEvent("c1", "HTTP 503", FIND, "terminal", true)), undefined);
   assert.equal(guard.call(callEvent("c2")), undefined);
 });
+
+test("a bad Storage path blocks an exact retry even when the other links succeed", () => {
+  const guard = guardHandlers();
+  const tool = "get_storage_url";
+  const input = { paths: ["/workspace/datasets/report.json", "/workspace/public_data/workflowPLAN.json"] };
+  assert.equal(guard.call(callEvent("c1", input, tool)), undefined);
+  guard.result({
+    ...resultEvent("c1", "One path was invalid.", input, tool),
+    details: { invalid_arguments: true },
+  });
+  assert.match(guard.call(callEvent("c2", input, tool))?.reason ?? "", /invalid fields/);
+  assert.equal(guard.call(callEvent("c3", { paths: ["/workspace/datasets/report.json"] }, tool)), undefined);
+});

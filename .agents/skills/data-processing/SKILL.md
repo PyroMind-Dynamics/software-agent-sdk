@@ -29,6 +29,21 @@ Storage 根路径。不要把脚本读取文件时的容器路径直接写进输
 得到的执行路径只用于读文件，不写回数据。默认 Vision collator 直接读取的最终训练清单使用训练挂载路径，见格式转换 playbook 的「平铺 Vision 训练清单」。
 只处理确定的文件引用，不全文替换正文、提示词、来源记录或日志，也不改动远程 URL。
 
+## 复核已有训练、验证和测试集
+
+先用现有校验脚本一次完成复核。该模式用普通 Python 即可运行，按各 JSONL 所在目录
+解析相对图片路径，检查缺失文件和跨集合重复，输出样本数和文件摘要。原始数据保持只读。
+
+```bash
+python3 .agents/skills/data-processing/scripts/preparation/verify_training_splits.py \
+  existing-splits --train /workspace/datasets/run/train_messages.jsonl \
+  --val /workspace/datasets/run/val_messages.jsonl \
+  --test /workspace/datasets/run/test_messages.jsonl
+```
+
+平铺记录默认读取 `user_prompt` 和 `gt`，字段名不同时传 `--prompt-field` 和
+`--answer-field`。遇到路径错误，先按报错检查该文件和所属目录，再用修正后的路径调用。
+
 领域参考（如 PCB AVI/AOI）不内联在本文件：由对应 case 文档按需引入，并在那里
 给出运行时知识库逻辑路径的读取方式。执行方式遵循对应范式：模型批处理在小样确认后
 通过平台任务执行全量；确定性格式转换可以在会话沙箱执行并写回 Storage。

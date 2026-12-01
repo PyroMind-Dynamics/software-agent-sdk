@@ -22,9 +22,19 @@ from pyromind_runtime.application.consolidation_evidence import (
     consolidation_definition_sha256,
     successful_dataset_recipe_runs,
 )
+from pyromind_runtime.application.sdk_execution_metadata import (
+    bind_sdk_execution_metadata,
+)
 from pyromind_runtime.application.sdk_workflow_archive import SdkWorkflowArchive
 from pyromind_runtime.domain.task_correlation import TaskCorrelation
-from pyromind_runtime.domain.versions import VersionToolRequest
+from pyromind_runtime.domain.versions import (
+    SaveVersion,
+    SnapshotSource,
+    VersionToolRequest,
+)
+from pyromind_runtime.infrastructure.file_artifact_snapshots import (
+    FileArtifactSnapshots,
+)
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 
 from .test_preparation import (
@@ -99,11 +109,33 @@ async def _owned_task(runtime, context, kind="data_preparation"):
     )
 
 
+def _create_storage_file(runtime, context, path: str) -> None:
+    snapshots = runtime.versions.snapshots
+    assert isinstance(snapshots, FileArtifactSnapshots)
+    file = snapshots.path(path, context)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text("{}\n")
+
+
 async def test_sdk_recipe_binding_preserves_versions_and_consolidation_without_submit(
     version_runtime, sdk_recipe_metadata
 ):
     runtime, submission, context = version_runtime
     await _owned_task(runtime, context)
+    project = runtime.versions.project("c", context)
+    assert project is not None
+    source_path = sdk_recipe_metadata["dataset_recipe"]["source_path"]
+    _create_storage_file(runtime, context, source_path)
+    review = runtime.versions.save(
+        project,
+        "review-export",
+        SaveVersion(
+            kind="annotation",
+            logical_key="review-export",
+            source=SnapshotSource(storage_ref=source_path),
+        ),
+        context,
+    )
     request = VersionToolRequest(
         action="bind_execution_metadata", arguments=sdk_recipe_metadata
     )
@@ -113,6 +145,7 @@ async def test_sdk_recipe_binding_preserves_versions_and_consolidation_without_s
     store = runtime._store("c")
     receipt = store.load_workflow_execution_requests()["sdk:123"]
     assert receipt.dataset_recipe is not None
+    assert receipt.input_versions == {"source_batch": review.id}
     assert receipt.dataset_recipe.uses_labeling_gateway is True
     assert 'export DF_API_KEY="$param"' in receipt.dataset_recipe.command_template
     stage = ConsolidationStageEvidence(
@@ -125,7 +158,6 @@ async def test_sdk_recipe_binding_preserves_versions_and_consolidation_without_s
         conversation_id="c", dataset=stage, train=stage, eval=stage
     )
     assert successful_dataset_recipe_runs(store, evidence) == [receipt]
-    project = runtime.versions.project("c", context)
     before = runtime.versions.store.list_versions(project.id)
     assert await runtime.version_call("c", request, "metadata-again", context) == result
     assert runtime.versions.store.list_versions(project.id) == before
@@ -138,6 +170,184 @@ async def test_sdk_recipe_binding_preserves_versions_and_consolidation_without_s
     task = store.load_snapshot().external_tasks[0]
     assert task.correlation == receipt.correlation and task.status == "succeeded"
     assert task.output_dir == receipt.dataset_recipe.output_directory
+
+
+@pytest.mark.parametrize("platform_archive", [False, True])
+async def test_sdk_scoring_node_resolves_registered_directory(
+    version_runtime, platform_archive
+):
+    runtime, _, context = version_runtime
+    context = replace(context, x_cluster="cluster-a")
+    await _owned_task(runtime, context, "evaluation")
+    workflow = {
+        "nodes": [
+            {
+                "id": "inference",
+                "data": {
+                    "nodeType": "VLLMInference",
+                    "config": {"model_path": "/workspace/models/checkpoint"},
+                },
+            },
+            {
+                "id": "scorer",
+                "node_code": "node-score",
+                "data": {
+                    "nodeType": "CustomCommandCPUNode",
+                    "config": {
+                        "command": "python3 /workspace/scripts/evaluate_inference.py "
+                        "--model-reference /workspace/models/checkpoint "
+                        "--dataset-path /workspace/data/eval.jsonl "
+                        '--endpoint "$param" --output-dir /workspace/results/eval'
+                    },
+                },
+            },
+        ],
+        "edges": [
+            {
+                "source": "inference",
+                "sourceHandle": "endpoint",
+                "target": "scorer",
+                "targetHandle": "param",
+            }
+        ],
+    }
+    project = runtime.versions.project("c", context)
+    assert project is not None
+    _create_storage_file(runtime, context, "/models/checkpoint")
+    checkpoint = runtime.versions.save(
+        project,
+        "checkpoint",
+        SaveVersion(
+            kind="model",
+            logical_key="checkpoint",
+            source=SnapshotSource(storage_ref="/models/checkpoint"),
+        ),
+        context,
+    )
+    metadata = {"task_id": "123", "workflow": workflow}
+    if platform_archive:
+        bind_sdk_execution_metadata(
+            runtime._store("c"),
+            runtime.versions,
+            metadata,
+            context,
+            platform_archive=True,
+        )
+    else:
+        result = await runtime.version_call(
+            "c",
+            VersionToolRequest(action="bind_execution_metadata", arguments=metadata),
+            "metadata",
+            context,
+        )
+        assert result["status"] == "metadata_bound"
+    receipt = runtime._store("c").load_workflow_execution_requests()["sdk:123"]
+    assert receipt.evaluation_node_code == "node-score"
+    assert receipt.input_versions == {"model": checkpoint.id}
+    registration = await runtime.get_evaluation_registration(
+        "c", context, task_id="123", node_code="node-score"
+    )
+    assert registration is not None
+    assert registration.result_dir == "/workspace/results/eval"
+    for task, node, cluster in (
+        ("123", "scorer", "cluster-a"),
+        ("123", "inference", "cluster-a"),
+        ("999", "node-score", "cluster-a"),
+        ("123", "node-score", "cluster-b"),
+    ):
+        assert (
+            await runtime.get_evaluation_registration(
+                "c", replace(context, x_cluster=cluster), task_id=task, node_code=node
+            )
+            is None
+        )
+    with pytest.raises(PermissionError):
+        await runtime.get_evaluation_registration(
+            "c",
+            replace(context, user_id="other"),
+            task_id="123",
+            node_code="node-score",
+        )
+
+
+async def test_sdk_training_records_only_unambiguous_consumed_dataset_versions(
+    version_runtime,
+):
+    runtime, _, context = version_runtime
+    await _owned_task(runtime, context, "workflow_run")
+    project = runtime.versions.project("c", context)
+    assert project is not None
+
+    def save(name: str, path: str):
+        _create_storage_file(runtime, context, path)
+        return runtime.versions.save(
+            project,
+            name,
+            SaveVersion(
+                kind="dataset",
+                logical_key=name,
+                source=SnapshotSource(storage_ref=path),
+            ),
+            context,
+        )
+
+    train = save("train", "/data/train.jsonl")
+    save("val-a", "/data/val.jsonl")
+    save("val-b", "/workspace/data/val.jsonl")
+    workflow = {
+        "nodes": [
+            {
+                "id": "training",
+                "data": {"nodeType": "ModelTrainSFTNode", "config": {}},
+            },
+            {
+                "id": "builder",
+                "data": {
+                    "nodeType": "DatasetConfigBuilderNode",
+                    "config": {"val_data_path": "/workspace/data/val.jsonl"},
+                },
+            },
+            {
+                "id": "path",
+                "data": {
+                    "nodeType": "PathJoinNode",
+                    "config": {
+                        "base_path": "/workspace/",
+                        "subpath": "data/train.jsonl",
+                    },
+                },
+            },
+        ],
+        "edges": [
+            {
+                "source": "path",
+                "sourceHandle": "joined_path",
+                "target": "builder",
+                "targetHandle": "train_data_path",
+            },
+            {
+                "source": "builder",
+                "sourceHandle": "dataset_config",
+                "target": "training",
+                "targetHandle": "dataset_config",
+            },
+        ],
+    }
+    await runtime.version_call(
+        "c",
+        VersionToolRequest(
+            action="bind_execution_metadata",
+            arguments={"task_id": "123", "workflow": workflow},
+        ),
+        "metadata",
+        context,
+    )
+    receipt = runtime._store("c").load_workflow_execution_requests()["sdk:123"]
+    assert receipt.workflow == workflow
+    assert receipt.input_versions == {"training.train_data_path": train.id}
+    run = runtime.versions.store.list_runs(project.id)[0]
+    assert run.spec.inputs["training.train_data_path"] == train.id
+    assert "training.val_data_path" not in run.spec.inputs
 
 
 @pytest.mark.parametrize("owned", [False, True])

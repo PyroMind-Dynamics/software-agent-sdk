@@ -6,6 +6,8 @@ description: 按操作查找 SDK 方法、准备函数和使用示例。
 在 terminal 中使用 `"$PYROMIND_SDK_PYTHON"` 运行脚本，身份、API 地址和集群由会话提供。
 先选择操作，再打开对应参考查看参数与示例。
 
+EchoMind 创建项目之前，用[实验准备](../../.agents/skills/model-evaluation-preparation/SKILL.md)核对数据、基座和评分方式。下文的 Skill 链接仅在对应技能出现在当前会话的 `available_skills` 中时使用。训练准备阶段的基座评测按实验准备 Skill 的 Init 流程执行。
+
 下表的 `client` 为 `PyroMindAPIClient` 实例；场景函数来自 `pyromind_common.platform`。
 
 ## 平台 API
@@ -32,7 +34,7 @@ description: 按操作查找 SDK 方法、准备函数和使用示例。
 | 测试工作流 | `workflows.submit_debug_workflow()` | [调试](../../.agents/skills/debug-workflow/SKILL.md) |
 | 准备数据处理 Pipeline | `preparation.prepare_pipeline()` | [数据处理](../../.agents/skills/data-processing/references/paradigms/llm-pipeline/playbook.md) |
 | 准备清洗任务 | `preparation.prepare_cleaning()` | [准备与提交](../../.agents/skills/workflow-execution/references/sdk-execution.md) |
-| 准备模型评测 | `evaluation.stage_evaluation()` | [评测](../../.agents/skills/inference-evaluation/SKILL.md) |
+| 生成供提交的评测文件 | `evaluation.stage_evaluation()` | [评测执行](../../.agents/skills/inference-evaluation/SKILL.md) |
 | 准备分片清单 | `preparation.prepare_edp_render()` | [环境数据处理](../../.agents/skills/data-processing/references/paradigms/environment-processing/playbook.md) |
 | 准备分片执行 | `environment.select_edp_manifests()`、`prepare_edp_shard()` | [分片执行](../../.agents/skills/workflow-execution/references/sdk-execution.md#edp-分片) |
 | 准备结果聚合 | `preparation.prepare_edp_aggregate()` | [环境数据处理](../../.agents/skills/data-processing/references/paradigms/environment-processing/playbook.md) |
@@ -50,6 +52,6 @@ description: 按操作查找 SDK 方法、准备函数和使用示例。
 | 操作 | 入口 | 参考 |
 |---|---|---|
 | 生成浏览器预览链接 | `get_storage_url` | [文件交付](../../.agents/skills/data-processing/references/storage-progress.md#报告链接与人工复核) |
-| 校验工作流参数与集群资源 | `validate_workflow_dsl` | [工作流校验](../../.agents/skills/generate-workflow-dsl/SKILL.md) |
+| 校验执行工作流与集群资源 | `validate_workflow_dsl` | [工作流校验](../../.agents/skills/generate-workflow-dsl/SKILL.md) |
 | 分析 checkpoint、W&B 指标与训练效果 | `training_analysis` | [训练分析](../../.agents/skills/training-analysis/SKILL.md) |
 | 创建、管理标注项目 | `label_studio_project` | [人工标注](../../.agents/skills/label-studio/SKILL.md) |

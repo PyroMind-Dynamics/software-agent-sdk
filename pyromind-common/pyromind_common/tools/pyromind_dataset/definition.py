@@ -797,6 +797,7 @@ class GetStorageUrlObservation(Observation):
         default_factory=list,
         description="Requested paths that produced no URL, with the reason.",
     )
+    invalid_arguments: bool = False
 
 
 class GetStorageUrlExecutor(
@@ -837,9 +838,16 @@ class GetStorageUrlExecutor(
         conversation_id = str(getattr(conversation, "id", "") or "")
         urls: list[StoragePreviewUrl] = []
         failures: list[str] = []
+        invalid_paths = 0
         for path in action.paths:
             try:
                 storage_path = _storage_path_for(workspace, conversation_id, path)
+                public_path = to_agent_storage_path(storage_path)
+            except ValueError as exc:
+                invalid_paths += 1
+                failures.append(f"{path}: {exc}")
+                continue
+            try:
                 url = request_storage_url(
                     storage_path=storage_path,
                     storage_base_url=self._storage_base_url,
@@ -850,9 +858,7 @@ class GetStorageUrlExecutor(
             except ValueError as exc:
                 failures.append(f"{path}: {exc}")
                 continue
-            urls.append(
-                StoragePreviewUrl(path=to_agent_storage_path(storage_path), url=url)
-            )
+            urls.append(StoragePreviewUrl(path=public_path, url=url))
 
         lines: list[str] = []
         for entry in urls:
@@ -861,11 +867,18 @@ class GetStorageUrlExecutor(
         if failures:
             lines.append("--- failed ---")
             lines.extend(failures)
+        invalid_arguments = invalid_paths > 0 and invalid_paths == len(failures)
+        if invalid_paths:
+            lines.append(
+                "Retry only the corrected paths. Use read for conversation files. "
+                "For a link, use the actual Storage path of a published file."
+            )
         return GetStorageUrlObservation.from_text(
             text="\n".join(lines) or "No paths were resolved.",
             is_error=not urls,
             urls=urls,
             failures=failures,
+            invalid_arguments=invalid_arguments,
         )
 
     def _resolve_headers(

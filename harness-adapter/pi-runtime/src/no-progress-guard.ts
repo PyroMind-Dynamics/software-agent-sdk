@@ -1,6 +1,7 @@
 import type { ObservationRecorder } from "./observability/recorder.js";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import type { InlineExtension } from "@earendil-works/pi-coding-agent";
+import { isRecord } from "./protocol.js";
 
 /**
  * Stops tool calls that keep returning the same answer.
@@ -141,7 +142,10 @@ export function createNoProgressGuardExtension(
       const unguarded = UNGUARDED_TOOLS.has(event.toolName);
       const invoke = () => {
         if (blockedCalls.delete(event.toolCallId)) return undefined;
-        if (isArgumentError(event.isError, event.content)) {
+        if (
+          (isRecord(event.details) && event.details.invalid_arguments === true) ||
+          isArgumentError(event.isError, event.content)
+        ) {
           invalidCalls.add(key);
           return undefined;
         }
