@@ -46,7 +46,7 @@ class StartRewardReview(ContractModel):
 
 class Criterion(ContractModel):
     criterion: str = Field(min_length=1, max_length=800)
-    id: str | None = None
+    id: str | None = Field(default=None, min_length=1)
     weight: float = Field(default=1, gt=0, allow_inf_nan=False)
     hard_constraint: bool = False
 
@@ -55,13 +55,11 @@ class Criterion(ContractModel):
         label = self.criterion.strip()
         if not label:
             raise ValueError("rubric criterion cannot be blank")
-        if self.id is not None and self.id != self.stable_id:
-            raise ValueError("criterion id must match its text")
         return self
 
     @property
     def stable_id(self) -> str:
-        return "criterion-" + fingerprint(self.criterion.strip())[:16]
+        return self.id or "criterion-" + fingerprint(self.criterion.strip())[:16]
 
 
 class Rubric(ContractModel):
@@ -176,7 +174,14 @@ def freeze_reward_files(
             arg.arg in {"cases", "images"}
             for arg in positional[1:] + entry.args.kwonlyargs
         )
-        if not positional or positional[0].arg != "completions" or not accepts_context:
+        first_keyword = (
+            positional[0].arg if positional and not entry.args.posonlyargs else None
+        )
+        if (
+            (not positional and not entry.args.vararg)
+            or first_keyword in {"cases", "images"}
+            or not accepts_context
+        ):
             raise ValueError(
                 "studio_reward must accept completions as its first parameter "
                 "and cases, images, or **kwargs for rollout context"

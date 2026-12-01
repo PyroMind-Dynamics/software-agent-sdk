@@ -408,3 +408,52 @@ def test_debug_requires_the_already_validated_test_graph(studio_http, direct_sdk
             validated=True,
         )
     assert not studio_http.requests
+
+
+@pytest.mark.parametrize("profile_name", ["vision", "text"])
+def test_frozen_score_transports_the_declared_profile(
+    tmp_path, monkeypatch, profile_name
+):
+    import hashlib
+
+    from pyromind_common.platform.credentials import matches_bound_profile_command
+    from pyromind_common.platform.evaluation import _score_environment
+    from pyromind_common.platform.evaluation_core import build_prediction_evaluation_dsl
+
+    profile = {
+        "DF_MODEL_NAME": "judge",
+        "DF_API_URL": "https://judge.test",
+        "DF_API_KEY": "test-only",
+    }
+    monkeypatch.setenv(
+        "PYROMIND_DATAFLOW_PROFILES", json.dumps({profile_name: profile})
+    )
+    (tmp_path / "calibration.json").write_text(
+        json.dumps([{"judge_model": "judge", "judge_profile": profile_name}])
+    )
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "judge_kind": "hybrid",
+                "requirements": "DF_MODEL_NAME DF_API_KEY DF_API_URL",
+            }
+        )
+    )
+    reward = {"manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest()}
+    prefix = _score_environment(reward, manifest)
+    assert prefix and "test-only" not in prefix
+    dsl = build_prediction_evaluation_dsl(
+        {"cpu": 1, "memory": 1, "reward_environment": prefix}, "/out", "run"
+    )
+    assert prefix in dsl
+    command = prefix + " python3 score.py"
+    graph = {"nodes": [{"data": {"config": {"command": command}}}]}
+    bound = materialize_runtime_environment(graph)["nodes"][0]["data"]["config"][
+        "command"
+    ]
+    assert matches_bound_profile_command(command, bound)
+    assert not matches_bound_profile_command(
+        command, bound.replace("DF_MODEL_NAME=judge", "DF_MODEL_NAME=other")
+    )
+    assert not matches_bound_profile_command(command, bound.replace("python3", "echo"))

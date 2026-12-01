@@ -9,12 +9,16 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import httpx
 
+from pyromind_common.platform.credentials import (
+    dataflow_environment,
+    runtime_environment_prefix,
+)
 from pyromind_common.platform.evaluation_core import (
     _PREFLIGHT,
     INFERENCE_RUNTIME_FILENAMES,
@@ -34,6 +38,7 @@ from pyromind_common.platform.evaluation_core import (
     read_evaluation_config,
     storage_path,
 )
+from pyromind_common.platform.paths import to_agent_storage_path
 from pyromind_common.platform.preparation import LocalFiles, StagingDirectory
 from pyromind_common.platform.scene_core import validate_pipeline_topology
 from pyromind_common.platform.workflows import prepare_workflow
@@ -75,6 +80,37 @@ class StagedEvaluation:
     workflow_path: Path
     frozen_files: tuple[Path, ...]
     requires_inference: bool
+
+
+def _score_environment(reward: dict[str, Any], mount_path: Path) -> str | None:
+    manifest_bytes = mount_path.read_bytes()
+    if hashlib.sha256(manifest_bytes).hexdigest() != reward["manifest_sha256"]:
+        raise ValueError("Frozen Reward manifest changed before staging")
+    manifest = json.loads(manifest_bytes)
+    if manifest["judge_kind"] == "code":
+        return None
+    calibration = json.loads(mount_path.with_name("calibration.json").read_bytes())
+    config = calibration[0] if calibration else {}
+    model = config.get("judge_model")
+    requested = config.get("judge_profile")
+    if not model and not requested:
+        return None
+    profiles: tuple[Literal["vision", "text"], ...] = ("vision", "text")
+    for name in profiles:
+        if requested and name != requested:
+            continue
+        try:
+            values = dataflow_environment(name)
+        except ValueError:
+            continue
+        if (
+            not model
+            or values["DF_MODEL_NAME"].rsplit("/", 1)[-1] == model.rsplit("/", 1)[-1]
+        ):
+            return runtime_environment_prefix(tuple(sorted(values)), profile=name)
+    if requested or "DF_MODEL_NAME" in manifest.get("requirements", ""):
+        raise ValueError("No configured worker profile matches the frozen Judge")
+    return None
 
 
 def stage_evaluation(
@@ -223,6 +259,14 @@ def stage_evaluation(
     if selection is not None:
         definition = selection.apply(definition)
     definition["run_id"] = str(run_id)
+    if frozen_reward and frozen_reward.get("directory") and prior is None:
+        manifest_path = (
+            Path(to_agent_storage_path(frozen_reward["directory"])) / "manifest.json"
+        )
+        if staging.local.is_relative_to("/workspace") or manifest_path.is_file():
+            prefix = _score_environment(frozen_reward, manifest_path)
+            if prefix:
+                definition["reward_environment"] = prefix
     execution_definition = dict(definition)
     if "cpu" in request.resource_overrides:
         execution_definition["cpu"] = request.cpu
