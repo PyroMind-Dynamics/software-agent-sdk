@@ -322,25 +322,8 @@ class SnapshotProjector:
         runs = {run.run_id: run for run in snapshot.experiment_executions or ()}
         previous = runs.get(execution.run_id)
         if event.payload.get("binding_only") is True and previous is not None:
-            identities = tuple(
-                dict.fromkeys(
-                    (
-                        *(
-                            (previous.platform_task_id,)
-                            if previous.platform_task_id
-                            else ()
-                        ),
-                        *previous.platform_task_ids,
-                        *execution.platform_task_ids,
-                    )
-                )
-            )
-            execution = previous.model_copy(
-                update={
-                    "platform_task_id": previous.platform_task_id
-                    or execution.platform_task_id,
-                    "platform_task_ids": identities,
-                }
+            execution = previous.with_platform_binding(
+                execution.platform_task_id, execution.platform_task_ids
             )
         runs[execution.run_id] = execution
         return snapshot.model_copy(

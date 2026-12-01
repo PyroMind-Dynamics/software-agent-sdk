@@ -215,6 +215,8 @@ def read_message_row(
             kind = block.get("type")
             if kind in ("image", "image_url"):
                 value = block.get("value", block.get("image_url", block.get("image")))
+                if value is None and kind == "image":
+                    value = block.get("path")
                 if isinstance(value, dict):
                     value = value.get("url")
                 expected_images.append(media_path(value, base, mount))

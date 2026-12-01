@@ -402,6 +402,75 @@ async def test_sdk_context_rejects_historical_role_orchestration(sdk_project_run
         await runtime.platform_sdk_context(project.conversation_id, context)
 
 
+async def test_sdk_retry_clears_only_the_submission_block(sdk_project_runtime):
+    runtime, context, project = sdk_project_runtime
+    scope = project.conversation_id
+    store = runtime._store(scope)
+    task = project.plan.tasks[0]
+    row = {
+        "id": task.id,
+        "stage_id": task.stage_id,
+        "attempt": 2,
+        "business_status": "blocked",
+        "next_action": {"status": "blocked_before_submission"},
+    }
+    (blocked,) = plan_executions(project, [row])
+    runtime._record_execution(store, blocked)
+    environment = await runtime.platform_sdk_context(scope, context)
+    execution = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])[0]
+    address = TaskCorrelation.model_validate_json(
+        execution["out_ids"]["data_preparation"]
+    )
+    assert address.execution is not None and address.execution.attempt == 2
+    await runtime.deliver_external_task_status(
+        scope,
+        task_id="retry-task",
+        status="Pending",
+        correlation=address,
+        trusted_platform=True,
+    )
+    bound_runs = store.load_snapshot().experiment_executions
+    assert bound_runs is not None and len(bound_runs) == 1
+    bound = bound_runs[0]
+    assert bound.state == "waiting_platform"
+    assert bound.platform_task_ids == ("retry-task",)
+    assert list(plan_executions(project, [row], registered=[bound])) == [bound]
+
+    await runtime.deliver_external_task_status(
+        scope,
+        task_id="retry-task",
+        status="Succeeded",
+        correlation=address,
+        trusted_platform=True,
+        auto_run=False,
+    )
+    snapshot = await runtime.get_snapshot(scope, context)
+    returned_runs = snapshot.experiment_executions
+    assert returned_runs is not None and len(returned_runs) == 1
+    returned = returned_runs[0]
+    assert returned.state == "waiting_analysis"
+    assert not returned.execution_outputs
+    assert returned.report_state == "not_started"
+
+    (output_blocked,) = plan_executions(
+        project,
+        [
+            {
+                **row,
+                "platform_task_id": "retry-task",
+                "next_action": "Output still needs review",
+            }
+        ],
+        registered=[bound],
+    )
+    runtime._record_execution(store, output_blocked)
+    review_runs = (await runtime.get_snapshot(scope, context)).experiment_executions
+    assert review_runs is not None and len(review_runs) == 1
+    review = review_runs[0]
+    assert review.state == "needs_input"
+    assert review.waiting_reason == "Output still needs review"
+
+
 async def test_rejected_project_fork_cannot_change_the_sdk_execution_cluster(
     sdk_project_runtime,
 ):

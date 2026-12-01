@@ -125,6 +125,27 @@ def plan_executions(
         stage = stages[task.stage_id]
         if not stage.enabled or stage.placeholder:
             continue
+        action = row.get("next_action")
+        if (
+            status == "blocked"
+            and isinstance(action, dict)
+            and action.get("status") == "blocked_before_submission"
+            and not (row.get("platform_task_id") or row.get("actual_platform_task_id"))
+        ):
+            submitted = next(
+                (
+                    run
+                    for run in history.get(task.id, ())
+                    if run.run_id == run_id
+                    and run.plan_sequence == project.plan_sequence
+                    and run.state == "waiting_platform"
+                    and run.platform_task_id
+                ),
+                None,
+            )
+            if submitted is not None:
+                yield submitted
+                continue
         run = ExperimentExecutionView(
             run_id=run_id,
             project_id=project.project_id,
@@ -1191,6 +1212,7 @@ def with_platform_states(
             elif len(platform) == len(identities) and run.state in {
                 "preparing",
                 "queued",
+                "waiting_platform",
             }:
                 run = run.model_copy(update={"state": "waiting_analysis"})
         if model_eval and (retry is None or retry.status == "succeeded"):

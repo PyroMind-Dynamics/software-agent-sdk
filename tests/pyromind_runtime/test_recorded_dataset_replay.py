@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from hashlib import sha256
+from runpy import run_path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -15,7 +16,7 @@ from harness_adapter.pi_adapter.adapter import PiAdapter
 from harness_adapter.pi_adapter.fixed_actor import FixedActorExecutionManager
 from harness_adapter.pi_adapter.persistence import PiSessionFiles, _atomic_json
 from pyromind_agent_server.api import echomind_projects as api
-from pyromind_common.platform.dataset_replay import DatasetReplayPaths
+from pyromind_common.platform.dataset_replay import VERIFIER, DatasetReplayPaths
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.context import RequestContext
@@ -25,6 +26,35 @@ from pyromind_runtime.ports.storage import (
     DatasetReplayReader,
     EvaluationStorageUnavailableError,
 )
+
+
+def test_dataset_verifier_reads_native_sft_image_blocks_in_media_order(tmp_path):
+    read_message_row = run_path(str(VERIFIER))["read_message_row"]
+    images = ["inspection.jpg", "reference.jpg"]
+    for name in images:
+        (tmp_path / name).write_bytes(name.encode())
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                *({"type": "image", "path": name} for name in images),
+                {"type": "text", "text": "Inspect the first image."},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "There is one defect."}],
+        },
+    ]
+    row = {"messages": messages, "images": images}
+    assert read_message_row(row, tmp_path, None, lambda path: path.name)
+    with pytest.raises(ValueError, match="training media order"):
+        read_message_row(
+            {**row, "images": list(reversed(images))},
+            tmp_path,
+            None,
+            lambda path: path.name,
+        )
 
 
 async def test_replay_reader_requires_owner_cluster_and_recorded_workspace(

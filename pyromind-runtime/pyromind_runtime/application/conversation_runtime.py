@@ -2358,19 +2358,9 @@ class ConversationRuntime:
             )
         if previous is None:
             return
-        identities = previous.platform_task_ids or (
-            (previous.platform_task_id,) if previous.platform_task_id else ()
-        )
-        if task_id not in identities:
-            identities = (*identities, task_id)
         self._record_execution(
             store,
-            previous.model_copy(
-                update={
-                    "platform_task_id": previous.platform_task_id or task_id,
-                    "platform_task_ids": identities,
-                }
-            ),
+            previous.with_platform_binding(task_id, (task_id,)),
             binding_only=True,
         )
 
@@ -3997,12 +3987,19 @@ class ConversationRuntime:
             and task.correlation.execution
         ):
             facts["retry_instruction"] = (
-                "When a retry is chosen, use write/edit on the conversation-relative "
-                "public_data/workflowPLAN.json. Record the next attempt as pending, "
-                "clear previous platform IDs and outputs, and keep the chosen "
-                "configuration and verified DSL path in next_action. End this turn "
-                "so the scheduler can dispatch the retry with its own SDK context. "
-                "Never reuse a failed attempt's out_id."
+                "The scheduler can dispatch a pending next attempt of this failed "
+                "task. Use write/edit on public_data/workflowPLAN.json, increment "
+                "attempt, clear the platform IDs and outputs for the new "
+                "attempt, and put the configuration and verified DSL in next_action. "
+                "Keep the failed attempt's history and use a new out_id. "
+                "End that turn so the scheduler can dispatch the pending attempt. "
+                "If the fix requires rerunning a previously successful upstream task, "
+                "keep its task receipt and record why the output cannot be reused. "
+                "Describe the corrected inputs and get any new scope or resource "
+                "approval required by the plan. Use the supported business_status "
+                "values pending, in_progress, blocked, completed, or failed, and "
+                "record the attempt number in attempt. Report the action actually "
+                "queued, submitted, or still needed from the user."
             )
         return ExternalTaskNotification(
             task_id=task.task_id,

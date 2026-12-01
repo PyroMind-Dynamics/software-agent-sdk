@@ -98,6 +98,27 @@ class ExperimentExecutionView(ContractModel):
         default=None, exclude_if=lambda value: value is None
     )
 
+    def with_platform_binding(
+        self, platform_task_id: str | None, platform_task_ids: tuple[str, ...]
+    ) -> ExperimentExecutionView:
+        primary = self.platform_task_id or platform_task_id
+        known = (self.platform_task_id,) if self.platform_task_id else ()
+        identities = tuple(
+            dict.fromkeys((*known, *self.platform_task_ids, *platform_task_ids))
+        )
+        update = {"platform_task_id": primary, "platform_task_ids": identities}
+        if (
+            primary
+            and self.role_id == "main"
+            and self.state == "needs_input"
+            and self.report_state == "not_started"
+            and not self.delivery_error
+            and not known
+            and not self.platform_task_ids
+        ):
+            update.update(state="waiting_platform", waiting_reason=None)
+        return self.model_copy(update=update)
+
     @property
     def registered_report_ids(self) -> tuple[str, ...]:
         if self.report_state != "ready":
