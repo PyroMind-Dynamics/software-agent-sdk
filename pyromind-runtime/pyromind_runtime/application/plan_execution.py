@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -31,6 +32,8 @@ from pyromind_runtime.domain.storage_paths import (
 )
 from pyromind_runtime.domain.versions import ArtifactVersion
 
+
+logger = logging.getLogger(__name__)
 
 PLAN_PATH = "public_data/workflowPLAN.json"
 _BUSINESS_STATES = {
@@ -593,6 +596,16 @@ def plan_evidence_instruction(project: ProjectView) -> str:
         "Record each completed task by its approved ID in runtime.tasks, including "
         "business_status, attempt, verified non-report outputs and raw evidence_paths. "
         "Do this for local tasks as well as platform submissions. "
+        "For every stage, write only these business_status values: "
+        f"{', '.join(_BUSINESS_STATES)}. "
+        "Use pending before execution or when waiting for prerequisites. "
+        "Use in_progress once work starts or a platform task is submitted "
+        "(record platform_task_id). Use blocked when progress requires intervention "
+        "(record why in next_action). Use completed after verifying execution outputs "
+        "and failed after a confirmed failure. "
+        "For analysis tasks with a declared report, keep pending when adding "
+        "evidence_paths. "
+        "The Runtime confirms analysis completion after report registration. "
         "The corresponding report Subagent generates and analyzes every stage report. "
         "Leave the report output to that Subagent and wait for the registered receipt "
         "before telling the user a report was delivered. "
@@ -839,6 +852,25 @@ def independent_plan_steps(
     completed_main = set()
     for task in tasks.values():
         child = task.kind == "analysis" and task.report_output is not None
+        row = ledger.get(task.id, {})
+        status = row.get("business_status")
+        if child and status == "evidence_ready":
+            # Older analysis records represented the evidence handoff as a status.
+            status = "pending"
+        if status is not None and (
+            not isinstance(status, str)
+            or (
+                status not in _BUSINESS_STATES
+                and status not in ("submitted", "ready_blocked")
+            )
+        ):
+            logger.warning(
+                "Unknown workflowPLAN business_status: "
+                "project=%s task=%s status=%.120r",
+                project.project_id,
+                task.id,
+                status if isinstance(status, str) else type(status).__name__,
+            )
         run = current.get(task.id)
         if not child and run and run.state == "succeeded":
             receipt = external.get(run.platform_task_id or "")
@@ -859,7 +891,6 @@ def independent_plan_steps(
             main_open = False
             if not eligible:
                 continue
-        row = ledger.get(task.id, {})
         analysis = None
         if child:
             # A ledger completion can hand off files but cannot certify a report.
@@ -899,7 +930,6 @@ def independent_plan_steps(
             )
         ):
             continue
-        status = row.get("business_status")
         if row.get("platform_task_id") or row.get("actual_platform_task_id"):
             continue
         if status == "ready_blocked":

@@ -93,7 +93,7 @@ def local_completion():
 
 
 @pytest.mark.parametrize("delivery", ["registering", "registration_failed", "ready"])
-def test_independent_analysis_and_execution_use_declared_inputs(delivery):
+def test_independent_analysis_and_execution_use_declared_inputs(delivery, caplog):
     definition = plan_request().plan.model_dump(mode="json")
     first, next_task = definition["tasks"]
     first["outputs"].append({"name": "report", "kind": "report"})
@@ -130,6 +130,22 @@ def test_independent_analysis_and_execution_use_declared_inputs(delivery):
         return [t.id for t, _, _ in independent_plan_steps(project, snapshot, rows)]
 
     assert eligible([]) == ["diagnosis", "baseline"]
+    evidence_ready = {
+        "id": "diagnosis",
+        "stage_id": analysis["stage_id"],
+        "business_status": "evidence_ready",
+        "evidence_paths": ["/workspace/undeclared.jsonl"],
+    }
+    steps = list(independent_plan_steps(project, snapshot, [evidence_ready]))
+    assert steps[0][0].id == "diagnosis"
+    assert steps[0][1] == {"dataset": "/workspace/prepared.jsonl"}
+    assert eligible([evidence_ready, {**evidence_ready, "id": "baseline"}]) == [
+        "diagnosis"
+    ]
+    assert eligible([{**evidence_ready, "business_status": "unexpected"}]) == [
+        "baseline"
+    ]
+    assert "task=diagnosis status='unexpected'" in caplog.text
     completed = {
         "id": "diagnosis",
         "stage_id": analysis["stage_id"],
@@ -192,6 +208,7 @@ def test_independent_analysis_and_execution_use_declared_inputs(delivery):
         }
     )
     assert eligible([]) == []
+    assert eligible([evidence_ready]) == []
 
 
 def test_approved_continuation_requires_proven_local_outputs():

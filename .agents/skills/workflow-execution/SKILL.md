@@ -56,5 +56,7 @@ include the scoring output and predictions. Mark local execution completed
 when evidence is available. Runtime starts the stage report agent to analyze,
 validate and deliver the declared report and artifacts. A ready report version
 is the delivery receipt. Continue approved execution using verified raw inputs while the
-report agent works. For analysis-only tasks, list existing files as evidence and leave
-completion to Runtime. Runtime requires the validated report receipt for that task and attempt.
+report agent works. Across all stages, write `business_status` using the
+[Project task status contract](references/sdk-execution.md#project-任务状态).
+For analysis tasks with a declared report, keep `pending` when adding evidence
+files. Runtime confirms completion from the registered report for that task and attempt.

@@ -156,6 +156,9 @@ def project_observations(
             and not run.registered_report_ids
             for task, run in stage_runs
         )
+        registering_report = any(
+            run and run.report_state == "registering" for _, run in stage_runs
+        )
         if states & {"failed", "cancelled", "needs_input"}:
             status = next(
                 state
@@ -166,8 +169,12 @@ def project_observations(
             status = "succeeded"
         elif execution_states and execution_states <= {"succeeded", "waiting_analysis"}:
             status = "waiting_analysis"
-        elif states - {"queued"}:
+        elif states - {"queued", "succeeded", "waiting_analysis"}:
             status = "running"
+        elif pending_report or registering_report or "waiting_analysis" in states:
+            status = "waiting_analysis"
+        elif "succeeded" in states:
+            status = "waiting"
         else:
             status = "queued"
         baseline_tasks = (
@@ -212,7 +219,7 @@ def project_observations(
             "failed"
             if failed_delivery
             else "registering"
-            if any(run and run.report_state == "registering" for _, run in stage_runs)
+            if registering_report
             else "pending"
             if pending_report
             else None

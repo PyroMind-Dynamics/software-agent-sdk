@@ -112,6 +112,70 @@ def test_evaluation_waits_for_analysis_after_platform_results_return():
     assert project_observations(delivered, "p").nodes[0].business_status == "succeeded"
 
 
+def test_started_evaluation_waits_for_next_task_or_report():
+    project = ProjectView.model_validate(
+        {
+            "project_id": "p",
+            "conversation_id": "session",
+            "plan_sequence": 4,
+            "creation_command_id": "create",
+            "plan": {
+                "stages": [{"kind": "eval", "id": "eval", "name": "Evaluation"}],
+                "tasks": [
+                    {
+                        "id": task_id,
+                        "stage_id": "eval",
+                        "kind": kind,
+                        "name": task_id,
+                        "outputs": [{"name": "report", "kind": "report"}],
+                    }
+                    for task_id, kind in (
+                        ("baseline", "model_eval"),
+                        ("baseline_review", "analysis"),
+                        ("candidate", "model_eval"),
+                    )
+                ],
+            },
+        }
+    )
+    baseline, review, candidate = plan_executions(
+        project,
+        [
+            {"id": task_id, "stage_id": "eval", "business_status": status}
+            for task_id, status in (
+                ("baseline", "completed"),
+                ("baseline_review", "completed"),
+                ("candidate", "in_progress"),
+            )
+        ],
+    )
+    snapshot = ConversationSnapshot.model_validate(
+        {"conversation_id": "session", "capabilities": {}, "project": project}
+    )
+    baseline = baseline.model_copy(
+        update={"report_state": "ready", "artifacts": ({"artifact_id": "v1"},)}
+    )
+    review = review.model_copy(
+        update={"report_state": "ready", "artifacts": ({"artifact_id": "v2"},)}
+    )
+
+    def node(*runs):
+        current = snapshot.model_copy(update={"experiment_executions": runs})
+        return project_observations(current, "p").nodes[0]
+
+    assert node().business_status == "queued"
+    waiting_for_candidate = node(baseline, review)
+    assert waiting_for_candidate.business_status == "waiting"
+    assert not waiting_for_candidate.execution_complete
+    registering = review.model_copy(
+        update={"report_state": "registering", "artifacts": ()}
+    )
+    waiting_for_report = node(baseline, registering)
+    assert waiting_for_report.business_status == "waiting_analysis"
+    assert waiting_for_report.delivery_status == "registering"
+    assert node(baseline, registering, candidate).business_status == "running"
+
+
 def test_dataset_analysis_uses_this_attempt_and_requires_every_artifact():
     project = ProjectView.model_validate(
         {

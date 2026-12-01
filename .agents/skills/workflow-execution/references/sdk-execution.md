@@ -250,11 +250,21 @@ Project 关联；新业务尝试需要新的 attempt 上下文，旧 attempt 的
 分片提交保留每片真实 `task_id`，不只保存最后一片。
 执行计划内的模型评测时，使用该评测任务当前尝试的 `out_ids["evaluation"]`，让工作台能将推理回执关联到对应的模型和验证集。
 
-核验产物后更新 `public_data/workflowPLAN.json`。保留获批的 `plan.tasks`，在
-`runtime.tasks[计划任务ID]` 记录当前 `attempt`、实际 `platform_task_id` 和
-`verified_outputs`（按声明的产物名映射到绝对路径）。执行类任务的产物齐备后可将该记录的
-`business_status` 设为 `completed`。纯分析任务已有文件时写入 `evidence_paths`，保留待处理状态。
-子 Agent 校验并登记本次任务的报告后，运行时才确认该分析任务完成。
+### Project 任务状态
+
+保留获批的 `plan.tasks`，在 `public_data/workflowPLAN.json` 的
+`runtime.tasks[计划任务ID]` 更新当前 `attempt`。Dataset、Init、Train、Eval 等阶段统一使用以下 `business_status` 值。
+
+| 状态 | 写入时机 |
+| --- | --- |
+| `pending` | 任务尚未开始，或在等上游任务交付输入，运行时可在输入齐备后接续。 |
+| `in_progress` | 已开始本地执行，或平台已接收提交。平台提交同时记录实际 `platform_task_id`。 |
+| `blocked` | 任务需要额外输入、确认或人工处理才能继续，在 `next_action` 写明原因和下一步。 |
+| `completed` | 执行类任务已完成，已核验计划声明的执行产物。按产物名将绝对路径写入 `verified_outputs`。 |
+| `failed` | 已确认本次尝试执行失败，在 `next_action` 记录失败依据或恢复动作。 |
+
+有报告输出的分析任务在移交文件时保持 `pending`，将实际文件放入 `evidence_paths`。
+子 Agent 校验并登记该次尝试的报告后，运行时确认任务完成。Studio 自身的任务状态由回执记录。
 
 `out_id` 仅用于关联，不是平台提交幂等键，也不是平台权限凭据。可信平台回调会核验
 服务端签名关联，然后补齐任务事实并通知原 Main；普通 HTTP 手工回调不能据此认领未知任务。
