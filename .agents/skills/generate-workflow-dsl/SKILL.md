@@ -58,9 +58,9 @@ Reference 路径相对本 `SKILL.md` 所在目录；按 `<available_skills>` 的
 1. `valid=true`：完成；最终回复简述 warnings。
 2. `valid=false`：按 `code`、`node_id`、`field` 和 `detail.*_node_code` 最小修复。`DSL_PARSE_FAILED` 未给位置时，先检查并内联模块级字面量常量。平台契约漂移以返回结果为准；生成任务只修改当前 DSL，不编辑 Skill 或知识库。
 3. `retryable=false`（包括 401）：停止，不重复校验或探测凭据。`retryable=true` 最多重试两次，仍失败则说明平台校验未完成。
-4. 最多修改五轮；同一错误连续两轮未消失则报告阻塞。GPU 枚举或必填端口不确定时，可用只含目标节点与最小依赖的 DSL 做一次校验探测，不用 `submit_workflow` 探测。
+4. 最多修改五轮；同一错误连续两轮未消失则报告阻塞。GPU 枚举或必填端口不确定时，可用只含目标节点与最小依赖的 DSL 做一次校验探测，不提交任务作校验探测。
 
-生成任务不调用 `workflow_debug`、`submit_workflow`，也不通过 SDK 提交平台任务或执行数据清洗。
+生成任务不提交平台任务，也不执行数据清洗。
 无配置修改的独立调试请求使用 `debug-workflow`；后续独立运行请求转入 `workflow-execution`，
 使用校验 Tool content 提供的 `validated_workflow_path` 实际图文件调用 SDK。
 

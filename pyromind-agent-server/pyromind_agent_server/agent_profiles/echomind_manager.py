@@ -51,25 +51,39 @@ report the result. Do not use sleep, repeated status queries or repeated reads
 of unfinished outputs to wait for the task."""
 
 _DATASET_RESEARCH_EVIDENCE = """Explore business logic in the conversation sandbox
-as needed. Verify the assembled Dataset recipe with run_pipeline_locally from
-pyromind_common.platform.preparation. It runs input preparation, processing,
-export and verification in one call using the existing sandbox environment.
-Use its public arguments documented in workflow-execution/references/sdk-execution.md.
+as needed. Before preparing a new full Dataset, record the planned Train reader,
+its exact input fields, and its train/validation split policy in the existing plan.
+Reuse a confirmed reader configuration or select one from the platform node
+contract and the agreed training data shape. Training execution is unnecessary
+for this decision. A Vision reader needs its configured top-level media and text
+fields. A Message reader consumes its configured messages column.
+Include the export for that reader in the frozen Dataset recipe and check the
+exact fields with train_fields. Verify the assembled recipe with
+run_pipeline_locally from pyromind_common.platform.preparation. It runs input
+preparation, processing, export and verification in one call using the existing
+sandbox environment.
 The sandbox sample needs no datasets installation or separate Train reader probe.
-For each
-new Project Dataset research task, submit one Studio workflow that starts with
+For each new Project Dataset research task, submit one Studio workflow that starts with
 the approved source and ends with verified SFT exports. Use prepare_pipeline
 with that source as input_path. If the pipeline needs a different input format,
-include its adapter as prepare_script_path. Include sft_export_script_path and
-the confirmed batch_label_source. Before submitting, verify the exporter against
-the Project's Train fields and split policy on a sandbox sample. Pass
-fixed_validation_path when Train uses a fixed training-validation set.
+include its adapter as prepare_script_path. Include the checked sft_export_script_path
+and confirmed batch_label_source. Pass fixed_validation_path when Train uses a
+fixed training-validation set. Bind Train directly to the verified Dataset outputs
+after the terminal callback, using the recorded reader and split policy.
 Keep the workflow's frozen recipe, task ID and verified outputs. Save the scripts
 actually used as code versions with the current plan_task_id and plan_attempt.
 Existing research tasks may finish from their already recorded split evidence.
 If a Train repair changes input files, reader fields or split policy, record the
 final exporter and successful Train bindings. Reuse the frozen recipe to validate
 new batches in the conversation sandbox during execution plan consolidation."""
+
+_EVAL_DELIVERY = """For Eval, mark execution completed when the platform task
+succeeds and its required prediction and scoring evidence is readable. Hand off
+that evidence to the report agent. Report the measured quality, invalid replies,
+scoring coverage and any technical limitations, including missed targets. Keep
+the task completed when these results are below the model acceptance target. Ask
+the user to choose the next action when their decision is needed. Reserve task
+failure for an execution error or an unavailable required execution deliverable."""
 
 _GRAPH_DEBUG_REPAIR = """For Graph Debug repairs and follow-up requests, first use
 graph_repair_proposal(action="inspect") to recover the original failure handoff.
@@ -129,8 +143,8 @@ before expanding the goal, data, resources or authorized actions.
 Maintain the session's public_data/workflowPLAN.json by accepted task and attempt.
 Always use the conversation read/write/edit tools with that relative path.
 Use shared Storage for data and artifacts. Keep the project plan in the session.
-Use the matching skill. For SDK submissions, see
-workflow-execution/references/sdk-execution.md.
+Use the matching skill. For SDK submissions, call
+pyromind_common.platform.workflows.submit_workflow(client, workflow, out_id=...).
 Use a listed legacy submission tool only for a documented SDK gap and pass plan_task_id.
 Submit once with the out_id supplied for this task and attempt. Record the returned
 task_id as platform_task_id and record the output locations.
@@ -154,6 +168,8 @@ and decisions with verified links from get_storage_url.
 """
     + _DATASET_RESEARCH_EVIDENCE
     + "\n\n"
+    + _EVAL_DELIVERY
+    + "\n\n"
     + _GRAPH_DEBUG_REPAIR
     + "\n\n"
     + PLATFORM_SUBMISSION_HANDOFF
@@ -175,9 +191,10 @@ Respect sample reviews. Submit training only within the confirmed scope; ask
 for approval through ask_user when the goal, data or resource scope changes.
 
 Maintain public_data/workflowPLAN.json with the accepted stage and task IDs.
-When platform SDK access is enabled, read workflow-execution/references/sdk-execution.md
-and call the native SDK from the main terminal using the current account's platform
-permissions. Select the matching task and attempt from PYROMIND_PROJECT_EXECUTIONS;
+When platform SDK access is enabled, call
+pyromind_common.platform.workflows.submit_workflow(client, workflow, out_id=...)
+from the main terminal. Select the matching task and attempt from
+PYROMIND_PROJECT_EXECUTIONS;
 use its provided out_id. Do not handcraft correlation or automatically retry create.
 If an unsubmitted Project task has blocked_by and no out_id, keep its
 business_status as pending and let the Runtime schedule it when its named
@@ -195,8 +212,8 @@ or failed), actual platform_task_id after submission, decision, next_action and
 verified outputs. Increment attempt (starting at 1) for an authorized rerun and
 update the plan before obtaining its new SDK context. Runtime delivers platform facts.
 Record the verified Dataset and model Storage paths, sample counts and blockers
-on the corresponding task. Bind the actual training reader to the confirmed
-Dataset format, including the messages field and ordered media for multimodal SFT.
+on the corresponding task. Use the confirmed Train reader configuration and bind
+it to the verified Dataset output files for the same attempt.
 Use the same reviewed preparation, labeling and
 export scripts for Dataset replay. For Train, record the verified model output and
 use the exact model path bound by the approved Eval task, including final_model
@@ -231,7 +248,7 @@ Leave primary report creation and deliver_plan_outputs to the stage report agent
 Use product_versions read with artifact_id for a frozen text report.
 Use registered receipts and artifact references to resume work and read the
 evidence needed for the next decision.
-Accept results against the goal before marking a task or stage complete.
+Verify the required execution outputs before marking a task complete.
 Speak directly to the user in an assistant message when you verify a meaningful
 milestone, produce a deliverable, or need a decision. Give the concrete outcome
 and available artifact links before continuing with the next tool or stage.
@@ -242,6 +259,8 @@ Keep routine tool activity in the execution details. Use get_storage_url for
 user-facing artifact links. Use the user's language."""
     + "\n\n"
     + _DATASET_RESEARCH_EVIDENCE
+    + "\n\n"
+    + _EVAL_DELIVERY
     + "\n\n"
     + _GRAPH_DEBUG_REPAIR
     + "\n\n"

@@ -1,10 +1,9 @@
 # 编排式场景数据处理(environment-processing)
 
-启用 SDK 时，先读取[SDK 提交与回调](../../../../workflow-execution/references/sdk-execution.md)，
-渲染、分片执行和聚合均由普通准备函数构图，通过服务端校验后调用 SDK。
-SDK Main 不再注入 `edp_render`、`edp_submit`、`edp_aggregate`。
-本页示例展示场景业务参数，不需要统一计划外壳。
-运行依赖未就绪时先修复环境，不重新加入提交 Tool。
+渲染用 `pyromind_common.platform.preparation.prepare_edp_render`，分片执行用
+`pyromind_common.platform.environment.prepare_edp_shard`，聚合用
+`pyromind_common.platform.preparation.prepare_edp_aggregate`。
+各阶段通过 `validate_workflow_dsl` 校验后，由 `pyromind_common.platform.workflows.submit_workflow` 提交。
 保留每片回执，部分成功后不整批重投。
 
 - **定位**:编排类的具体场景数据处理——单条数据的处理要在数据自带的
@@ -161,7 +160,7 @@ EDP 渲染任务的业务参数示例：
 }
 ```
 
-- 准备前取得数据源 parquet schema，作为 `prepare_edp_render` 的 `source_schema`
+- 准备前取得数据源 parquet schema，作为 `pyromind_common.platform.preparation.prepare_edp_render` 的 `source_schema`
   做**模板预检**：对照 schema 校验模板
   引用的列名(含 struct 嵌套下钻),列名写错秒级报错并给出可用列清单,
   不再浪费一轮平台任务(glob 数据源/预检自身失败时跳过预检,节点端
@@ -199,12 +198,12 @@ EDP 分片任务的业务参数：
 {"manifest": "/workspace/edp/batch-001/manifest.jsonl", "limit": 3}
 ```
 
-单片 `manifest` 模式直接调用 `select_edp_manifests(options)`。为该片选定 run UUID，
+单片 `manifest` 模式直接调用 `pyromind_common.platform.environment.select_edp_manifests(options)`。为该片选定 run UUID，
 使用 `StagingDirectory(local, storage=<manifest父目录>/<run UUID>)`，再调用
-`prepare_edp_shard(options, manifest=..., staging=..., runtime_dir=..., run_id=...,
+`pyromind_common.platform.environment.prepare_edp_shard(options, manifest=..., staging=..., runtime_dir=..., run_id=...,
 platform_env=..., cluster=...)`。`runtime_dir` 指向 `scripts/edp`。
 冻结文件发布到对应 Storage 位置后，将图转 DSL 交给保留的 `validate_workflow_dsl`，
-读取实际校验图，再用普通 `submit_workflow` 创建一次；不要把含环境声明的图直接交给
+读取实际校验图，再用 `pyromind_common.platform.workflows.submit_workflow` 创建一次；不要把含环境声明的图直接交给
 `studio.create`。
 
 - Kafka 终态回调自动唤醒会话(Succeeded/Failed),随后查看
@@ -241,10 +240,10 @@ EDP 分片任务的业务参数（片数按本次用户授权填写）：
 ```
 
 - 从 Storage 取得 `shards.json` 的小型索引，传给
-  `select_edp_manifests(options, shard_index=bytes)`，按选定路径逐片准备和校验。
+  `pyromind_common.platform.environment.select_edp_manifests(options, shard_index=bytes)`，按选定路径逐片准备和校验。
   每片独立 workflow/output_dir/终态回调；`shard_count` 省略 = 1，
   只有用户明确要求并发时才能传 2–5，输入模型拒绝超过 5 片。
-- 可以使用 `submit_workflow_batch` 依次提交实际校验图。首次提交失败后立即停止，
+- 可以使用 `pyromind_common.platform.workflows.submit_workflow_batch` 依次提交实际校验图。首次提交失败后立即停止，
   `WorkflowBatchSubmissionError.accepted` 保留已受理的响应；按顺序对应准备结果，
   保存每片真实 task ID、run ID、manifest、输出目录。后续未提交的片不要记为运行中，
   部分成功后不整批重投。
@@ -262,9 +261,7 @@ EDP 分片任务的业务参数（片数按本次用户授权填写）：
 并发批全部片终态后:汇报本批统计(usable/error 分布、与前批对比、单条均时)
 → **再次向用户提问确认:继续下一批 / 调整批容量 / 停止**。不自动推进
 下一批。与既有 `Terminated` 回调约定一致:终止/失败不得自动重提交,
-交用户决策；需介入时先停止平台任务，启用 SDK 时按
-[停止参考](../../sdk-stop-task.md) 执行，其他会话使用 `df_stop_task(task_id)`，
-确认终态后再改再提交。
+交用户决策；需介入时用 `client.studio.stop(task_id)` 停止平台任务，确认终态后再改再提交。
 
 冻结脚本应兼容平台节点 Python 3.10，使用随包运行时。平台与模型配置从当前授权执行
 环境取值，提交前在内存绑定，不写入本地冻结资产或计划。沙箱内解题与网关适配按对应 case，
@@ -337,12 +334,6 @@ python scripts/edp/sandbox_runner.py \
 
 ## 模式 B:对话组装沙箱工具(无匹配 profile 时)
 
-系统消息启用 SDK 时，按 sandbox Skill 的
-[生命周期](../../../../sandbox/references/sdk-lifecycle.md)、
-[写入](../../../../sandbox/references/sdk-file-write.md) 和
-[命令](../../../../sandbox/references/sdk-commands.md) 参考完成同样步骤。
-下列 Tool 示例用于对应工具仍在注入的会话；均为独立工具，无 `operation` 字段。
-
 ### 1. 明确需求与环境要求
 
 - 确定任务需要的运行时(JDK 版本、Python 版本、GPU 等)
@@ -350,9 +341,9 @@ python scripts/edp/sandbox_runner.py \
 
 ### 2. 启动沙箱
 
-```
-sandbox_create(image="eclipse-temurin:8-jdk", cpu=4, memory="8Gi", wait_timeout=300)
-```
+用 `client.sandboxes.create(SandboxRequest(...))` 创建 CUSTOM 沙箱，
+示例资源为 `image="eclipse-temurin:8-jdk"`、CPU 4、内存 8Gi。
+用 `client.sandboxes.wait_for_sandbox_status(sandbox_id, target_status="running", timeout=300)` 等待就绪。
 
 - 可选:`name`、`volume_mounts`(如
   `[{"host_path": "/workspace", "mount_path": "/data"}]`,之后读写文件用
@@ -362,9 +353,7 @@ sandbox_create(image="eclipse-temurin:8-jdk", cpu=4, memory="8Gi", wait_timeout=
 
 ### 3. 探测并安装环境
 
-```
-sandbox_terminal(sandbox_id=<id>, command="java -version")
-```
+用 `client.sandboxes.exec_command_stream(sandbox_id, ["java", "-version"], timeout=60)` 探测环境。
 
 - 先探测:`java -version` / `python3 --version` / `node --version`
 - 缺少依赖时用 `apt-get install` / `npm install -g` 安装(沙箱内网络可用)
@@ -372,9 +361,7 @@ sandbox_terminal(sandbox_id=<id>, command="java -version")
 
 ### 4. 写入处理脚本
 
-```
-sandbox_write_file(sandbox_id=<id>, path="/workspace/process.sh", content="#!/bin/bash\n...")
-```
+用 `client.sandboxes.write_file(sandbox_id, "/workspace/process.sh", script.encode("utf-8"))` 写入脚本。
 
 - 脚本一律写到工作目录(如 `/workspace/`),**不要写 `/tmp`**(挂载/清理语义
   不稳定,已有踩坑记录)
@@ -382,38 +369,32 @@ sandbox_write_file(sandbox_id=<id>, path="/workspace/process.sh", content="#!/bi
 
 ### 5. 执行并观察
 
-```
-sandbox_terminal(sandbox_id=<id>, command="bash /workspace/process.sh", cwd="/workspace", timeout_seconds=600)
-```
+用 `client.sandboxes.exec_command_stream(sandbox_id, ["bash", "/workspace/process.sh"], cwd="/workspace", timeout=600)` 执行脚本。
 
-- 返回合并输出与 `returncode`;`timed_out=True` 表示命令超时
+- 读取 stdout、stderr 和 exit 事件；检查 `event.returncode`，没有 exit 事件表示完成结果未确认
 - 长任务改为后台 + 轮询日志:`nohup bash /workspace/process.sh > /workspace/run.log 2>&1 &`,
-  之后 `sandbox_terminal(command="tail -n 50 /workspace/run.log")` 观察进度
+  之后用 `client.sandboxes.exec_command_stream` 执行 `tail -n 50 /workspace/run.log` 观察进度
 
 ### 6. 交付产物
 
 Main 和目标沙箱共享同一 Storage 时，将结果写入已确认的挂载目录，再核对大小和 SHA-256。
 Main 直接使用实际 `/workspace/...` 路径，不经过上传或下载 Tool 中转。
-目标沙箱没有相同挂载时，使用 SDK `read_file` / `write_file` 传递必要文件，先读取 sandbox
-Skill 的文件操作参考，核对目标内容后再继续；不能把不同容器内相同的路径字符串当成同一文件。
+目标沙箱没有相同挂载时，用 `client.sandboxes.read_file` / `client.sandboxes.write_file`
+传递必要文件，核对目标内容后再继续；不能把不同容器内相同的路径字符串当成同一文件。
 用户交付链接仍通过 `get_storage_url` 获取，不将容器路径作为浏览器链接。
 
 ### 7. 清理沙箱(硬约束)
 
-```
-sandbox_delete(sandbox_id=<id>)
-```
+用 `client.sandboxes.pause(sandbox_id)` 停止运行实例，
+由 `client.sandboxes.get_sandbox(sandbox_id)` 确认停止后调用 `client.sandboxes.delete(sandbox_id)`。
 
-> 无论任务成功还是失败，最后都释放沙箱；启用 SDK 时用 SDK，其余会话用 `sandbox_delete`。
+> 无论任务成功还是失败，最后都释放沙箱。
 > 删除失败时重试一次;确实无法删除时必须明确告知用户。
 
 ## 注意事项
 
-- 每一步都检查上一步返回的 `status`/`returncode`,失败即修正,不要盲进
-- 系统消息启用 SDK 时，文件操作按 sandbox Skill 的
-  [读取参考](../../../../sandbox/references/sdk-file-read.md) 与
-  [删除参考](../../../../sandbox/references/sdk-file-delete.md) 执行。
-  其他上下文使用已启用的 `sandbox_read_file`、`sandbox_delete_file`；
+- 每一步检查实际状态与命令退出码，失败即修正，不要盲进
+- 文件读取用 `client.sandboxes.read_file`，删除用 `client.sandboxes.delete_file`；
   二进制按 base64 展示，删除非空目录须显式 `recursive=True`
 - custom 镜像必须自带 bash(probe/脚本依赖它);镜像缺 bash 会在探测阶段暴露
 - 沙箱内文件路径以沙箱视角为准;storage 路径与 upload 的目标目录分离

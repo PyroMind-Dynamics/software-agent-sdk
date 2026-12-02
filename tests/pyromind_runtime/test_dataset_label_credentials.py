@@ -10,7 +10,7 @@ import pytest
 
 from pyromind_agent_server import echomind_dataset_backend, echomind_train_backend
 from pyromind_agent_server.echomind_consolidation import ConsolidationContext
-from pyromind_agent_server.echomind_consolidation_replay import _candidate
+from pyromind_agent_server.echomind_consolidation_replay import dataset_recipe_runtime
 from pyromind_agent_server.echomind_dataset_backend import (
     PlatformDatasetWorkflowBackend,
 )
@@ -427,7 +427,16 @@ def test_development_recipe_submits_with_correct_model_profile_and_shanghai_inde
         base_model="/workspace/model",
         validation_dataset="/workspace/eval.jsonl",
     )
-    config = DatasetWorkflowConfig.model_validate(_candidate(source, context))
+    assert source.dataset_recipe is not None and source.task_id is not None
+    config = DatasetWorkflowConfig.model_validate(
+        dataset_recipe_runtime(
+            source.workflow,
+            source.dataset_recipe,
+            context,
+            credential_task_id=source.task_id,
+        )
+    )
+    assert config.dataflow_credential_task_id == "1100"
     workflow, output = config.render_workflow(
         inputs={"source_batch": source_batch},
         runtime_values={"graph_run_id": "round-2", "stage_run_id": "stage-1"},

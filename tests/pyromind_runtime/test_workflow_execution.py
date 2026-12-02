@@ -420,10 +420,10 @@ async def test_failed_workflow_callback_routes_to_failure_analysis(tmp_path):
     )
     notification = adapter.external_task_notifications[-1][1]
     assert notification.trigger_turn is True
-    assert "inspect_workflow_task" in notification.hidden_text
-    assert "include_log=true" in notification.hidden_text
+    assert "workflow-execution" in notification.hidden_text
+    assert "inspect failed nodes and their logs" in notification.hidden_text
     assert "continue the user's task" in notification.hidden_text
-    assert "with submit_workflow" in notification.hidden_text
+    assert "using that skill's submission entry" in notification.hidden_text
     assert "user confirmation" not in notification.hidden_text
     assert "Do not edit or rerun" not in notification.hidden_text
     assert "then stop" not in notification.hidden_text

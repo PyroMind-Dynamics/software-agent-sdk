@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import deepcopy
 from pathlib import Path
 
 from pydantic import BaseModel, Field, ValidationError
@@ -26,6 +27,7 @@ from pyromind_agent_server.echomind_consolidation_references import (
 )
 from pyromind_agent_server.echomind_consolidation_replay import (
     DatasetReplayResult,
+    dataset_recipe_runtime,
     train_reader_fields,
     verify_dataset_replays,
     verify_local_dataset_replays,
@@ -39,12 +41,15 @@ from pyromind_agent_server.echomind_storage import (
     read_model,
     write_model,
 )
+from pyromind_agent_server.echomind_train_runtime import TrainRuntimeError
 from pyromind_runtime.application.consolidation_evidence import (
     successful_dataset_recipe_runs,
 )
+from pyromind_runtime.application.sdk_execution_metadata import _verify_replay_command
 from pyromind_runtime.application.versions import Versions
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.workflow_execution import DatasetRecipeReceipt
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 
@@ -162,6 +167,20 @@ def build_script_compilation(
         evidence.dataset,
         evidence.conversation_id,
     )
+    research_receipt = dataset.dataset_recipe
+    research_runtime = None
+    if research_receipt is not None:
+        try:
+            validate_persisted_payload(research_receipt.model_dump(mode="json"))
+            _verify_replay_command(deepcopy(dataset.workflow), research_receipt)
+            research_runtime = dataset_recipe_runtime(
+                dataset.workflow,
+                research_receipt,
+                context,
+                credential_task_id=evidence.dataset.task_id,
+            )
+        except (ValueError, TrainRuntimeError, TypeError):
+            research_receipt = None
     train = references.get("train")
     candidate = train.get("runtime_candidate") if isinstance(train, dict) else None
     train_runtime = (
@@ -188,12 +207,18 @@ def build_script_compilation(
             check_replay,
             train_fields=train_fields,
         )
-        if replay.proof is None:
+        if replay.proof is None and dataset.dataset_recipe is None:
             replay = DatasetReplayResult()
+    dataset_runtime = (
+        replay.runtime if replay.runtime is not None else supplied.dataset_runtime
+    )
+    using_research_recipe = dataset_runtime is None and research_runtime is not None
+    if using_research_recipe:
+        dataset_runtime = research_runtime
     source = extract_dataset_recipe(
         archive_workflow=dataset.workflow,
         source_batch=context.source_batch,
-        reviewed_runtime=replay.runtime or supplied.dataset_runtime,
+        reviewed_runtime=dataset_runtime,
         conversation_id=evidence.conversation_id,
     )
     evaluator = (
@@ -217,22 +242,19 @@ def build_script_compilation(
         "train": train_runtime,
         "eval": eval_runtime,
     }
+    dataset_assets = replay.local_assets or (
+        research_receipt.assets if research_receipt is not None else source.assets
+    )
     assets: JsonObject = {
-        "dataset": [
-            asset.model_dump(mode="json")
-            for asset in (replay.local_assets or source.assets)
-        ],
+        "dataset": [asset.model_dump(mode="json") for asset in dataset_assets],
         "eval": evaluator.get("assets", {}),
         "train_input_fields": dict(train_fields),
         "train_development_input": train.get("development_input")
         if isinstance(train, dict)
         else None,
     }
-    if dataset.dataset_recipe:
-        assets["dataset_research_recipe"] = dataset.dataset_recipe.model_dump(
-            mode="json",
-            include={"assets", "batch_label_source", "fixed_validation_path"},
-        )
+    if research_receipt is not None:
+        assets["dataset_research_recipe"] = research_receipt.model_dump(mode="json")
     dataset_reference = references.get("dataset")
     if isinstance(dataset_reference, dict) and (
         scripts := dataset_reference.get("research_scripts")
@@ -284,7 +306,14 @@ def build_script_compilation(
         if stage == "dataset" and any(b.stage == stage for b in blockers):
             continue
         if stage == "dataset" and replay.blocker:
-            blockers.append(replay.blocker)
+            blocker = replay.blocker
+            if using_research_recipe and blocker.code == "dataset_replay_required":
+                blocker = blocker.model_copy(
+                    update={
+                        "message": f"完整配方已读取，待本地换批验证。{blocker.message}"
+                    }
+                )
+            blockers.append(blocker)
             continue
         if (
             stage == "dataset"
@@ -301,12 +330,33 @@ def build_script_compilation(
                 ConsolidationBlocker(
                     stage=stage,
                     code="dataset_replay_required",
-                    message="候选配方待验证。请在会话沙箱中用独立小样验证实际交付文件。",
+                    message=(
+                        "完整配方已读取，待本地换批验证。"
+                        if using_research_recipe
+                        else "候选配方待验证。"
+                    )
+                    + "请在会话沙箱中用独立小样验证实际交付文件。",
                 )
             )
             continue
         if candidate is None:
-            if stage == "dataset" and source.blockers:
+            if (
+                stage == "dataset"
+                and dataset_runtime is None
+                and dataset.dataset_recipe is not None
+                and research_receipt is None
+            ):
+                blockers.append(
+                    ConsolidationBlocker(
+                        stage=stage,
+                        code="dataset_recipe_invalid",
+                        message=(
+                            "已归档的 Dataset 配方无法与实际工作流匹配，"
+                            "请核对原任务回执。"
+                        ),
+                    )
+                )
+            elif stage == "dataset" and source.blockers:
                 blockers.extend(source.blockers)
             else:
                 blockers.append(

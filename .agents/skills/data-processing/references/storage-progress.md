@@ -1,8 +1,7 @@
 # 从 Storage 挂载读取进度与产物
 
-远端 Main 的 Storage 已挂载为 `/workspace`。SDK 模式不注入 `df_check_progress`、
-`upload_file_to_pyromind`、`sandbox_upload`、`sandbox_download`；普通文件直接读写挂载目录，
-进度使用下面的普通 Python 函数。旧实现仍保留，本机没有挂载或关闭 SDK 时，以实际清单为准。
+远端 Main 的 Storage 已挂载为 `/workspace`。普通文件直接读写挂载目录，
+业务进度用 `pyromind_common.platform.progress.read_progress(output_dir)` 读取。
 
 ## 按已知运行目录读取一次
 
@@ -21,7 +20,7 @@ print(snapshot.model_dump_json())
 函数读取 `progress.json`、`report.json` 和 `processed.jsonl` 尾部，返回计数、百分比、
 速率、ETA、最近记录以及读取问题。`progress_found` / `report_found` 表示相应文件是否
 成功读取；`errors` 说明读取、超限或格式问题。进度未写出时如实说明，不能据此判断任务
-失败或完成。平台任务状态仍使用[SDK 任务检查](../../workflow-execution/references/sdk-inspection.md)。
+失败或完成。平台任务状态用 `pyromind_common.platform.inspection.inspect_workflow_task(client, task_id)` 查询。
 
 默认最多读取 1 MiB 的单个 JSON，JSONL 仅读取末尾 64 KiB、展示最后 5 条完整记录。
 `tail_lines` 可设 0–50；`tail_truncated` 表示发生字节窗口、记录数或无效记录截断，不把
@@ -60,6 +59,7 @@ print(snapshot.model_dump_json())
 
 在 Main 中将 `public_data/...` 文件写入或复制到已确认的 `/workspace/...` 目录，
 复制后核对大小和 SHA-256，再把实际 Storage 路径交给平台任务。失败则停止，不猜目标路径。
-SDK 创建的其他沙箱需另行核实挂载；未共享挂载时按 sandbox Skill 用 SDK 文件读写，
+SDK 创建的其他沙箱需另行核实挂载；未共享挂载时用
+`client.sandboxes.read_file` / `client.sandboxes.write_file` 传递文件，
 不能把 Main 的路径当成目标容器已能读取的文件。本机无 Storage 挂载时也不能用本机 `cp`
 冒充发布，使用当前仍列出的实际传输入口。

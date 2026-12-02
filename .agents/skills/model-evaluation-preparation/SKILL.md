@@ -26,9 +26,9 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 
 给出数据和训练目标时，先核对任务、标签语义、输入输出和基模。目标与样本不一致时用选择题确认。选取有稳定 ID、覆盖典型和边界表现的代表样本，保留来源。按 Init 执行器要求将样本映射到输入清单；当前 inference-evaluation 使用 JSONL。有图像时核对媒体引用，有独立测试集时保留其用途。图像在独立列表、对话只含 <image> 占位时，映射 user_prompt_field 与 media_field；messages_field 用于已包含实际媒体的结构化消息。只将用户指令和输入媒体送给基模，参考答案留给评分端。
 
-用户要审阅训练方案时，Prepare 先执行原 Init。当前输入、指令、基模足以推理即可提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。按 [inference-evaluation](../inference-evaluation/SKILL.md) 走 `stage_evaluation(EvaluationOptions(operation="inference"), …) → validate_workflow_dsl → SDK submit_workflow`。AVI 质检另读 [AVI 基线口径](../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。未指定 Storage 基模时按中心仓标识 clone，缺少业务选择时给出选项。
+用户要审阅训练方案时，Prepare 先执行原 Init。当前输入、指令、基模足以推理即可提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。按 [inference-evaluation](../inference-evaluation/SKILL.md) 走 `pyromind_common.platform.evaluation.stage_evaluation` → `validate_workflow_dsl` → `pyromind_common.platform.workflows.submit_workflow`。AVI 质检另读 [AVI 基线口径](../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。未指定 Storage 基模时按中心仓标识 clone，缺少业务选择时给出选项。
 
-有 GT 时用原 Init 评分并产出 HTML 和逐条预测；评分口径待校准时可用 `mode="baseline_predictions"`、`task_prompt` 和 `baseline_dataset_sha256` 先保存预测。采用视觉 Judge 的 rubric-RL 可以直接在原图上生成预测，无需先为整批补写参考答案。标签来源作为评审证据保留，模型预标注不能当作人工 GT。模型生成前确认训练、校准与独立测试的来源分组。保持原任务指令和输入图片不变。挂载环境以本会话的工作目录为 root，从当前会话的脚本与参考文档获取 SDK 用法，使用 `StagingDirectory.mounted(root / "public_data" / "init" / str(run_id))`。runtime_dir 为 `root / ".agents/skills/inference-evaluation/scripts"`，校验 DSL 传 `staged.workflow_path.relative_to(root)`。按 [SDK 任务关联契约](../../../knowledge/sdk/training-workflow.mdx#agent-任务关联上下文) 获取本会话的 evaluation 关联值并提交，取得回执后在 `/workspace/agent-runs/<conversation_id>/prepare-init.json` 保存 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`。训练准备使用 purpose="training_plan"，单独评测使用 "evaluation_only"。Runtime 根据已验证产物接续训练规划。报告任务 ID，待回调后读取原目录的 report.json 和 predictions.jsonl，引用样本和结果解释路线。恢复会话时先读该回执，已完成的推理直接复用。
+有 GT 时用原 Init 评分并产出 HTML 和逐条预测；评分口径待校准时可用 `mode="baseline_predictions"`、`task_prompt` 和 `baseline_dataset_sha256` 先保存预测。采用视觉 Judge 的 rubric-RL 可以直接在原图上生成预测，无需先为整批补写参考答案。标签来源作为评审证据保留，模型预标注不能当作人工 GT。模型生成前确认训练、校准与独立测试的来源分组。保持原任务指令和输入图片不变。挂载环境以本会话的工作目录为 root，使用 `pyromind_common.platform.preparation.StagingDirectory.mounted(root / "public_data" / "init" / str(run_id))`。runtime_dir 为 `root / ".agents/skills/inference-evaluation/scripts"`，校验 DSL 传 `staged.workflow_path.relative_to(root)`。从 `PYROMIND_TASK_CONTEXTS` 的 JSON 映射读取本会话的 `evaluation` 关联值并提交，取得回执后在 `/workspace/agent-runs/<conversation_id>/prepare-init.json` 保存 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`。训练准备使用 purpose="training_plan"，单独评测使用 "evaluation_only"。Runtime 根据已验证产物接续训练规划。报告任务 ID，待回调后读取原目录的 report.json 和 predictions.jsonl，引用样本和结果解释路线。恢复会话时先读该回执，已完成的推理直接复用。
 
 用真实预测对照任务契约和 GT，分开看训练示例与验证样本。标出评分器、参考答案或格式约定造成的误差。按核心能力的逐项表现给出**本轮**推荐路线、样本依据和复评条件；单一总分或少量样本不足以推断全量水平。
 
@@ -48,7 +48,17 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 [节点目录](workflow-nodes.json) 是可选节点、任务类型的唯一来源。
 stage.kind 选择节点 id，task.kind 选择该节点的任务 id，task.stage_id 引用 stage.id。
 训练前 Init 已在 Prepare 完成并留存。Eval 用于训练后候选评测。未实现节点不启用。
-每个 model_eval 对应一次推理提交。按模型和评测集的组合分别建任务，使用 model 和 dataset，或用 evaluation_role 标明自定义输入名对应的模型和数据，用各自的 resource_id 或 task_id/output_name 绑定来源。
+每个 `model_eval` 对应一次推理提交。按模型和评测集的组合分别建任务，用
+`evaluation_role: "model"` 与 `evaluation_role: "dataset"` 标明两个输入的角色。
+输入名可以按项目命名，来源用 `resource_id` 或 `task_id`、`output_name` 绑定。例如：
+
+```json
+[
+  {"name": "candidate", "evaluation_role": "model", "task_id": "train", "output_name": "final_model"},
+  {"name": "eval_dataset", "evaluation_role": "dataset", "resource_id": "val_set"}
+]
+```
+
 实例 ID 保持稳定，edges 连接 stage ID；下游任务用 task_id/output_name 引用上游产物。
 
 按实际交付声明 outputs 和 kind。需要主报告时使用 kind="report"；仅交付模型、数据或预测时直接声明对应产物。
@@ -80,7 +90,7 @@ entry_task_id 选择首先执行的任务，它必须通过 resource_id 引用�
 
 提交成功后沿用聊天中的计划预览，用户可继续修改；用户点击“创建并启动”后执行计划中的待办任务。
 创建后将已批准的计划原样保存到 `public_data/workflowPLAN.json` 的 `plan` 字段，保留 `plan.tasks`，由主会话执行已确认的入口任务。
-执行中按任务 ID 更新 `runtime.tasks`，各阶段统一遵循 [Project 任务状态](../workflow-execution/references/sdk-execution.md#project-任务状态)。
+执行中按任务 ID 更新 `runtime.tasks`，记录当前 `attempt` 和实际执行状态。
 例如，任务 `clean` 核验执行产物后，记录 `business_status: "completed"`、当前 `attempt` 和 `verified_outputs`。产物按计划声明的名称记录已核验的绝对路径。
 核对报告和真实产物再推进后续阶段；继续或重试复用原子会话及已有产物。
 凭据只用当前运行环境，不写入计划、数据或报告。

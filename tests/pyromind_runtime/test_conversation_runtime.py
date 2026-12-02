@@ -760,7 +760,9 @@ async def test_runtime_polls_restored_studio_task_and_deduplicates_callback(
         assert len(adapter.external_task_notifications) == 1
         _, notice, _ = adapter.external_task_notifications[0]
         assert notice.correlation == correlation
-        assert "inspect_workflow_task" in notice.hidden_text
+        assert notice.task_id == "task-1"
+        assert f"Production workflow task {notice.task_id} failed" in notice.hidden_text
+        assert "workflow-execution" in notice.hidden_text
         assert adapter.sent == []
         assert "test-cookie" not in store.events_path.read_text()
     finally:

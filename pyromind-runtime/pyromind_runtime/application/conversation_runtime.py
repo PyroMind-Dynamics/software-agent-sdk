@@ -10337,12 +10337,12 @@ def _build_external_task_notification(
     elif task.kind == "workflow_run":
         if status == "failed":
             instruction = (
-                f"Production workflow task {task.task_id} failed. Call "
-                "inspect_workflow_task with this task_id to find failed nodes, then "
-                "call it with each failed node_id and include_log=true. Use the logs "
+                f"Production workflow task {task.task_id} failed. Follow "
+                "workflow-execution to inspect failed nodes and their logs for "
+                "this task ID. Use the logs "
                 "to continue the user's task. Fix verified technical issues within "
                 "the authorized scope, then validate and submit the revised workflow "
-                "with submit_workflow."
+                "using that skill's submission entry."
             )
         elif (
             status == "succeeded"

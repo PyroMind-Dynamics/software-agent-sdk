@@ -29,6 +29,7 @@ from pyromind_agent_server.echomind_sandbox_storage import (
     _require_sandbox,
 )
 from pyromind_agent_server.echomind_storage import canonical_sha256
+from pyromind_agent_server.echomind_train_runtime import TrainRuntimeError
 from pyromind_common.platform.dataset_replay import (
     MAX_DECODE_BYTES as _MAX_DECODE_BYTES,
     MAX_DECODE_IMAGES as _MAX_DECODE_IMAGES,
@@ -58,6 +59,10 @@ from pyromind_runtime.ports.storage import (
 
 
 Digest = Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
+
+_REPLAY_WORKSPACE_UNAVAILABLE = (
+    "读取或复核换批验证产物未完成，请重试并检查当前工作区连接。"
+)
 
 
 class _Verification(BaseModel):
@@ -127,9 +132,14 @@ def _cpu_config(workflow: JsonObject) -> JsonObject:
     return config
 
 
-def _candidate(run: _Replay, context: ConsolidationContext) -> JsonObject:
-    recipe = run.recipe
-    config = _cpu_config(run.workflow)
+def dataset_recipe_runtime(
+    workflow: JsonObject,
+    recipe: DatasetRecipeReceipt,
+    context: ConsolidationContext,
+    *,
+    credential_task_id: str,
+) -> JsonObject:
+    config = _cpu_config(workflow)
     parameters = {k: v for k, v in config.items() if k not in {"command", "param"}}
     parameters["command"] = ""
     if recipe.uses_labeling_gateway:
@@ -152,7 +162,7 @@ def _candidate(run: _Replay, context: ConsolidationContext) -> JsonObject:
         "/echomind-runs/{graph_run_id}/{stage_run_id}/dataset",
     }
     if recipe.uses_labeling_gateway:
-        runtime["dataflow_credential_task_id"] = run.credential_task_id
+        runtime["dataflow_credential_task_id"] = credential_task_id
     return _validated_runtime(runtime, context.source_batch)
 
 
@@ -503,7 +513,7 @@ def verify_local_dataset_replays(
     except EvaluationStorageUnavailableError:
         return _blocked(
             "dataset_replay_storage_unavailable",
-            "读取换批验证产物暂不可用，请恢复当前用户的 Storage 访问。",
+            _REPLAY_WORKSPACE_UNAVAILABLE,
         )
     except (ValueError, EvaluationStorageMissingError, FileNotFoundError):
         return _blocked(
@@ -540,7 +550,9 @@ def _verify_replays(
     for run in reversed(runs):
         recipe = run.recipe
         try:
-            runtime = _candidate(run, context)
+            runtime = dataset_recipe_runtime(
+                run.workflow, recipe, context, credential_task_id=run.credential_task_id
+            )
             key = _replay_key(recipe, context, read, runtime)
             if latest and (
                 key != latest_key
@@ -582,9 +594,14 @@ def _verify_replays(
         except EvaluationStorageUnavailableError:
             return _blocked(
                 "dataset_replay_storage_unavailable",
-                "读取换批验证产物暂不可用，请恢复当前用户的 Storage 访问。",
+                _REPLAY_WORKSPACE_UNAVAILABLE,
             )
-        except (ValueError, EvaluationStorageMissingError, FileNotFoundError):
+        except (
+            ValueError,
+            TrainRuntimeError,
+            EvaluationStorageMissingError,
+            FileNotFoundError,
+        ):
             if not latest:
                 return _blocked(
                     "dataset_replay_invalid",

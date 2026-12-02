@@ -34,6 +34,8 @@ summary (JSON object); for Project task outputs include plan_task_id and
 plan_attempt alongside logical_key); compare (left_version_id, right_version_id);
 select (slot, version_id, expected_revision, optional reason);
 new_iteration (goal, expected_revision); recover (retry unfinished snapshots).
+For save, put the artifact kind in arguments.kind, such as "code" or "report".
+Retry an unfinished snapshot unchanged only when its error is retryable.
 bind_execution_metadata (task_id, workflow, optional code, output_dir and
 dataset_recipe): record an SDK task's versions after a trusted callback confirms
 ownership. Supply the safe validated graph, never the graph containing worker

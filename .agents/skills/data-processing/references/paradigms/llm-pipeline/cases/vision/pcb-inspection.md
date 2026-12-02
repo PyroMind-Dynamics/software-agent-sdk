@@ -26,7 +26,8 @@ CLI 的 `gateway` 配置只写 endpoint、model 和宿主密钥环境变量名�
 
 用户网关与平台配置不混用，缺少网关密钥时不能拿平台 key 顶替。
 本地试跑和平台全量必须用同一个网关；换了网关或模型先重做小样，按复用评估决定
-兼容续跑或新 run，不自动复用旧结果。带环境声明的图通过普通 `submit_workflow`
+兼容续跑或新 run，不自动复用旧结果。带环境声明的图通过
+`pyromind_common.platform.workflows.submit_workflow`
 提交，最终 Studio 请求可能保存 command 环境；不保存或打印绑定后的图。
 
 ## 完成标准

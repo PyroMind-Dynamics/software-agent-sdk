@@ -327,6 +327,7 @@ def consolidation_context(
                 "raw_images",
                 "image_directory",
                 "source_dataset",
+                "source_samples",
                 "raw_dataset",
                 "raw_data",
                 "source_data",
@@ -371,7 +372,7 @@ def _confirmed_train_only(
     task = next((t for t in project.plan.tasks if t.id == task_id), None)
     if not task:
         return False
-    dataset_inputs = {"train_dataset", "train_data", "train_messages"}
+    dataset_inputs = {"train_dataset", "train_data", "train_messages", "train_sft"}
     names = {item.name for item in task.inputs}
     if not (names & dataset_inputs) or names & (
         _TRAIN_VALIDATION_INPUTS | {"val_messages"}

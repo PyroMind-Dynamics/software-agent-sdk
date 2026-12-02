@@ -4,15 +4,12 @@ description: 创建并等待沙箱就绪，读取和写入文件，确认命令�
 ---
 
 适用版本：`pyromind-sdk==0.1.17`。下面是已配置鉴权的独立 SDK 脚本示例。
-系统消息明确启用 SDK 的 Workbench 主会话，使用 `$PYROMIND_SDK_PYTHON` 操作沙箱，
-身份、API 地址、集群和有效默认镜像自动注入；按 `sandbox` Skill 的操作表读取参考。
-对应 Tool 实现保留但不注入，OS 模式仍使用 `sandbox_terminal` 执行命令。
-其他上下文继续使用当前已启用的入口，完整范围见 [Agent 操作索引](agent-operations.mdx)。
+Agent 执行环境中的沙箱方法见 [SDK 方法手册](agent-operations.mdx#沙箱生命周期)。
 
 ## 创建并等待就绪
 
 独立脚本需预先配置 `PYROMIND_API_KEY`、目标 `PYROMIND_CLUSTER` 和可用的
-`PYROMIND_SANDBOX_IMAGE`。不要从 Agent 服务端文件提取凭据。
+`PYROMIND_SANDBOX_IMAGE`。
 资源值仅为示例，按目标集群规格选择。
 
 ```python
@@ -61,7 +58,7 @@ print(content.decode("utf-8"))
 `write_file(sandbox_id, path, source)` 的 `source` 若为字符串或 `PathLike`，表示调用端的本地文件路径；
 写入文本内容时传 `text.encode("utf-8")`，不要直接传文本字符串。
 它也接受二进制文件对象，返回含 `path` 和 `size` 的字典。
-这两个文件方法不直接完成平台 Storage 与沙箱之间的传输；Storage 客户端边界见 [操作索引](agent-operations.mdx#storage-客户端边界)。
+这两个文件方法不直接完成平台 Storage 与沙箱之间的传输；对象存储操作见 [Storage](storage.mdx)。
 
 删除文件用 `client.sandboxes.delete_file(sandbox.id, path)`；
 目录递归删除需显式传 `recursive=True`。
@@ -89,9 +86,7 @@ print(result.output)
 `exec_command` 默认超时为 600 秒；`exec_command_stream` 的 `timeout=None` 不设总时限，
 应为有界任务显式传超时。`tty=True` 不等于交互式 stdin 会话。
 
-真实集群验收需验证 WebSocket 连通性、退出码、断流、超时和大输出，以及实际挂载路径、
-空文件/分片写入和写后读取结果。原生 SDK 的 WebSocket 会话不读取环境代理，
-在当前 OS 沙箱不可直接使用，所以该模式仍注入 `sandbox_terminal`。
+SDK 0.1.17 的 WebSocket 会话不读取环境代理。
 
 ## 暂停与删除
 

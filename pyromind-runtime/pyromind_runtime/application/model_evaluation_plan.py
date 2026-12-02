@@ -27,6 +27,7 @@ MODEL_EVALUATION_DATA_INPUTS = {
     "test_dataset",
     "validation_dataset",
     "eval_data",
+    "eval_dataset",
     "evaluation_dataset",
 }
 MISSING_INFERENCE_RECEIPT = "缺少目标模型在指定数据集上的推理回执。"

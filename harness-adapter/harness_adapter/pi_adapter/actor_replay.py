@@ -5,15 +5,22 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import shlex
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
+from uuid import uuid4
 
 import httpx
 
-from harness_adapter.pi_adapter.actor_workspace import ActorWorkspace
-from pyromind_common.platform.dataset_replay import DatasetReplayPaths
+from harness_adapter.pi_adapter.actor_workspace import ActorWorkspace, _transient
+from pyromind_common.platform.dataset_replay import (
+    MAX_DECODE_BYTES,
+    MAX_DECODE_IMAGES,
+    DatasetReplayPaths,
+)
 from pyromind_common.platform.pcb_collection import pcb_selection_command
 from pyromind_common.platform.sample_batch import (
     sample_batch_command,
@@ -31,6 +38,7 @@ _MAX_READ_BYTES = 8 * 1024 * 1024
 _PAGE_BYTES = 128 * 1024
 _MAX_ENTRIES = 10_000
 _MAX_LIST_BYTES = 60 * 1024
+_MAX_VERIFICATION_BYTES = 4 * MAX_DECODE_BYTES // 3 + MAX_DECODE_IMAGES * 8192
 _INSPECT_PATH = """
 import base64, hashlib, json, os, stat, sys
 action, path = sys.argv[1:3]
@@ -103,18 +111,32 @@ class RecordedActorReplayReader:
         return mounted
 
     def _inspect(self, action: str, mounted: PurePosixPath, *limits: int) -> str:
-        try:
-            result = self.workspace.execute_command(
-                shlex.join(
-                    ["python3", "-I", "-c", _INSPECT_PATH, action, str(mounted)]
-                    + [str(limit) for limit in limits]
-                ),
-                timeout=self.timeout,
-            )
-        except (httpx.HTTPError, TimeoutError) as exc:
-            raise EvaluationStorageUnavailableError(
-                "Replay workspace is unavailable"
-            ) from exc
+        command = shlex.join(
+            ["python3", "-I", "-c", _INSPECT_PATH, action, str(mounted)]
+            + [str(limit) for limit in limits]
+        )
+        retried = False
+        while True:
+            try:
+                result = self.workspace.execute_command(command, timeout=self.timeout)
+                break
+            except (httpx.HTTPError, TimeoutError) as exc:
+                recoverable = (
+                    isinstance(exc, TimeoutError)
+                    or _transient(exc)
+                    or (
+                        isinstance(exc, httpx.HTTPStatusError)
+                        and exc.response.status_code == 404
+                        and exc.request.method == "GET"
+                        and re.fullmatch(r".*/exec/[0-9a-f]{32}", exc.request.url.path)
+                        is not None
+                    )
+                )
+                if retried or not recoverable:
+                    raise EvaluationStorageUnavailableError(
+                        "Replay workspace is unavailable"
+                    ) from exc
+                retried = True
         if result.exit_code == 44:
             raise EvaluationStorageMissingError("Replay evidence is missing")
         if result.exit_code:
@@ -149,14 +171,14 @@ class RecordedActorReplayReader:
 
     def read_mounted_file(self, path: str) -> bytes:
         """Read from the writer's mount, where file bytes and sizes agree."""
-        mounted = self._artifact_path(path)
+        return self._read_mounted_bytes(self._artifact_path(path), self.max_read_bytes)
+
+    def _read_mounted_bytes(self, mounted: PurePosixPath, limit: int) -> bytes:
         data = bytearray()
         while True:
-            encoded = self._inspect(
-                "page", mounted, self.max_read_bytes, len(data), _PAGE_BYTES
-            )
+            encoded = self._inspect("page", mounted, limit, len(data), _PAGE_BYTES)
             part = base64.b64decode(encoded, validate=True)
-            if len(part) > _PAGE_BYTES or len(data) + len(part) > self.max_read_bytes:
+            if len(part) > _PAGE_BYTES or len(data) + len(part) > limit:
                 raise EvaluationStorageUnavailableError(
                     "Workspace file exceeds the read limit"
                 )
@@ -164,7 +186,7 @@ class RecordedActorReplayReader:
             if len(part) < _PAGE_BYTES:
                 break
         if len(data) >= _PAGE_BYTES:
-            digest = self._inspect("read", mounted, self.max_read_bytes)
+            digest = self._inspect("read", mounted, limit)
             if hashlib.sha256(data).hexdigest() != digest:
                 raise EvaluationStorageUnavailableError(
                     "Workspace file changed while reading"
@@ -174,22 +196,31 @@ class RecordedActorReplayReader:
     def read(self, path: str) -> bytes:
         mounted = self._artifact_path(path)
         digest = self._inspect("read", mounted, self.max_read_bytes)
+        content: bytes | None = None
         try:
             content = self.workspace.transport.read_file(
                 str(mounted), max_bytes=self.max_read_bytes
             )
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 404:
+        except httpx.HTTPError as exc:
+            if (
+                isinstance(exc, httpx.HTTPStatusError)
+                and exc.response.status_code == 404
+            ):
                 raise EvaluationStorageMissingError(
                     "Replay evidence is missing"
                 ) from exc
+            if not _transient(exc):
+                raise EvaluationStorageUnavailableError(
+                    "Replay workspace is unavailable"
+                ) from exc
+        except TimeoutError:
+            pass
+        except ValueError as exc:
             raise EvaluationStorageUnavailableError(
                 "Replay workspace is unavailable"
             ) from exc
-        except (httpx.RequestError, TimeoutError, ValueError) as exc:
-            raise EvaluationStorageUnavailableError(
-                "Replay workspace is unavailable"
-            ) from exc
+        if content is None or hashlib.sha256(content).hexdigest() != digest:
+            content = self.read_mounted_file(path)
         if hashlib.sha256(content).hexdigest() != digest:
             raise EvaluationStorageUnavailableError(
                 "Replay evidence changed while reading"
@@ -259,17 +290,30 @@ class RecordedActorReplayReader:
             self.workspace.working_dir
         ):
             raise ValueError("Replay output must belong to the source conversation")
+        output = (
+            PurePosixPath("/tmp") / f"pyromind-dataset-verification-{uuid4().hex}.json"
+        )
+        verifier = shlex.join(paths.verification_command(self.workspace.storage_path))
         try:
-            result = self.workspace.execute_command(
-                shlex.join(paths.verification_command(self.workspace.storage_path)),
-                timeout=180,
-            )
-        except (httpx.HTTPError, TimeoutError) as exc:
-            raise EvaluationStorageUnavailableError(
-                "Replay workspace is unavailable"
-            ) from exc
-        if result.timeout_occurred or "[Actor output truncated]" in result.stdout:
-            raise EvaluationStorageUnavailableError(
-                "Workspace verification output is incomplete"
-            )
-        return result.exit_code, result.stdout, result.stderr
+            try:
+                result = self.workspace.execute_command(
+                    f"umask 077; set -C; {verifier} > {shlex.quote(str(output))}",
+                    timeout=180,
+                )
+            except (httpx.HTTPError, TimeoutError) as exc:
+                raise EvaluationStorageUnavailableError(
+                    "Replay workspace is unavailable"
+                ) from exc
+            if result.timeout_occurred:
+                raise EvaluationStorageUnavailableError(
+                    "Workspace verification timed out"
+                )
+            if result.exit_code:
+                return result.exit_code, "", result.stderr
+            content = self._read_mounted_bytes(output, _MAX_VERIFICATION_BYTES)
+            return result.exit_code, content.decode("utf-8"), result.stderr
+        finally:
+            with suppress(httpx.HTTPError, TimeoutError, ValueError):
+                self.workspace.execute_command(
+                    shlex.join(["rm", "-f", "--", str(output)]), timeout=self.timeout
+                )

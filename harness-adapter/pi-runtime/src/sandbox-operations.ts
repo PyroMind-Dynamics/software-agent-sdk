@@ -141,7 +141,7 @@ export class SandboxFileClient {
     return this.withEndpoint(async (endpoint) => {
       if ("actorTarget" in endpoint) {
         const url = actorFileUrl(endpoint, path);
-        const response = await actorRequest(endpoint, url, { signal });
+        const response = await this.actorFetch(endpoint, url, { signal });
         return this.bytes("GET", url, response, limit);
       }
       const url = this.url(endpoint, `/sandboxes/${endpoint.sandboxId}/files/read`);
@@ -167,11 +167,11 @@ export class SandboxFileClient {
   ): Promise<void> {
     if ("actorTarget" in endpoint) {
       const url = actorFileUrl(endpoint, path);
-      const put = () => actorRequest(endpoint, url, { method: "PUT", body: new Uint8Array(body), signal });
+      const put = () => this.putActorFile(endpoint, url, body, signal);
       try {
         await put();
       } catch (error) {
-        if (!(error instanceof ActorRequestError) || error.status !== 404) throw error;
+        if (!(error instanceof SandboxFileError) || error.status !== 404) throw error;
         const result = await runActorCommand(endpoint, ["mkdir", "-p", "--", posix.dirname(path)], endpoint.workspacePath, {
           signal, onData: () => undefined,
         });
@@ -217,6 +217,36 @@ export class SandboxFileClient {
         method: "DELETE",
         signal,
       }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async actorFetch(endpoint: ActorEndpoint, url: URL, init: RequestInit): Promise<Response> {
+    try {
+      return await actorRequest(endpoint, url, init);
+    } catch (error) {
+      init.signal?.throwIfAborted();
+      if (error instanceof ActorRequestError) {
+        throw new SandboxFileError(error.message, error.status, { cause: error });
+      }
+      throw transportError(init.method ?? "GET", url, error);
+    }
+  }
+
+  private async putActorFile(endpoint: ActorEndpoint, url: URL, body: Buffer, signal?: AbortSignal): Promise<void> {
+    try {
+      await this.actorFetch(endpoint, url, { method: "PUT", body: new Uint8Array(body), signal });
+    } catch (error) {
+      if (signal?.aborted || !isTransportFailure(error)) throw error;
+      // A lost response may follow a successful PUT. Confirm the bytes before replaying it.
+      try {
+        const response = await this.actorFetch(endpoint, url, { signal });
+        if ((await this.bytes("GET", url, response, body.byteLength)).equals(body)) return;
+      } catch (observationError) {
+        signal?.throwIfAborted();
+        if (observationError instanceof SandboxFileError && observationError.status !== undefined &&
+            observationError.status < 500 && observationError.status !== 404) throw observationError;
+      }
       throw error;
     }
   }
@@ -400,10 +430,8 @@ export class FallbackSandboxFileClient implements SandboxFileClientLike {
     path: string, signal: AbortSignal | undefined, run: (client: SandboxFileClientLike) => Promise<T>,
   ): Promise<T> {
     signal?.throwIfAborted();
-    if (this.options.endpoints && "actorTarget" in await bounded(this.options.endpoints.resolve(), Infinity, signal)) {
-      return run(this.fileApi);
-    }
-    if (this.terminalOnlyUntil > Date.now() || isWorkflowPlan(path)) return run(this.terminal);
+    const actor = this.options.endpoints && "actorTarget" in await bounded(this.options.endpoints.resolve(), Infinity, signal);
+    if (this.terminalOnlyUntil > Date.now() || isWorkflowPlan(path) && !actor) return run(this.terminal);
     try {
       const result = await run(this.fileApi);
       this.terminalOnlyUntil = 0;

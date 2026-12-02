@@ -348,8 +348,7 @@ function createSandboxLaneTools(
     environmentProvider: options.platformSdkEnvironment,
     exposeSessionEnvironment: false,
     spawnHook: ({ command }) => {
-      // Shell-relative paths can change after cd; file tools stay session-relative.
-      if (/(?:^|[^\w.-])workflowPLAN\.json(?![\w.-])/.test(command)) {
+      if (writesProjectPlan(command)) {
         throw new Error(`Use the conversation read/write/edit tools with relative path ${PROJECT_PLAN_PATH}.`);
       }
       return {
@@ -393,6 +392,22 @@ function createSandboxLaneTools(
     ),
     terminal,
   ];
+}
+
+function writesProjectPlan(command: string): boolean {
+  const planPath = String.raw`["']?(?:[^\s"';&|]*/)?workflowPLAN\.json["']?`;
+  const destination = new RegExp(
+    String.raw`(?:^|[;&|\n])\s*(?:cp|mv|install)\b[^\n;&|]*\s${planPath}\s*(?:$|[;&|\n])`,
+  );
+  const directWrite = new RegExp(
+    String.raw`(?:^|[;&|\n])\s*(?:rm|touch|tee|truncate)\b[^\n;&|]*${planPath}(?![\w.-])`,
+  );
+  const redirect = new RegExp(String.raw`(?:^|[^<])>{1,2}\s*${planPath}(?![\w.-])`);
+  const inPlace = new RegExp(
+    String.raw`(?:^|[;&|\n])\s*sed\s+(?:-[^\s]*i[^\s]*|--in-place(?:=[^\s]+)?)\s[^\n;&|]*${planPath}(?![\w.-])`,
+  );
+  return destination.test(command) || directWrite.test(command)
+    || redirect.test(command) || inPlace.test(command);
 }
 
 function bindPathTool(

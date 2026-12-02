@@ -11,14 +11,10 @@
   需在特定环境执行复杂流程的编排式处理（验证/筛选/执行判定）→ environment-processing
 
 先在沙箱验证最多 3 条 Sample；用户明确确认后，才提交 Pyromind 全量任务。
-提交时读取[SDK 提交与回调](../../../../workflow-execution/references/sdk-execution.md)。
-本页字段是 `PipelineOptions` 的业务参数。普通 `prepare_pipeline` 支持
-`model_profile="none"`、`"text"`、`"vision"`，冻结脚本、运行库、输入及执行修订后，
-通过服务端节点与资源校验，再用普通 `submit_workflow` 调用 SDK。
-SDK Main 不再注入 `df_submit_pipeline`。含 runtime 环境声明的图不能直接
-`studio.create`；helper 在 SDK POST 前才将必要环境值填入内存请求。
-本地冻结资产与 Project 元数据不保存密钥；最终平台任务定义仍可能包含 command 环境，
-不要保存、打印或回传绑定后的图。
+本页字段是 `pyromind_common.platform.scene_options.PipelineOptions` 的业务参数。
+`pyromind_common.platform.preparation.prepare_pipeline` 支持 `model_profile="none"`、`"text"`、`"vision"`。
+冻结脚本和运行库后，用 `validate_workflow_dsl` 校验，再由
+`pyromind_common.platform.workflows.submit_workflow` 提交。
 
 ## 强制边界
 
@@ -40,7 +36,7 @@ SDK Main 不再注入 `df_submit_pipeline`。含 runtime 环境声明的图不�
   平台准备和提交脚本在当前 Python 进程内存中，将 `PYROMIND_DATAFLOW_PROFILES` 的
   `vision` 项整体替换为同一网关的端点、模型与已授权环境中的密钥。
   本地试跑和全量使用同一网关；用户未指定时沿用执行环境的 profile。
-  不把网关地址与原平台 key 混用，具体构造见 SDK 提交参考。
+  不把网关地址与原平台 key 混用。
   经校验 Tool 后的新 Python 进程必须重建相同配置；公开配置指纹不一致会拒绝提交。
 - LLM 批处理必须分批调用（`BATCH_SIZE`，可用 `DF_BATCH_SIZE` 调整）、增量写入
   （append 模式，每批 flush 落盘）、每批更新 `progress.json`（供
@@ -65,8 +61,23 @@ SDK Main 不再注入 `df_submit_pipeline`。含 runtime 环境声明的图不�
 `input_path`。源数据本来就在 Storage
 时，只需要落一个 Manifest 小文件；不要为此创建 sandbox。
 EchoMind 完整 Dataset 配方在同一个执行命令内生成 Manifest，正式 `input_path`
-保持计划确认的原始目录或文件。沙箱小样使用 SDK 的 `run_pipeline_locally` 执行同一组
-准备、处理和导出脚本，参数见 [SDK 提交与回调](../../../../workflow-execution/references/sdk-execution.md)。
+保持计划确认的原始目录或文件。沙箱小样使用
+`pyromind_common.platform.preparation.run_pipeline_locally` 执行同一组准备、处理和导出脚本。
+
+## SFT 导出与读取字段
+
+准备全量配方前，在现有计划中确定 Train 读取节点、字段映射和训练中验证划分；无需先提交 Train。
+配方交付 `train_messages.jsonl` 和 `val_messages.jsonl`，行结构以实际读取器为准：
+
+| Train 节点 | 小样 `train_fields` 示例 | 导出要求 |
+|---|---|---|
+| `DatasetConfigBuilderMessageNode` | `{"messages_field":"messages"}` | 消息列按节点契约编码文本和媒体。 |
+| `DatasetConfigBuilderVisionNode` | `{"image_field":"images","system_prompt_field":"system_prompt","user_prompt_field":"user_prompt","assistant_response_field":"gt"}` | 同行保留消息列和读取器配置的顶层字段；图片保留顺序，路径必须在训练容器可读。 |
+
+小样向 `pyromind_common.platform.preparation.run_pipeline_locally` 传实际 `train_fields`，
+固定验证集原样复用；仅绑定训练集时设 `train_uses_validation=False`。
+Dataset 成功后核验正式产物，Train 直接读取这些文件，无需从 `processed.jsonl` 再导出。
+历史分步任务沿用原证据；Train 读取契约改变时，记录实际导出修订与成功训练的绑定。
 
 ## 执行流程
 
@@ -93,9 +104,8 @@ EchoMind 完整 Dataset 配方在同一个执行命令内生成 Manifest，正�
 6. 展示符合预期的 Sample 结果并等待用户明确确认。
 7. 确认输入已按[平台全量输入](#平台全量输入)落到 Storage 后，提交
    DataFlow 全量任务，业务参数使用 `mode="full"`；先准备并发布冻结资产，通过保留的
-   `validate_workflow_dsl` 取得实际图，再调用普通 `submit_workflow`。
-   取得真实任务 ID 后结束本轮等待回调。可信回调确认归属后单独登记 Recipe、工作流、代码与
-   输出元数据，登记失败不重新 create。收到 Kafka callback 后，直接读取
+   `validate_workflow_dsl` 取得实际图，再调用 `pyromind_common.platform.workflows.submit_workflow`。
+   取得真实任务 ID 后结束本轮等待回调。收到 Kafka callback 后，直接读取
    `/workspace/<output_dir>/report.json`；如失败，再查看同目录的
    `failure.json`、`validation.json` 和必要的
    `llm_calls.jsonl`。
@@ -109,10 +119,8 @@ EchoMind 完整 Dataset 配方在同一个执行命令内生成 Manifest，正�
    - 旧结果不可用：重新执行 Sample、人工确认并创建新的 full run。
 9. 提交后需要查看进度时，按[挂载进度参考](../../storage-progress.md)，将已保存的实际
    `output_dir` 交给普通 `read_progress`，读取计数、ETA 和最近产出一次，不循环轮询。
-   若用户预览后发现不符合预期、要介入调整，先停掉平台任务。已启用 SDK 时按
-   [停止参考](../../sdk-stop-task.md) 调用 SDK；其他会话使用 `df_stop_task`（传
-   `task_id` 或业务回执返回的 `run_id` / `output_dir`）。确认终态后再修改
-   pipeline 并重新提交，避免旧任务继续消耗资源或覆盖输出目录。
+   若用户预览后发现不符合预期、要介入调整，先用 `client.studio.stop(task_id)` 停止平台任务。
+   确认终态后再修改 pipeline 并重新提交，避免旧任务继续消耗资源或覆盖输出目录。
 ## 运行规则（范式内 case 路由）
 
 | 需求 | case 文档 | `output_schema` |

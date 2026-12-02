@@ -3,7 +3,16 @@ from concurrent.futures import ThreadPoolExecutor
 from uuid import UUID, uuid4, uuid5
 
 import pytest
-from pyromind_runtime.application.versions import Versions, snapshot_result
+
+from pyromind_common.tools.pyromind_dataset.definition import (
+    StorageFileNotFoundError,
+    StorageReadError,
+)
+from pyromind_runtime.application.versions import (
+    Versions,
+    VersionSnapshotError,
+    snapshot_result,
+)
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.versions import (
     RunSource,
@@ -190,6 +199,32 @@ def test_failed_snapshot_retains_number_and_can_recover(versions):
     assert second.version_no == 2
     snapshots.path("/missing.py", context).write_text("recovered")
     assert service.recover(project, context)[0]["state"] == "ready"
+
+
+@pytest.mark.parametrize(
+    ("error", "retryable"),
+    [
+        (StorageFileNotFoundError("Storage object not found"), False),
+        (StorageReadError("http", status_code=503), True),
+        (OSError("upload interrupted"), True),
+    ],
+)
+def test_snapshot_failure_retry_guidance_matches_retryability(
+    versions, monkeypatch, error, retryable
+):
+    service, snapshots, project, context = versions
+
+    def unavailable(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(snapshots, "save", unavailable)
+    with pytest.raises(VersionSnapshotError) as raised:
+        service.save(project, "save", code_request(), context)
+    assert raised.value.retryable is retryable
+    assert str(raised.value).startswith(
+        f"snapshot not completed ({type(error).__name__}, snapshot_save, version=v1);"
+    )
+    assert ("retry the same operation" in str(raised.value)) is retryable
 
 
 def test_commit_failure_names_the_commit_stage(versions, monkeypatch):

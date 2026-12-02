@@ -181,13 +181,20 @@ class Versions:
             return self.store.complete_version(version.project_id, version.id, result)
         except Exception as exc:
             self.store.fail_version(version.project_id, version.id, type(exc).__name__)
+            retryable = isinstance(exc, OSError) or bool(
+                getattr(exc, "retryable", False)
+            )
+            guidance = (
+                "retry the same operation"
+                if retryable
+                else "resolve the cause before retrying"
+            )
             # Do not expose remote service errors or paths in a tool response. The
             # stage and version id identify the failing operation for diagnosis.
             raise VersionSnapshotError(
                 f"snapshot not completed ({type(exc).__name__}, {stage}, "
-                f"version={version.id}); retry the same operation",
-                retryable=isinstance(exc, OSError)
-                or bool(getattr(exc, "retryable", False)),
+                f"version={version.id}); {guidance}",
+                retryable=retryable,
             ) from None
 
     def call(

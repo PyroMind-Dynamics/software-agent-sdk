@@ -48,15 +48,9 @@ python3 .agents/skills/data-processing/scripts/preparation/verify_training_split
 给出运行时知识库逻辑路径的读取方式。执行方式遵循对应范式：模型批处理在小样确认后
 通过平台任务执行全量；确定性格式转换可以在会话沙箱执行并写回 Storage。
 
-需要平台提交时，读取[SDK 提交与回调](../workflow-execution/references/sdk-execution.md)，
-按 playbook 保留脚本冻结、小样与产物约定，再以当前场景关联调用 SDK。
-SDK Main 不再注入 Pipeline、评测、正式工作流、调试、清洗及 EDP 三段共八个提交 Tool，
-不按历史任务恢复注入。Pipeline 支持 none/text/vision，EDP 分片也通过普通准备函数与 SDK
-执行。依赖未就绪先修复执行环境；SDK 未启用的部署按当前实际清单使用原入口。
-一次任务只执行一次平台 create，不因元数据绑定失败重复提交。
-含 runtime 环境声明的校验图用普通 `submit_workflow` / `submit_workflow_batch` 提交，
-不能直接 `studio.create`。本地冻结资产不保存密钥；helper 仅在最终 Studio POST 前将
-必要环境值填入内存请求。平台可能保存该任务定义，不保存或打印绑定后的图。
+按 playbook 保留脚本冻结、小样与产物约定。平台执行使用
+`pyromind_common.platform.workflows.submit_workflow`；
+多片任务使用 `pyromind_common.platform.workflows.submit_workflow_batch`。
 
 ## 范式路由（先做这一步）
 
@@ -118,16 +112,18 @@ debug-workflow。不要为搬运或组装 Pipeline 的 Storage 输入另起独�
    llm-pipeline playbook 的「平台全量输入」确认 `input_path` 已指向 Storage 输入，
    工作区文件直接写入 `/workspace/<dir>/` 落位（Storage 已挂载且可写）。
    EchoMind 研发可在会话沙箱分步探索和验证。新 Project Dataset 研发主任务提交 Studio 前，
-   用 `prepare_pipeline` 将输入准备、数据处理、SFT 导出和验证放进同一份工作流，一次提交。
+   用 `pyromind_common.platform.preparation.prepare_pipeline` 将输入准备、数据处理、SFT 导出和验证放进同一份工作流，一次提交。
+   准备全量 Dataset 前，在现有计划中明确 Train 读取节点、字段映射和训练中验证划分。
+   复用已确认的读取配置，或根据训练样本形状和节点契约选定读取器。这个步骤只需要确定契约，
+   无需先执行训练。Message 读取器消费消息列，Vision 读取器消费配置的顶层图片、提示和答案列。
    用计划确认的原始目录或文件作为 `input_path`。原始输入与处理所需格式不同时，
    必须用 `prepare_script_path` 接入转换脚本（原始输入、输出 Manifest 两个位置参数）。
    必须用 `sft_export_script_path` 接入导出（processed.jsonl、输出目录、可选固定训练中验证集）。
    按已确认的业务口径传 `batch_label_source`。原始采集由 Dataset 标注选 `dataset`，
    封批数据已经包含可训练标签选 `collection`。口径待定时先确认。
    沙箱小样使用 `pyromind_common.platform.preparation.run_pipeline_locally`，传同一组
-   `PipelineOptions` 和独立小样路径，一次执行准备、处理、导出和验证。参数与调用示例见
-   [SDK 提交与回调](../workflow-execution/references/sdk-execution.md)。成功后复用同一组业务脚本，
-   由 `prepare_pipeline` 将原始全量路径绑定到正式工作流。
+   `PipelineOptions`、独立小样路径和实际读取器映射 `train_fields`，一次执行准备、处理、导出和验证。成功后复用同一组业务脚本，
+   由 `pyromind_common.platform.preparation.prepare_pipeline` 将原始全量路径绑定到正式工作流。
    平台的输入文件与输出目录也共用同一个目录，其中已有 DataFlow 的产物。导出只写自己的
    训练、验证和审计文件，保留上游文件。Studio 提交前按 Project Train 的实际字段和划分复核小样导出，
    核对 Train 使用的训练与验证 JSONL。
@@ -135,17 +131,17 @@ debug-workflow。不要为搬运或组装 Pipeline 的 Storage 输入另起独�
    研发沙箱不单独执行它，也不为此探测或安装 `datasets`。
    提交时使用通过这次小样的同一脚本。指定 `fixed_validation_path` 时原样保留该固定集。
    收到终态回调后，核对原始输入、实际输出和划分，按当前 Project 任务及尝试登记配方和实际用到的脚本。
+   将 Train 直接绑定到该配方交付的训练和验证文件，沿用计划确定的读取字段。
    已有分步研发任务沿用已登记证据完成。若后续 Train 修复改变了输入文件、读取字段或划分，
    登记最终导出脚本和成功 Train 的输入契约。通用 DataFlow 任务可按所选范式准备工作流。
-   「从研发成果生成执行方案」复用成功研发配方，用 `verify_pipeline_locally` 在会话沙箱验证两份独立小样。
+   「从研发成果生成执行方案」复用成功研发配方，用 `pyromind_common.platform.preparation.verify_pipeline_locally` 在会话沙箱验证两份独立小样。
    `replay_of_task_id` 引用原成功 Dataset 研发任务。每批都检查 Train 实际读取的字段和划分，
    产出 `local-replay.json`。固化验收期间不提交 Studio 任务，平台执行留到 Project 调试。
    EDP 保存每片 task ID、run ID、Manifest 与输出目录，部分成功后不整批重投。
    DataFlow/EDP 平台任务（含具身
    case 的逐 episode 执行）等待终态回调。用户需要查看运行进度时，按
    [挂载进度参考](references/storage-progress.md) 从已知输出目录读取一次；不循环轮询。
-   需介入平台任务时先停止；启用 SDK 时按 [停止参考](references/sdk-stop-task.md)
-   调用 SDK 并确认终态，其他会话使用 `df_stop_task`。
+   需介入平台任务时先用 `client.studio.stop(task_id)`，确认终态后再修改。
 6. **分诊**：回调后先看 report.json / validation / verdicts，按失败分类决定
    resume 还是新 run；终止/失败不自动重提交，交用户决策。
    report.failures 非空时（failures.jsonl：无响应/截止/解析失败的记录），

@@ -75,10 +75,10 @@ SDK 在执行环境中注入配置。配置缺失时报告具体缺项，不读�
 输入完整处理，不自动抽样。前两个参数按工作区输入和输出路径解析；输出只能位于 public_data/。
 模型配置、依赖准备、格式校验和报告生成由 CLI 完成；终端返回退出码和 JSON 结果，失败先查看 failure_stage 和报告。
 终端中断会停止进程；断线重连恢复日志观察，不再次启动脚本。产物仍用 get_storage_url 获取 Markdown 链接。
-平台全量按[SDK 提交与回调](../../workflow-execution/references/sdk-execution.md)使用
-`prepare_pipeline`，支持 `none`、`text`、`vision` 和带 `reuse_assessment` 的兼容续跑。
-通过服务端节点、资源校验后，用普通 `submit_workflow` 创建一次。SDK Main 不再注入
-`df_submit_pipeline`；小样 CLI 只负责本地验证。
+平台全量用 `pyromind_common.platform.preparation.prepare_pipeline`，支持
+`none`、`text`、`vision` 和带 `reuse_assessment` 的兼容续跑。
+通过 `validate_workflow_dsl` 校验后，由 `pyromind_common.platform.workflows.submit_workflow` 提交。
+小样 CLI 只负责本地验证。
 
 小样指定 `gateway` 时，全量脚本也从同一已授权环境构造完整 vision profile：整体替换
 `PYROMIND_DATAFLOW_PROFILES` 的 `vision` 项，包含对应端点、模型和该网关的密钥，不混入原

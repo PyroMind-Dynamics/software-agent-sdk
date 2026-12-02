@@ -1,7 +1,6 @@
 # 自定义 Metrics 与 Reward
 
-只在平台内置项不能表达业务目标时生成脚本。训练生成场景不生成数据清洗脚本，也不提交
-`cleaning/run` 计划或旧清洗 Tool。
+只在平台内置项不能表达业务目标时生成脚本。训练生成场景不生成或提交数据清洗任务。
 
 ## 统一资产链路
 
@@ -9,12 +8,13 @@
 2. 用 `write` / `edit` 在 `public_data/<name>.py` 创建单个脚本；不得写会话根目录、知识库或 Skill 目录。
 3. 检查函数签名、返回类型、空输入和异常样本；能本地导入时做一次最小调用。
 4. 远端 Storage 已挂载为 `/workspace`，先确认真实目标目录，再将脚本写入或复制到该目录。
-   用文件大小和 SHA-256 核对目标文件与已验证脚本一致，不再经过上传 Tool。
+   用文件大小和 SHA-256 核对目标文件与已验证脚本一致。
 5. 只使用实际落位并核对过的 `/workspace/.../<name>.py`，拼成 `<storage_path>:<function_name>`。
 6. 文件落位或核对失败立即停止；不得猜测路径或先写 DSL 后补传。
 
-本机执行环境没有 Storage 挂载时，只有实际清单仍列出 `upload_file_to_pyromind` 才使用
-该入口，并核对其成功结果中的真实 `storage_path`。本机文件不因路径相似就已发布到 Storage。
+本机没有 Storage 挂载时，用已配置的 `pyromind_sdk.StorageClient` 调用
+`storage.upload_file(local_path, object_name)`，核对实际发布的对象路径与内容。
+Storage 连接不可用时报告缺口，不把本机路径当作已发布的 Storage 文件。
 
 ## Metrics
 

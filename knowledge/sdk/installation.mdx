@@ -26,12 +26,10 @@ with PyroMindAPIClient(
     print(node_info)
 ```
 
-先在独立 SDK 脚本环境配置 API Key 和目标集群；示例仅读取节点定义。
-Agent terminal 尚未自动获得平台会话 SDK 上下文，不能据此绕过现有 Skill、Tool 或 Runtime 提交流程。
-会话内的执行边界见 [Agent 操作索引](agent-operations.mdx)。
+独立 SDK 脚本需配置 API Key 和目标集群。已启用 SDK 的 Agent 执行环境会自动提供
+客户端配置，见 [SDK 方法手册：初始化](agent-operations.mdx#初始化)。
 
-Agent 服务会把前端请求的 `X-Cluster` 显式传给 SDK，缺失时使用 `us-west-1`。
-下表是直接调用上游 SDK 时的参数默认值。
+下表是直接调用 SDK 时的参数默认值。
 
 ## 客户端参数
 

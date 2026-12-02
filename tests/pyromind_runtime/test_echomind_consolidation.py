@@ -9,6 +9,7 @@ import pytest
 from pyromind_agent_server import echomind_consolidation, echomind_script_consolidation
 from pyromind_agent_server.echomind_acquisition_runtime import platform_run_inputs
 from pyromind_agent_server.echomind_consolidation import (
+    ConsolidationBlocker,
     ConsolidationContext,
     ConsolidationDatasetReplay,
     ConsolidationProposal,
@@ -17,6 +18,7 @@ from pyromind_agent_server.echomind_consolidation import (
     compile_consolidation,
     consolidation_context,
 )
+from pyromind_agent_server.echomind_consolidation_replay import DatasetReplayResult
 from pyromind_agent_server.echomind_development_lineage import archive_release
 from pyromind_agent_server.echomind_lineage_storage import ArchiveOutbox
 from pyromind_agent_server.echomind_projects import (
@@ -39,11 +41,13 @@ from pyromind_agent_server.echomind_script_consolidation import (
     save_script_compilation,
 )
 from pyromind_agent_server.echomind_storage import canonical_sha256
+from pyromind_common.platform.recipe import RecipeAsset, compose_recipe
 from pyromind_runtime.application.consolidation_evidence import (
     ConsolidationEvidence,
     ConsolidationStageEvidence,
 )
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.workflow_execution import DatasetRecipeReceipt
 
 
 @pytest.fixture
@@ -148,14 +152,46 @@ def context(
     return consolidation_context(project, tmp_path)
 
 
+@pytest.mark.parametrize("input_name", ["dataset", "eval_dataset"])
 def test_eval_accepts_approved_dataset_input(
-    project: ProjectInfo, context: ConsolidationContext, tmp_path: Path
+    project: ProjectInfo,
+    context: ConsolidationContext,
+    tmp_path: Path,
+    input_name: str,
 ):
     evaluation = next(node for node in project.graph.nodes if node.type == "evaluator")
-    evaluation.config["tasks"][0]["inputs"][0]["name"] = "dataset"
+    evaluation.config["tasks"][0]["inputs"][0]["name"] = input_name
     assert consolidation_context(project, tmp_path).validation_dataset == (
         context.validation_dataset
     )
+
+
+@pytest.mark.parametrize("invalid", [None, "unbound", "ambiguous"])
+def test_dataset_source_samples_ignores_baseline_predictions(
+    project: ProjectInfo,
+    context: ConsolidationContext,
+    tmp_path: Path,
+    invalid: str | None,
+):
+    dataset = next(node for node in project.graph.nodes if node.type == "dataset")
+    inputs = [
+        {"name": "source_samples", "resource_id": "image"},
+        {"name": "baseline_predictions", "resource_id": "manifest"},
+    ]
+    dataset.config["tasks"][0]["inputs"] = inputs
+    if invalid == "unbound":
+        inputs[0]["resource_id"] = "missing"
+    elif invalid == "ambiguous":
+        inputs.append({"name": "source_dataset", "resource_id": "manifest"})
+    if invalid:
+        message = "unbound input resource" if invalid == "unbound" else "one confirmed"
+        with pytest.raises(ValueError, match=message):
+            consolidation_context(project, tmp_path)
+    else:
+        assert (
+            consolidation_context(project, tmp_path).source_batch
+            == context.source_batch
+        )
 
 
 def _workflow(**params: str) -> dict:
@@ -616,6 +652,106 @@ def test_script_compilation_reports_missing_recipe_or_accepts_agent_output(
     assert [item.stage for item in review.blockers] == ["dataset"]
     if authored_dataset:
         assert review.blockers[0].code == "dataset_replay_required"
+    else:
+        assert review.blockers[0].code == "dataset_recipe_required"
+        assert "dataset_research_recipe" not in review.assets
+
+
+@pytest.mark.parametrize("outcome", ["unverified", "field_mismatch", "invalid"])
+def test_script_compilation_reads_archived_dataset_recipe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    project: ProjectInfo,
+    context: ConsolidationContext,
+    proposal: ConsolidationProposal,
+    outcome: str,
+) -> None:
+    conversation_id = context.evidence.conversation_id
+    output = f"/workspace/.pyromind-agent/{conversation_id}/data_preparation"
+    prepared, command = compose_recipe(
+        input_path=context.source_batch,
+        output_dir=output,
+        assets=tuple(
+            RecipeAsset(
+                role=role, path=f"{output}/recipe-assets/{role}.py", sha256="a" * 64
+            )
+            for role in ("prepare", "pipeline", "export", "verifier")
+        ),
+        dataflow_command="run_dataflow",
+        llm_env={},
+        fixed_validation_path=None,
+        replay_of_task_id=None,
+        batch_label_source="dataset",
+        prepared_gateway=False,
+    )
+    original = DatasetRecipeReceipt.model_validate(prepared.model_dump())
+    monkeypatch.setattr(
+        echomind_script_consolidation,
+        "consolidation_references",
+        Mock(return_value={"train": {"runtime_candidate": proposal.train_runtime}}),
+    )
+    mismatch = ConsolidationBlocker(
+        stage="dataset",
+        code="dataset_train_fields_mismatch",
+        message="train_messages.jsonl 第 1 行缺少或无法读取 gt。",
+    )
+    monkeypatch.setattr(
+        echomind_script_consolidation,
+        "successful_dataset_recipe_runs",
+        Mock(return_value=[]),
+    )
+    if outcome == "field_mismatch":
+        monkeypatch.setattr(
+            echomind_script_consolidation,
+            "verify_dataset_replays",
+            Mock(return_value=DatasetReplayResult(blocker=mismatch)),
+        )
+    evidence_store = Mock()
+    evidence_store.load_workflow_execution_requests.return_value = {}
+    monkeypatch.setattr(
+        echomind_script_consolidation,
+        "FileProductStore",
+        Mock(return_value=evidence_store),
+    )
+    monkeypatch.setattr(
+        echomind_script_consolidation,
+        "_workflow_receipt",
+        Mock(
+            return_value=Mock(
+                workflow=_workflow(command=command if outcome != "invalid" else "true"),
+                dataset_recipe=original,
+            )
+        ),
+    )
+    compiled = build_script_compilation(
+        project,
+        context,
+        tmp_path,
+        RequestContext(user_id="42"),
+        versions=None,
+        recipe=ConsolidationRecipe(
+            evidence_sha256=context.evidence_sha256,
+            evaluator_runtime=proposal.evaluator_runtime,
+        ),
+    )
+    assert compiled.proposal is None and compiled.dataset_replay is None
+    assert compiled.stages[0].status == "blocked"
+    assert len(compiled.blockers) == 1
+    if outcome == "invalid":
+        assert compiled.blockers[0].code == "dataset_recipe_invalid"
+        assert "dataset_research_recipe" not in compiled.assets
+        return
+    assert compiled.assets["dataset_research_recipe"] == original.model_dump(
+        mode="json"
+    )
+    assert compiled.assets["dataset"] == [
+        asset.model_dump(mode="json") for asset in original.assets
+    ]
+    if outcome == "field_mismatch":
+        assert compiled.blockers == (mismatch,)
+    else:
+        assert compiled.blockers[0].code == "dataset_replay_required"
+        assert "完整配方已读取" in compiled.blockers[0].message
 
 
 @pytest.mark.parametrize(

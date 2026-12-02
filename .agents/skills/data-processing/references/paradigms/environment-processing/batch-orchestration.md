@@ -1,6 +1,6 @@
 # 批量编排(batch-orchestration)
 
-准备、SDK 提交与兼容入口见 [playbook](playbook.md)。
+业务执行流程见 [playbook](playbook.md)。
 本页提到的分片和恢复字段是各阶段的业务参数，保留每片真实平台任务 ID。
 
 ## 输入清单 manifest.jsonl
@@ -21,7 +21,7 @@
 清单本身由 EDP 渲染任务 在平台节点分片写入 storage
 (`<root>/batch-XXX/manifest.jsonl` + `shards.json` 索引),agent 不在本地构造;
 直接读已挂载的 `/workspace/<root>/batch-XXX/...`，不经下载 Tool 中转。
-其他 SDK 沙箱若未共享此挂载，按 sandbox Skill 的 SDK 文件读写参考传递所需文件，
+其他沙箱若未共享此挂载，用 `client.sandboxes.read_file` / `client.sandboxes.write_file` 传递所需文件，
 核对目标内容后再执行。
 
 ## verdict 结构(输出)
@@ -101,15 +101,14 @@
   约束),verifier ≤600s
 - 进度观测：三段平台化后统一写 `progress.json`，渲染、分片执行、聚合沿用同一契约；
   从已知挂载目录有界读取，不根据文件缺失推断平台终态，节点日志逐条一行。
-  需介入时先停止平台任务；启用 SDK 时按 [停止参考](../../sdk-stop-task.md) 执行，
-  其他会话使用 `df_stop_task(task_id)`，确认终态后再改再提交
+  需介入时用 `client.studio.stop(task_id)` 停止平台任务，确认终态后再改再提交
 
 ## 手工兜底(runner 不可用时)
 
 按 SKILL.md 模式 B 组装沙箱工具,判定口径与上文一致:verifier 正常跑完且
 reward 可读(或 exit 0)→ usable;verifier 本身报错(语法错误、缺依赖、命令
 不存在)→ error。无论成败每条都释放沙箱（Running 态先 pause 并确认，再删）；
-启用 SDK 时按 sandbox Skill 的生命周期参考执行，其他会话使用 `sandbox_delete`。
+使用 `client.sandboxes.pause` 确认停止后，由 `client.sandboxes.delete` 删除。
 
 手工装 pi 时已验证的环境适配方法(runner 的 install_pi 已内置同样逻辑,
 此处供模式 B 参考):

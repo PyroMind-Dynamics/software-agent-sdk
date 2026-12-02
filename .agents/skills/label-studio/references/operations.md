@@ -20,11 +20,10 @@ python <技能目录>/scripts/validate_label_config.py <label_config.xml> --adap
 
 ## 修改已有项目
 
-`label_studio_get_project(project_ref=...)` 获取当前配置 → 在 workspace 中修改
-XML → 校验 → `label_studio_update_config`，传入 `project_ref`、
-`label_config_path` 和 `expected_config_version`。只有旧入口可用时，分别使用
-`label_studio_project(operation="get", ...)` 和
-`label_studio_project(operation="update_config", ...)`。如果新 XML 删除了已有
+`label_studio_project(operation="get", project_ref=...)` 获取当前配置 → 在 workspace 中修改
+XML → 校验 → `label_studio_project(operation="update_config", ...)`，传入 `project_ref`、
+`label_config_path` 和 `expected_config_version`。只有实际清单列出了独立入口时，才使用
+`label_studio_get_project` 和 `label_studio_update_config` 别名。如果新 XML 删除了已有
 标注使用的控件名，工具会拒绝更新。
 
 ## 按打标属性过滤
@@ -36,9 +35,9 @@ XML → 校验 → `label_studio_update_config`，传入 `project_ref`、
 
 ## 导出标注结果
 
-`label_studio_export_annotations(project_ref=...)`；只有旧入口可用时，用
-`label_studio_project(operation="export", project_ref=...)`。工具自动把标注结果
-转回 PyroMind 格式并保存到用户 Storage，并按该项目建立时的绑定把控件读回字段。
+使用 `label_studio_project(operation="export", project_ref=...)`；只有实际清单列出了
+独立入口时，才使用 `label_studio_export_annotations` 别名。工具自动把标注结果转回
+PyroMind 格式并保存到用户 Storage，并按该项目建立时的绑定把控件读回字段。
 
 导出之后要转训练格式时，走 data-processing 的 format-conversion 范式；训练
 schema 不在本 skill 内定义。

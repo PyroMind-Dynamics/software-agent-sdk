@@ -439,6 +439,8 @@ async def test_project_consolidation_rejects_other_owner_and_stale_review(
         active = first.json()["repair"]
         assert active["stage"] == "dataset" and active["status"] == "working"
         assert command.await_count == 3
+        read.side_effect = None
+        read.return_value = None
         duplicate = await client.post(url + "/generate", json={})
         assert duplicate.status_code == 200, duplicate.text
         assert duplicate.json()["repair"]["command_id"] == active["command_id"]

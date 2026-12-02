@@ -14,21 +14,9 @@ description: 模型效果评测的统一入口，包括基模 Benchmark、训后
 `model_source.type="storage"`。即使只有 train 和 val，也在指定的 val 上执行这项评测。
 训练期间的 eval_step 文件用于已有预测评分或验证集选模。复用前核对模型版本和样本范围；验证集更换或扩大时，使用目标模型在指定验证集上推理。独立 test 在验证集选模后推理和评分。
 
-平台执行先读 [SDK 执行与回调](../workflow-execution/references/sdk-execution.md)。
-恢复历史运行且当前动态清单仍列出 `df_submit_evaluation` 时，沿用该入口恢复原运行；
-新 SDK run 使用下面的普通准备函数，不重建或改写旧运行归属。
-已启用 SDK 时，在 terminal 用 `pyromind_common.platform.evaluation_core.EvaluationOptions`
-校验本文的业务参数，再用 `pyromind_common.platform.evaluation.stage_evaluation`
-冻结输入和 workflow.py。调用保留的 `validate_workflow_dsl`，用工作区相对的
-`staged.workflow_path` 作为 `dsl_path`、`staged.name` 作为 `name`；取得
-工具 content 中的 `validated_workflow_path` 后，用 `Path` 读取已保存的实际图，
-通过普通 `submit_workflow` 函数直接调用 SDK 创建一次。
-出现 `artifact_unavailable` 时，即使 valid=true 也停止 SDK 续投，不重构或重写图绕过。
-默认准备阶段不发 HTTP；`prepare_evaluation` 只供本来就有独立校验登录身份的调用方，
-不能假定 SDK Key 能替代校验路由的 Cookie。
-轻量准备函数已部署到 SDK 解释器，不需要导入旧 Tool 模型或 Host 包。
-SDK 的 `studio.create()` 不负责推理配置、评分、预测复用或报告准备；
-不要用普通工作流提交函数跳过评测准备。未启用 SDK 的会话按当前实际清单选择入口。
+用 `pyromind_common.platform.evaluation_core.EvaluationOptions` 校验业务参数，
+由 `pyromind_common.platform.evaluation.stage_evaluation` 冻结输入和工作流，再用
+`validate_workflow_dsl` 校验并由 `pyromind_common.platform.workflows.submit_workflow` 提交。
 
 ## 已有预测与训练产物
 
@@ -40,7 +28,7 @@ SDK 的 `studio.create()` 不负责推理配置、评分、预测复用或报告
 `iteration_context.json` 汇总目标、数据、step 对比、选模和人工反馈，供下一轮判断；
 原因假设由 Agent 结合证据提出，不套用固定的补数据或重训规则。
 独立 test 使用下面的推理入口，传 selection_run_id 绑定验证集选模批次；
-同时把已授权 Project 的冻结选择证据作为 `ValidationSelection` 传给准备函数的
+同时把已授权的冻结选择证据作为 `ValidationSelection` 传给准备函数的
 `selection`。函数校验精确 checkpoint、test 来源及与 train/validation 的路径和摘要差异，
 CPU 使用验证时冻结的评分脚本或 Reward。不能仅凭自报 task_id 证明来源或执行权限。
 parse_record 应支持 context.source=test，标识必须与 dataset_config 一致。LoRA 合并使用所选 step。
@@ -60,7 +48,7 @@ parse_record 应支持 context.source=test，标识必须与 dataset_config 一�
 不同 evaluator 的字段不得混用，检查通过后再提交。
 
 选择少量互不重复的评价维度，每项包含 name、criterion、weight、required 和 evaluator。
-关键业务正确性高于格式要求；核心项可设 required，失败时整体不通过。
+关键业务正确性高于格式要求。核心项可设 required，该项未通过时该样本的质量判定为不通过。
 只评价能从数据和输出要求中确定的内容。GT 对照指标使用确定性 evaluator。
 分类任务配置类别字段判等；要求结构化输出时检查 JSON；有框 GT 时按同坐标系配置 IoU。
 读取 report.json / metrics.json 的 rubric_metrics：字符串类别有混淆矩阵、各类 Precision/Recall/F1
@@ -107,17 +95,19 @@ output_schema 或 convert_format。不另提交工作流调试或正式工作流
 ## 结果与恢复
 
 平台 SDK 回执提供 task_id；调用方预先确定 run_id 和 staging.storage，并分别保存。
-SDK 提交使用当前执行上下文的 out_id，客户端设 `max_retries=0`。
-Project 场景将实际 task_id 绑定到对应 task/attempt；绑定失败只补关联，不再创建平台任务。
 远端从实际 `output_dir` 挂载目录读取进度，按
-[挂载进度参考](../data-processing/references/storage-progress.md) 调用普通 `read_progress`；
+[挂载进度参考](../data-processing/references/storage-progress.md) 调用 `pyromind_common.platform.progress.read_progress`；
 本机没有挂载时，只使用当前清单仍列出的进度入口。
-用户要求停止整个工作流时，已启用 SDK 的会话按
-[停止参考](../data-processing/references/sdk-stop-task.md) 调用 SDK；其他会话使用
-`df_stop_task`。平台回调只代表任务终态，不代表业务指标达标。
+用户要求停止整个工作流时，用 `client.studio.stop(task_id)`。
+成功回调后还需核对本次运行的实际产物。
 
 回调后直读 output_dir 下的 report.json 和 metrics.json，核对样本数、
-成功 prediction 数、完成评分数、通过率及执行错误。评测报告的**首选交付链接**是
+成功 prediction 数、完成评分数、通过率及执行错误。平台成功且计划要求的执行产物可读时，
+记录 Eval 执行完成。报告如实列出质量未达标、模型返回无效、评分覆盖不足
+等结果及其影响。指标未达标时保留本次评测报告，有下一步决策时交给用户确认。
+实际执行失败或必需的产物缺失、不可读时，记录对应的技术原因。
+
+评测报告的**首选交付链接**是
 产品记录已登记、与当前授权运行匹配的稳定报告入口（浏览器仍需有效 Storage 凭据）。
 已有入口可作为 `stable_report_url` 交给 `read_progress`，从 `evaluation_report_url`
 原样取得；在最终回答中用 `[查看完整评测报告](稳定链接)` 展示。仅有 UUID、目录名或
@@ -149,5 +139,4 @@ profile 统计数据分布，report 渲染已有结果，均使用 CPU，不调�
 评测报告内的独立复核运行仅用于用户明确选择该报告界面的场景，不能替代 Label Studio 打标。
 rubric 变化后新建评分版本，保留旧结果和人工标注。
 
-已知 Project 训练产物版本时可传 `source_checkpoint_version_id`。按 Project 元数据入口
-记录真实任务、上游模型版本、报告和指标。普通准备函数不自动创建这些业务记录。
+已知训练产物版本时可传 `source_checkpoint_version_id`。

@@ -10,7 +10,7 @@ runner 的硬截止、心跳、账本与 verdicts 契约；agent 不持有长任
 ## 执行入口
 
 按 [environment playbook](../playbook.md) 保留准备、冻结与 SDK 提交步骤；本页为业务参数。
-渲染阶段生成分片，分片阶段执行 episode 或 merge profile。准备能力未迁移时使用仍列出的 EDP Tool。
+渲染阶段生成分片，分片阶段执行 episode 或 merge profile。
 
 - 确定性 runtime：`pyromind-embodied-runtime==0.1.0`。交付方式：wheel 随
   EDP 分片任务 冻结包自动分发（skill bundle `edp/wheels/` 随包暂存进 run 目录，
@@ -27,7 +27,7 @@ runner 的硬截止、心跳、账本与 verdicts 契约；agent 不持有长任
 - `data-processing` 负责统一路由和用户确认门禁。
 - 本 case 描述具身数据契约、质量门和执行顺序。
 - EDP 渲染和分片准备函数保留冻结运行时；**禁止**
-  sandbox_create/sandbox_terminal 手工逐条编排、手工搭建替代画布、使用已弃用
+  手工逐条创建沙箱并执行命令、手工搭建替代画布、使用已弃用
   的 `run_embodied_cleaning_sandbox` 专用工具。
 - `pyromind-embodied-runtime` 在平台沙箱内完成确定性处理；plan/full 与
   episode/merge 共用同一套 CLI（`--mode episode` 单条、`--mode merge` 聚合，

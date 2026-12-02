@@ -24,20 +24,13 @@ triggers:
 # 测试 / 调试 Pyromind 工作流
 
 只处理未同时要求更换模型、节点或参数的显式测试请求。请求含配置修改时，
-使用 generate-workflow-dsl 完成 DSL 修改并结束本轮；本轮不得调用 workflow_debug，
-也不得通过 SDK 提交测试任务。
+使用 generate-workflow-dsl 完成 DSL 修改并结束本轮；本轮不提交测试任务。
 
 ## 入口与准备
 
-启用 SDK 时，读取[SDK 提交与回调](../workflow-execution/references/sdk-execution.md)，
-调用保留的 `validate_workflow_dsl(test_mode=True)`，直接读取其模型可见 content 返回的
-`validated_workflow_path`，文件内是实际测试图；以当前 `workflow_debug` 关联直接调用 SDK。
-不要从内部 `raw_response` 搬写 JSON，也不将测试图重新转换为 DSL。
-没有路径或出现 `artifact_unavailable` 时停止 SDK 提交，即使 `valid=true`。
-轻量 helper 由执行层自动安装，
-预算路径由 `PYROMIND_DEBUG_STATE_PATH` 提供。缺少这些条件且
-`workflow_debug` 仍列出时，使用该已有入口。
-`dsl_path` 缺省为 `public_data/workflow_canvas/workflow.py`；从真实文件读取 DSL。
+先用 `validate_workflow_dsl(test_mode=True)` 校验，
+再从返回的 `validated_workflow_path` 读取实际测试图；未提供实际图时停止。
+`dsl_path` 缺省为 `public_data/workflow_canvas/workflow.py`。
 
 先确认当前 DSL 已存在；测试提交前先用上述测试模式校验。不要用本地
 bash/Python 执行声明式 `workflow.py`。正式运行使用 workflow-execution，
@@ -45,8 +38,9 @@ bash/Python 执行声明式 `workflow.py`。正式运行使用 workflow-executio
 
 ## 提交与回调
 
-`submit_debug_workflow` 固定平台 `execution_mode=test`，受理后更新调用方提供的
-`DebugBudget.load(...)`；helper 在共享文件锁内持久化，沿用旧调试计数。
+用 `pyromind_common.platform.workflows.DebugBudget.load(Path(os.environ["PYROMIND_DEBUG_STATE_PATH"]))` 读取共享预算，
+调用 `pyromind_common.platform.workflows.submit_debug_workflow(client, workflow, out_id=out_id, budget=budget, validated=True)` 提交。
+该函数固定 `execution_mode=test`，受理后在文件锁内更新并保存预算。
 使用当前环境提供的调试关联；不要另建计数器。预算保存失败但带实际任务 ID 时只修预算，不再创建任务。
 提交成功返回 `task_id` 和初始状态；告知已提交后结束本轮，
 等待 Kafka/callback 自动续跑。Pending/Running 时不重复提交，也不在 terminal 轮询等待。
@@ -63,7 +57,7 @@ bash/Python 执行声明式 `workflow.py`。正式运行使用 workflow-executio
 | Terminated | 说明终止结果，结合错误决定是否需要修复或用户决策。 |
 
 每轮最多接受 10 次调试任务。达到上限后停止；只有用户明确要求继续调试时才重置预算。
-旧 Tool 路径使用其 `reset_round=true` 开始新一轮；SDK 路径更新并保存同一共享预算记录。
+新一轮继续更新并保存同一共享预算记录。
 同一报错连续两轮没有进展时，重新核对相关节点文档，避免机械重复。
 
 正式运行的终态按 workflow-execution 处理；不要套用调试任务“成功后等待”的规则。

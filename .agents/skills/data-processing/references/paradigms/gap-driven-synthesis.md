@@ -67,8 +67,8 @@ GT 提供正常结构，实拍可信区域提供材料色调与纹理，标注�
 模板与底图都必须来自明确的 train split，不能使用 validation/test/eval。
 二者来源不同则分别记录血缘及复用次数，子样本不能跨父源分组泄漏到验证集。
 同 seed、输入、代码与配置应复现像素和标注；设定候选尝试上限，未达目标数量
-如实报告，不无限重试。远端任务进度按[挂载进度参考](../storage-progress.md) 读取；已启用 SDK 时按
-[停止参考](../sdk-stop-task.md) 停止，其他会话使用 `df_stop_task`。
+如实报告，不无限重试。远端任务进度按[挂载进度参考](../storage-progress.md) 读取；
+停止任务用 `client.studio.stop(task_id)`。
 
 模板合成的 generation/review/quality 分目录保存；业务报告用 `synthesis_*`
 命名，避免覆盖执行器报告。独立交付包包含计划、候选、资产、血缘、阶段失败

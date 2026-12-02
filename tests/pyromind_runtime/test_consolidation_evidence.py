@@ -9,6 +9,7 @@ import pytest
 from fastapi import HTTPException
 
 from pyromind_agent_server.api import echomind_projects as api
+from pyromind_agent_server.echomind_consolidation import _confirmed_train_only
 from pyromind_agent_server.echomind_consolidation_references import (
     consolidation_evaluation_reference,
     consolidation_references,
@@ -50,7 +51,10 @@ from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.infrastructure.sqlite_version_store import SQLiteVersionStore
 from pyromind_runtime.ports.product_store import ProductStore
 
-from .test_sdk_merge_evaluation_receipts import inference_graph as inference_graph
+from .test_sdk_merge_evaluation_receipts import (
+    _serve_lora,
+    inference_graph as inference_graph,
+)
 
 
 _CONVERSATION = "1d4ac155c318441b8ec8828f2d6a09c3"
@@ -604,6 +608,113 @@ def test_consolidation_uses_saved_train_outputs_without_a_plan_write(approved_ev
     )
     with pytest.raises(ConsolidationEvidenceError, match="No verified successful eval"):
         select_consolidation_evidence(store, approved_project=project)
+
+
+@pytest.mark.parametrize("approved_evidence", ["evaluation"], indirect=True)
+def test_consolidation_accepts_eval_dataset_binding_with_poor_quality_metrics(
+    approved_evidence,
+):
+    store, project = approved_evidence
+    train, evaluation = project.plan.tasks
+    train = train.model_copy(
+        update={"outputs": (PlanOutput(name="final_model", kind="model"),)}
+    )
+    evaluation = evaluation.model_copy(
+        update={
+            "inputs": (
+                PlanInput(name="model", task_id=train.id, output_name="final_model"),
+                evaluation.inputs[1].model_copy(update={"name": "eval_dataset"}),
+            )
+        }
+    )
+    project = project.model_copy(
+        update={"plan": project.plan.model_copy(update={"tasks": (train, evaluation)})}
+    )
+    snapshot = store.load_snapshot.return_value
+    train_run, eval_run = snapshot.experiment_executions
+    metrics = {
+        "total": 107,
+        "successful_predictions": 15,
+        "failed_predictions": 92,
+        "result_accuracy": 0.0,
+    }
+    eval_run = eval_run.model_copy(
+        update={
+            "platform_task_id": "1604",
+            "platform_task_ids": ("1604",),
+            "metrics": metrics,
+        }
+    )
+    store.load_snapshot.return_value = snapshot.model_copy(
+        update={
+            "external_tasks": tuple(
+                task.model_copy(update={"task_id": "1604"})
+                if task.task_id == "30"
+                else task
+                for task in snapshot.external_tasks
+            ),
+            "experiment_executions": (
+                train_run.model_copy(
+                    update={
+                        "execution_outputs": {"final_model": "/workspace/models/merged"}
+                    }
+                ),
+                eval_run,
+            ),
+        }
+    )
+    receipts = store.load_workflow_execution_requests.return_value
+    receipt = receipts.pop("sdk:30").model_copy(
+        update={"request_id": "sdk:1604", "task_id": "1604"}
+    )
+    _serve_lora(receipt.workflow)
+    receipts[receipt.request_id] = receipt
+    assert eval_run.state == "succeeded"
+    evidence = select_consolidation_evidence(store, approved_project=project)
+    assert evidence.eval.task_id == "1604"
+    assert store.load_snapshot.return_value.experiment_executions[-1].metrics == metrics
+
+    scorer = receipt.workflow["nodes"][1]["data"]["config"]
+    scorer["command"] = scorer["command"].replace(
+        "/workspace/val.jsonl", "/workspace/other.jsonl"
+    )
+    with pytest.raises(ConsolidationEvidenceError, match="No verified successful eval"):
+        select_consolidation_evidence(store, approved_project=project)
+
+
+@pytest.mark.parametrize("approved_evidence", ["evaluation"], indirect=True)
+@pytest.mark.parametrize("validation_binding", [None, "literal", "edge"])
+def test_train_sft_input_requires_a_train_only_submitted_graph(
+    approved_evidence, validation_binding
+):
+    store, project = approved_evidence
+    train, evaluation = project.plan.tasks
+    train = train.model_copy(
+        update={"inputs": (PlanInput(name="train_sft", resource_id="data"),)}
+    )
+    project = project.model_copy(
+        update={"plan": project.plan.model_copy(update={"tasks": (train, evaluation)})}
+    )
+    graph = store.load_workflow_execution_requests.return_value["sdk:20"].workflow
+    config = {"train_data_path": "/workspace/train_vision.jsonl"}
+    if validation_binding == "literal":
+        config["val_data_path"] = "/workspace/val.jsonl"
+    elif validation_binding == "edge":
+        graph["edges"].append(
+            {
+                "source": "v",
+                "sourceHandle": "path",
+                "target": "d",
+                "targetHandle": "val_data_path",
+            }
+        )
+    graph["nodes"].append(
+        {"id": "d", "data": {"nodeType": "DatasetConfigBuilderNode", "config": config}}
+    )
+    evidence = select_consolidation_evidence(store, approved_project=project)
+    assert _confirmed_train_only(store, evidence, project) is (
+        validation_binding is None
+    )
 
 
 def test_replay_is_verification_evidence_for_original_dataset(evidence_store: Mock):

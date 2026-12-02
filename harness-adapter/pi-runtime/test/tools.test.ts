@@ -245,6 +245,24 @@ test("only the main Sandbox terminal receives dynamic platform SDK credentials",
   assert.equal(contexts, 1);
   assert.deepEqual(environments.map((environment) => environment?.PYROMIND_API_KEY),
     ["main-sdk-key", undefined, undefined]);
+  for (const command of [
+    "cat public_data/workflowPLAN.json",
+    "cat public_data/workflowPLAN.json > /tmp/plan-copy.json",
+    "cp public_data/workflowPLAN.json /tmp/plan-copy.json",
+    "python3 - <<'PY'\nplan_path = 'public_data/workflowPLAN.json'\nprint(open('public_data/inference_dataset_config.json').read())\nPY",
+  ]) {
+    const result = await mainTerminal.execute("read-plan", { command });
+    assert.equal(result.details.resultCategory, "success", command);
+  }
+  for (const command of [
+    "printf '{}' > public_data/workflowPLAN.json",
+    "cat /tmp/plan.json | tee public_data/workflowPLAN.json",
+    "sed -i 's/pending/running/' public_data/workflowPLAN.json",
+  ]) {
+    const result = await mainTerminal.execute("write-plan", { command });
+    assert.equal(result.details.resultCategory, "failure", command);
+    assert.match(JSON.stringify(result.content), /conversation read\/write\/edit tools/);
+  }
 });
 
 test("OS child terminals do not reuse the main SDK environment provider", {

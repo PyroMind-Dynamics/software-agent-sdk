@@ -55,7 +55,7 @@ original pages before answering.
 
 | Page | Summary | Tags |
 |---|---|---|
-| [Agent 操作索引](sdk/agent-operations.mdx) | 按操作查找 SDK 方法、准备函数和使用示例 | sdk, agent, studio, storage, sandbox |
+| [SDK 方法手册](sdk/agent-operations.mdx) | 会话使用的 SDK 方法、参数和示例 | sdk, agent, studio, storage, sandbox |
 | [Custom Nodes](sdk/custom-nodes.mdx) | Pyromind SDK Custom Nodes 接口与使用说明 | sdk, custom-nodes |
 | [Echo Mind](sdk/echo-mind.mdx) | Pyromind SDK Echo Mind 接口与使用说明 | sdk, echo-mind |
 | [SDK 任务索引](sdk/index.mdx) | SDK 按任务渐进查阅入口；先选择能力，再读取精确文档 | sdk, index, progressive-disclosure |
@@ -63,7 +63,7 @@ original pages before answering.
 | [Installation](sdk/installation.mdx) | Pyromind SDK Installation 接口与使用说明 | sdk, installation |
 | [Jupyterlab](sdk/jupyterlab.mdx) | Pyromind SDK Jupyterlab 接口与使用说明 | sdk, jupyterlab |
 | [More](sdk/more.mdx) | Pyromind SDK More 接口与使用说明 | sdk, more |
-| [CUSTOM 沙箱 SDK](sdk/sandboxes.mdx) | 沙箱生命周期、等待就绪、二进制文件读写、命令退出码与超时；标记待集群验证的迁移项 | sdk, sandbox, custom, exec, files |
+| [CUSTOM 沙箱 SDK](sdk/sandboxes.mdx) | 沙箱生命周期、等待就绪、二进制文件读写、命令退出码与超时 | sdk, sandbox, custom, exec, files |
 | [Storage](sdk/storage.mdx) | Pyromind SDK Storage 接口与使用说明 | sdk, storage |
 | [Training Workflow](sdk/training-workflow.mdx) | Pyromind SDK Training Workflow 接口与使用说明 | sdk, training-workflow |
 | [User Profile](sdk/user-profile.mdx) | Pyromind SDK User Profile 接口与使用说明 | sdk, user-profile |

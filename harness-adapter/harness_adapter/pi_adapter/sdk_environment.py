@@ -27,28 +27,15 @@ PLATFORM_SDK_INSTRUCTIONS = """\
 Platform SDK access is enabled for this main terminal. Run SDK Python scripts
 with "$PYROMIND_SDK_PYTHON"; authentication, base URL and cluster are supplied
 automatically. SDK requests use the current signed-in platform account permissions.
-Import the SDK client and platform helpers from their respective packages:
-from pyromind_sdk import PyroMindAPIClient
-from pyromind_common.platform.preparation import prepare_pipeline
-from pyromind_common.platform.workflows import submit_workflow
 For Studio submissions, use PyroMindAPIClient(max_retries=0) and an unchanged out_id
-from the JSON PYROMIND_TASK_CONTEXTS index for the matching task kind. For approved
-Project work, select the matching task_id and attempt in PYROMIND_PROJECT_EXECUTIONS
-and use its out_ids entry. Do not construct or modify signed out_id values.
-Read knowledge/sdk/agent-operations.mdx and the matching skill's preparation and
-output contracts as needed. Do not automatically repeat create after an uncertain
-result; retain any returned task_id and reconcile it before further submission.
-Use PyroMindAPIClient().sandboxes for sandbox lifecycle, file
-operations and command execution, and .studio.stop(task_id) to request a task stop.
-For sandbox creation without a user-specified image, pass the image supplied by
-PYROMIND_SANDBOX_DEFAULT_IMAGE. Follow the sandbox skill's SDK references for
-request models, bounded output, and execution status. When sandbox_terminal is
-listed, use it for sandbox commands. A stop response acknowledges the request;
-query the task to confirm termination.
-For workflow task and node status or bounded node logs, use read on
-.agents/skills/workflow-execution/references/sdk-inspection.md for the SDK examples.
-These inspection helpers query the SDK without submitting tasks or creating
-Project execution records.
+supplied for the current task. Do not automatically repeat create after an
+uncertain result; retain any returned task_id and reconcile before resubmission.
+Skills name the methods to call. For parameter details, consult only the relevant
+section of knowledge/sdk/agent-operations.mdx.
+For task and node status or bounded logs, call
+pyromind_common.platform.inspection.inspect_workflow_task(client, task_id, ...).
+For sandbox creation, use PYROMIND_SANDBOX_DEFAULT_IMAGE unless the user specifies
+an image. When sandbox_terminal is listed, use it for sandbox commands.
 In the remote sandbox, Storage is already mounted: publish and read files through
 the actual mount rather than upload/download tools. Read progress.json and report
 files in the known run output directory; use get_storage_url for artifact links.

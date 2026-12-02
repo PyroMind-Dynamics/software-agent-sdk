@@ -23,6 +23,7 @@ from pyromind_common.tools.utils.platform_env import (
     platform_portal_url,
 )
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.storage_paths import to_storage_api_path
 from pyromind_runtime.domain.versions import SnapshotResult, SnapshotSource, fingerprint
 from pyromind_runtime.infrastructure.file_artifact_snapshots import (
     FileArtifactSnapshots,
@@ -50,7 +51,7 @@ class PlatformArtifactSnapshots:
 
     def _download(self, reference: str, context: RequestContext) -> bytes:
         return download_file_from_pyromind(
-            storage_path=storage_path(reference),
+            storage_path=to_storage_api_path(reference),
             storage_base_url=_default_storage_base_url(),
             headers=self._headers(context),
             timeout=60,
@@ -96,7 +97,9 @@ class PlatformArtifactSnapshots:
             relative = path.relative_to(root)
             upload_local_file_to_pyromind(
                 local_path=path,
-                target_dir=target + "/" + relative.parent.as_posix(),
+                target_dir=to_storage_api_path(
+                    target + "/" + relative.parent.as_posix()
+                ),
                 storage_base_url=_default_storage_base_url(),
                 headers=self._headers(context),
                 timeout=60,
@@ -141,7 +144,7 @@ class PlatformArtifactSnapshots:
         self._verify_files(root, self._manifest(root, result, context), context)
 
     def verify_reference(self, storage_ref: str, context: RequestContext) -> None:
-        path = PurePosixPath(storage_path(storage_ref))
+        path = PurePosixPath(to_storage_api_path(storage_ref))
         if path.name not in storage_file_names(
             directory=str(path.parent),
             search=path.name,
@@ -186,7 +189,7 @@ class PlatformArtifactSnapshots:
         base = platform_portal_url(_default_storage_base_url(), headers).rstrip("/")
         by_parent: dict[str, dict[str, str]] = {}
         for reference in references:
-            path = PurePosixPath(storage_path(reference))
+            path = PurePosixPath(to_storage_api_path(reference))
             by_parent.setdefault(str(path.parent), {})[path.name] = reference
 
         def metadata(route: str, body: dict[str, str]) -> dict:
@@ -245,7 +248,9 @@ class PlatformArtifactSnapshots:
             }
             missing = [ref for ref in references if ref not in sizes]
             fallback = pool.map(
-                lambda ref: file_size(metadata("get_file_metadata", {"path": ref})),
+                lambda ref: file_size(
+                    metadata("get_file_metadata", {"path": to_storage_api_path(ref)})
+                ),
                 missing,
             )
             sizes.update(

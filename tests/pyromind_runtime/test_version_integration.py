@@ -758,9 +758,22 @@ async def test_native_submission_bridge_returns_platform_response(version_runtim
     assert result.task_id == "task-123"
 
 
-def test_platform_snapshot_upload_and_resume_use_original_bytes(tmp_path, monkeypatch):
-    objects = {"/train.py": b"original"}
+@pytest.mark.parametrize("prefix", ["", "/workspace"])
+def test_platform_snapshot_upload_and_resume_use_original_bytes(
+    tmp_path, monkeypatch, prefix
+):
+    source_ref = (
+        "/.pyromind-agent/2c34bb58279f442d99f216bcb7436442/public_data/"
+        "data-preparation/runs/a7d6b403-f589-40ce-864b-c24f8111978a/"
+        "recipe-assets/"
+        "2f298769b2d4a68c346af884b777c655e03dfa97406e6c077b94b6a9e6566b4a/"
+        "prepare.py"
+    )
+    source = SnapshotSource(storage_ref=prefix + source_ref)
+    target = prefix + "/.pyromind-agent/c/versions/v"
+    objects = {source_ref: b"original"}
     downloads = []
+    interrupted = True
 
     def download(**kwargs):
         path = kwargs["storage_path"]
@@ -768,6 +781,10 @@ def test_platform_snapshot_upload_and_resume_use_original_bytes(tmp_path, monkey
         return objects[path]
 
     def upload(**kwargs):
+        nonlocal interrupted
+        if interrupted:
+            interrupted = False
+            raise OSError("upload interrupted")
         path = str(Path(kwargs["target_dir"]) / kwargs["local_path"].name)
         objects[path] = kwargs["local_path"].read_bytes()
         return path
@@ -776,26 +793,44 @@ def test_platform_snapshot_upload_and_resume_use_original_bytes(tmp_path, monkey
     monkeypatch.setattr(platform, "upload_local_file_to_pyromind", upload)
     snapshots = platform.PlatformArtifactSnapshots(tmp_path)
     context = RequestContext(user_id="42")
-    result = snapshots.save(
-        SnapshotSource(storage_ref="/train.py"),
-        "/.pyromind-agent/c/versions/v",
-        context,
-    )
-    objects["/train.py"] = b"changed"
-    replay = platform.PlatformArtifactSnapshots(tmp_path).save(
-        SnapshotSource(storage_ref="/train.py"),
-        "/.pyromind-agent/c/versions/v",
-        context,
-    )
-    assert replay == result
+    with pytest.raises(OSError, match="upload interrupted"):
+        snapshots.save(source, target, context)
+    receipt = snapshots.staging.path(target + "/manifest.json", context)
+    assert receipt.is_file()
+    objects[source_ref] = b"changed"
+    replay = platform.PlatformArtifactSnapshots(tmp_path).save(source, target, context)
+    assert replay.model_dump_json() == receipt.read_text()
+    assert downloads.count(source_ref) == 1
+    assert replay.storage_ref == target + "/content/prepare.py"
     downloads.clear()
-    assert snapshots.read_text(result, context) == "original"
-    assert len(downloads) == 2 and downloads.count(result.storage_ref) == 1
-    objects[result.storage_ref] = b"tampered"
+    assert snapshots.read_text(replay, context) == "original"
+    content_ref = "/.pyromind-agent/c/versions/v/content/prepare.py"
+    assert len(downloads) == 2 and downloads.count(content_ref) == 1
+    objects[content_ref] = b"tampered"
     with pytest.raises(ValueError, match="digest changed"):
-        snapshots.verify(result, context)
+        snapshots.verify(replay, context)
     with pytest.raises(ValueError, match="digest changed"):
-        snapshots.read_text(result, context)
+        snapshots.read_text(replay, context)
+
+
+@pytest.mark.parametrize("prefix", ["", "/workspace"])
+def test_platform_reference_verification_preserves_stored_reference(
+    tmp_path, monkeypatch, prefix
+):
+    def names(**kwargs):
+        assert kwargs["directory"] == "/datasets"
+        assert kwargs["search"] == "train.jsonl"
+        return ["train.jsonl"]
+
+    monkeypatch.setattr(platform, "storage_file_names", names)
+    snapshots = platform.PlatformArtifactSnapshots(tmp_path)
+    context = RequestContext(user_id="42")
+    reference = prefix + "/datasets/train.jsonl"
+    result = snapshots.save(
+        SnapshotSource(storage_ref=reference, reference_only=True), "/unused", context
+    )
+    snapshots.verify_reference(result.storage_ref, context)
+    assert result.storage_ref == reference
 
 
 @pytest.mark.parametrize("status_code", [401, 403, 503])
@@ -819,8 +854,9 @@ def test_platform_snapshot_read_preserves_storage_failure_kind(
         snapshots.read_text(result, context)
 
 
+@pytest.mark.parametrize("prefix", ["", "/workspace"])
 def test_platform_dataset_sizes_group_files_and_stat_missing_entries(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, prefix
 ):
     calls = []
 
@@ -847,9 +883,10 @@ def test_platform_dataset_sizes_group_files_and_stat_missing_entries(
     monkeypatch.setattr(platform.httpx, "post", post)
     snapshots = platform.PlatformArtifactSnapshots(tmp_path)
     context = RequestContext(user_id="owner", cookie="fixture-cookie")
-    assert snapshots.file_sizes(("/data/train.jsonl", "/data/val.jsonl"), context) == {
-        "/data/train.jsonl": 123,
-        "/data/val.jsonl": 456,
+    references = (prefix + "/data/train.jsonl", prefix + "/data/val.jsonl")
+    assert snapshots.file_sizes(references, context) == {
+        references[0]: 123,
+        references[1]: 456,
     }
     assert calls == [("file_list", "/data"), ("get_file_metadata", "/data/val.jsonl")]
 

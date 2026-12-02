@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from dataclasses import replace
 from hashlib import sha256
 from runpy import run_path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from starlette.requests import Request
 
@@ -16,7 +19,13 @@ from harness_adapter.pi_adapter.adapter import PiAdapter
 from harness_adapter.pi_adapter.fixed_actor import FixedActorExecutionManager
 from harness_adapter.pi_adapter.persistence import PiSessionFiles, _atomic_json
 from pyromind_agent_server.api import echomind_projects as api
-from pyromind_common.platform.dataset_replay import VERIFIER, DatasetReplayPaths
+from pyromind_common.platform.dataset_replay import (
+    MAX_DECODE_BYTES,
+    MAX_DECODE_IMAGES,
+    VERIFIER,
+    DatasetReplayPaths,
+)
+from pyromind_common.sdk.workspace.models import CommandResult
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.context import RequestContext
@@ -24,6 +33,7 @@ from pyromind_runtime.domain.snapshot import ConversationSnapshot
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.ports.storage import (
     DatasetReplayReader,
+    EvaluationStorageMissingError,
     EvaluationStorageUnavailableError,
 )
 
@@ -116,6 +126,9 @@ def test_recorded_replay_restricts_paths_and_checks_file_identity(monkeypatch):
     read = Mock(return_value=b"changed")
     monkeypatch.setattr(ActorTransport, "execute", execute)
     monkeypatch.setattr(ActorTransport, "read_file", read)
+    monkeypatch.setattr(
+        RecordedActorReplayReader, "read_mounted_file", lambda *args: b"changed"
+    )
     with pytest.raises(ValueError):
         storage.read("/.pyromind-agent/other/asset")
     valid = DatasetReplayPaths(
@@ -134,13 +147,304 @@ def test_recorded_replay_restricts_paths_and_checks_file_identity(monkeypatch):
     )
 
 
+@pytest.fixture
+def replay_actor(tmp_path, monkeypatch):
+    workspace = ActorWorkspace(
+        working_dir="/workspace/.pyromind-agent/self",
+        transport=ActorTransport("https://router.test", "owner/actor"),
+    )
+    permissions = []
+
+    def run(command, cwd, timeout):
+        mapped = command.replace(
+            "/tmp/pyromind-dataset-verification-",
+            f"{tmp_path.resolve()}/pyromind-dataset-verification-",
+        ).replace("/workspace/.pyromind-agent/self/", f"{tmp_path.resolve()}/")
+        result = subprocess.run(
+            ["/bin/bash", "-c", mapped],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if command.startswith("umask"):
+            permissions.extend(p.stat().st_mode & 0o777 for p in tmp_path.iterdir())
+        output = result.stdout
+        if len(output) > 256 * 1024:
+            output = "[Actor output truncated]\n" + output[-256 * 1024 :]
+        return CommandResult(
+            command=command,
+            exit_code=result.returncode,
+            stdout=output,
+            stderr=result.stderr,
+            timeout_occurred=False,
+        )
+
+    execute = Mock(side_effect=run)
+    monkeypatch.setattr(ActorTransport, "execute", execute)
+    return RecordedActorReplayReader(workspace), execute, run, permissions
+
+
+@pytest.mark.parametrize("failure", ["transport", 408, 429, 500, 502, "mismatch"])
+def test_actor_file_read_recovers_from_transient_api_errors_or_stale_bytes(
+    failure, replay_actor, tmp_path, monkeypatch
+):
+    reader, execute, _, _ = replay_actor
+    content = b"verified script"
+    (tmp_path / "script.py").write_bytes(content)
+    request = httpx.Request("GET", "https://router.test/files")
+    if failure == "mismatch":
+        read = Mock(return_value=b"stale prefix")
+    elif failure == "transport":
+        read = Mock(side_effect=httpx.ConnectError("connection reset", request=request))
+    else:
+        read = Mock(
+            side_effect=httpx.HTTPStatusError(
+                "temporary failure",
+                request=request,
+                response=httpx.Response(failure, request=request),
+            )
+        )
+    monkeypatch.setattr(ActorTransport, "read_file", read)
+    assert reader.read("/.pyromind-agent/self/script.py") == content
+    read.assert_called_once()
+    assert execute.call_count == 2
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_actor_file_read_does_not_fall_back_after_permission_or_missing_errors(
+    status, replay_actor, tmp_path, monkeypatch
+):
+    reader, execute, _, _ = replay_actor
+    (tmp_path / "script.py").write_bytes(b"verified script")
+    request = httpx.Request("GET", "https://router.test/files")
+    read = Mock(
+        side_effect=httpx.HTTPStatusError(
+            "rejected",
+            request=request,
+            response=httpx.Response(status, request=request),
+        )
+    )
+    monkeypatch.setattr(ActorTransport, "read_file", read)
+    error = (
+        EvaluationStorageMissingError
+        if status == 404
+        else EvaluationStorageUnavailableError
+    )
+    with pytest.raises(error):
+        reader.read("/.pyromind-agent/self/script.py")
+    assert execute.call_count == 1
+
+
+def test_actor_file_fallback_rejects_changes_since_the_initial_digest(
+    replay_actor, tmp_path, monkeypatch
+):
+    reader, execute, _, _ = replay_actor
+    path = tmp_path / "script.py"
+    path.write_bytes(b"original script")
+
+    def read(*args, **kwargs):
+        path.write_bytes(b"changed script")
+        raise httpx.ReadTimeout("response lost")
+
+    monkeypatch.setattr(ActorTransport, "read_file", read)
+    with pytest.raises(EvaluationStorageUnavailableError, match="changed"):
+        reader.read("/.pyromind-agent/self/script.py")
+    assert execute.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("failure", "recovers"),
+    [
+        ("transport", True),
+        ("timeout", True),
+        (502, True),
+        ("exec404", True),
+        (401, False),
+        (403, False),
+        ("ready404", False),
+        ("post404", False),
+        ("persistent", False),
+    ],
+)
+def test_actor_inspection_retries_only_recoverable_read_only_execution_failures(
+    failure, recovers, replay_actor, tmp_path, monkeypatch
+):
+    reader, execute, run, _ = replay_actor
+    content = b"verified script"
+    (tmp_path / "script.py").write_bytes(content)
+    read = Mock(return_value=content)
+    monkeypatch.setattr(ActorTransport, "read_file", read)
+    if failure == "transport":
+        error = httpx.ConnectError("connection reset")
+    elif failure == "timeout":
+        error = TimeoutError("response timed out")
+    else:
+        status = failure if isinstance(failure, int) else 404
+        if failure == "persistent":
+            status = 502
+        route = "/exec/" + "a" * 32
+        if failure == "ready404":
+            route = "/readyz"
+        elif failure == "post404":
+            route = "/exec"
+        method = "POST" if failure == "post404" else "GET"
+        request = httpx.Request(method, "https://router.test" + route)
+        error = httpx.HTTPStatusError(
+            "rejected",
+            request=request,
+            response=httpx.Response(status, request=request),
+        )
+    attempts = 0
+
+    def inspect(command, cwd, timeout):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1 or failure == "persistent":
+            raise error
+        return run(command, cwd, timeout)
+
+    execute.side_effect = inspect
+    if recovers:
+        assert reader.read("/.pyromind-agent/self/script.py") == content
+    else:
+        with pytest.raises(EvaluationStorageUnavailableError):
+            reader.read("/.pyromind-agent/self/script.py")
+        read.assert_not_called()
+    assert attempts == (2 if recovers or failure == "persistent" else 1)
+
+
+@pytest.mark.parametrize("code", [44, 2])
+def test_actor_inspection_does_not_retry_remote_missing_or_rejected_files(
+    code, replay_actor
+):
+    reader, execute, _, _ = replay_actor
+    execute.side_effect = None
+    execute.return_value = CommandResult(
+        command="inspect",
+        exit_code=code,
+        stdout="",
+        stderr="unreadable file",
+        timeout_occurred=False,
+    )
+    error = (
+        EvaluationStorageMissingError
+        if code == 44
+        else EvaluationStorageUnavailableError
+    )
+    with pytest.raises(error):
+        reader.read("/.pyromind-agent/self/script.py")
+    execute.assert_called_once()
+
+
+def test_actor_verification_pages_large_output_and_cleans_private_spool(
+    replay_actor, tmp_path, monkeypatch
+):
+    reader, execute, _, permissions = replay_actor
+    monkeypatch.setattr(
+        DatasetReplayPaths,
+        "verification_command",
+        lambda *args: [
+            sys.executable,
+            "-I",
+            "-c",
+            "import json, sys; "
+            "print(json.dumps({'payload': 'x' * (9 * 1024 * 1024)})); "
+            "print('diagnostic', file=sys.stderr)",
+        ],
+    )
+    paths = DatasetReplayPaths(
+        "/datasets/approved", "/datasets/b", "/.pyromind-agent/self/out"
+    )
+    code, output, error = reader.verify_splits(paths)
+    assert code == 0
+    assert len(json.loads(output)["payload"]) == 9 * 1024 * 1024
+    assert error == "diagnostic\n"
+    assert permissions == [0o600]
+    assert execute.call_count > 2
+    assert execute.call_args.args[0].startswith("rm -f -- /tmp/")
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("failure", ["exit", "timeout", "transport"])
+def test_actor_verification_preserves_failures_and_always_cleans_spool(
+    failure, replay_actor, tmp_path, monkeypatch
+):
+    reader, execute, run, _ = replay_actor
+    monkeypatch.setattr(
+        DatasetReplayPaths,
+        "verification_command",
+        lambda *args: [
+            sys.executable,
+            "-I",
+            "-c",
+            "import sys; print('partial'); "
+            "print('verification failed', file=sys.stderr); "
+            f"sys.exit({7 if failure == 'exit' else 0})",
+        ],
+    )
+
+    def fail(command, cwd, timeout):
+        result = run(command, cwd, timeout)
+        if command.startswith("umask"):
+            if failure == "transport":
+                raise httpx.ReadTimeout("response lost")
+            if failure == "timeout":
+                return result.model_copy(update={"timeout_occurred": True})
+        elif failure == "transport":
+            raise ValueError("Invalid cleanup response")
+        return result
+
+    execute.side_effect = fail
+    paths = DatasetReplayPaths(
+        "/datasets/approved", "/datasets/b", "/.pyromind-agent/self/out"
+    )
+    if failure == "exit":
+        assert reader.verify_splits(paths) == (7, "", "verification failed\n")
+    else:
+        with pytest.raises(EvaluationStorageUnavailableError):
+            reader.verify_splits(paths)
+    assert execute.call_count == 2
+    assert execute.call_args.args[0].startswith("rm -f -- /tmp/")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_actor_verification_rejects_oversized_output_and_cleans_spool(
+    replay_actor, tmp_path, monkeypatch
+):
+    reader, execute, _, _ = replay_actor
+    limit = 4 * MAX_DECODE_BYTES // 3 + MAX_DECODE_IMAGES * 8192
+    monkeypatch.setattr(
+        DatasetReplayPaths,
+        "verification_command",
+        lambda *args: [
+            sys.executable,
+            "-I",
+            "-c",
+            f"import sys; sys.stdout.write('x' * {limit + 1})",
+        ],
+    )
+    paths = DatasetReplayPaths(
+        "/datasets/approved", "/datasets/b", "/.pyromind-agent/self/out"
+    )
+    with pytest.raises(EvaluationStorageUnavailableError, match="unreadable"):
+        reader.verify_splits(paths)
+    assert execute.call_count == 3
+    assert execute.call_args.args[0].startswith("rm -f -- /tmp/")
+    assert list(tmp_path.iterdir()) == []
+
+
 @pytest.mark.parametrize("entry", ["compile", "generate"])
 async def test_replay_reader_reaches_each_workbench_compiler(
     entry, tmp_path, monkeypatch, train_reader_probe
 ):
     ctx = RequestContext(user_id="a", x_cluster="east")
     reader = Mock(spec=DatasetReplayReader)
-    reader.read.return_value = b"verified-file"
+    split = b'{"text":"first"}\n{"text":"second"}\n'
+    reader.read.side_effect = lambda path: (
+        split if path.endswith("/train_messages.jsonl") else b"verified-file"
+    )
     recipe = Mock()
     recipe.source_path, recipe.output_directory, recipe.fixed_validation_path = (
         "/workspace/source/b",
@@ -192,6 +496,7 @@ async def test_replay_reader_reaches_each_workbench_compiler(
                 )
             },
             "train_rows": 2,
+            "train_sha256": sha256(split).hexdigest(),
             "val_rows": 0,
             "approved_source_member": True,
             "train_reader_probe": train_reader_probe.model_dump(),
@@ -223,6 +528,9 @@ async def test_replay_reader_reaches_each_workbench_compiler(
     runtime.dataset_replay_reader.assert_awaited_once_with("self", ctx)
     reader.verify_splits.assert_called_once_with(
         DatasetReplayPaths(
-            "/data/approved", "/source/b", "/.pyromind-agent/self/output"
+            "/data/approved",
+            "/source/b",
+            "/.pyromind-agent/self/output",
+            probe_train_reader=False,
         )
     )

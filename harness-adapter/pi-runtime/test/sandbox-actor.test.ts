@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { FallbackSandboxFileClient, SandboxEndpointSession, SandboxFileClient } from "../src/sandbox-operations.js";
+import {
+  createSandboxFileOperations,
+  FallbackSandboxFileClient,
+  SandboxEndpointSession,
+  SandboxFileClient,
+  SandboxFileError,
+  type SandboxEndpointRequest,
+} from "../src/sandbox-operations.js";
 import { LazySandboxTerminalOperations, SandboxTerminalExecutionError } from "../src/sandbox-terminal.js";
 
 const endpoint = {
@@ -107,6 +114,146 @@ test("workflow plan files use the Actor file API, creating missing parents and p
   await files.write(path, bytes);
   assert.deepEqual(await files.read(path), bytes);
   assert.deepEqual(requests, ["PUT /proxy/files", "GET /proxy/readyz", "POST /proxy/exec", "PUT /proxy/files", "GET /proxy/files"]);
+});
+
+test("Actor file reads retry the current endpoint before refreshing it", async (t) => {
+  for (const failures of [1, 2]) {
+    let requests = 0;
+    const fetch = t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
+      assert.equal(actorUrl(input, init).pathname, "/proxy/files");
+      if (requests++ < failures) throw new TypeError("fetch failed");
+      return new Response("recovered");
+    });
+    const resolves: SandboxEndpointRequest[] = [];
+    const endpoints = new SandboxEndpointSession(async (request) => {
+      resolves.push(request);
+      return endpoint;
+    });
+    assert.equal((await new SandboxFileClient(endpoints).read("/workspace/file")).toString(), "recovered");
+    assert.equal(requests, failures + 1);
+    assert.deepEqual(resolves, failures === 1 ? [{ refresh: false }] : [{ refresh: false }, { refresh: true }]);
+    fetch.mock.restore();
+  }
+});
+
+test("Actor file failures retain their transport cause without disclosing the file query", async (t) => {
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    requests++;
+    throw new TypeError("fetch failed", {
+      cause: Object.assign(new Error("socket reset"), { code: "ECONNRESET" }),
+    });
+  });
+  const client = new SandboxFileClient(new SandboxEndpointSession(async () => endpoint));
+  await assert.rejects(client.read("/workspace/private?token=sensitive"), (error: unknown) => {
+    assert.ok(error instanceof SandboxFileError);
+    assert.equal(error.status, undefined);
+    assert.match(error.message, /GET \/proxy\/files -> fetch failed <- socket reset \[ECONNRESET\]/);
+    assert.match(error.message, /retried with a refreshed sandbox endpoint/);
+    assert.doesNotMatch(error.message, /private|sensitive|router\.example|dev\/alice/);
+    return true;
+  });
+  assert.equal(requests, 3);
+});
+
+test("Actor PUT recovery confirms committed bytes and retries partial writes with the same payload", async (t) => {
+  const bytes = Buffer.from("测试\n\0payload");
+  for (const committed of [true, false]) {
+    let persisted = Buffer.alloc(0);
+    let puts = 0;
+    let reads = 0;
+    const fetch = t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
+      assert.equal(actorUrl(input, init).pathname, "/proxy/files");
+      if (init.method === "PUT") {
+        puts++;
+        const body = Buffer.from(init.body as Uint8Array);
+        assert.deepEqual(body, bytes);
+        persisted = puts === 1 && !committed ? body.subarray(0, 2) : body;
+        if (puts === 1) throw new TypeError("fetch failed");
+        return new Response(null, { status: 204 });
+      }
+      reads++;
+      return new Response(persisted);
+    });
+    const client = new SandboxFileClient(new SandboxEndpointSession(async () => endpoint));
+    await client.write("/workspace/file", bytes);
+    assert.deepEqual(persisted, bytes);
+    assert.equal(puts, committed ? 1 : 2);
+    assert.equal(reads, 1);
+    fetch.mock.restore();
+  }
+});
+
+test("Actor plan fallback preserves host validation and verifies the written bytes", async (t) => {
+  const path = endpoint.workspacePath + "/public_data/workflowPLAN.json";
+  const intended = '{"阶段":"训练完成"}';
+  let puts = 0;
+  let persisted = Buffer.from("{}");
+  let writes = 0;
+  let reads = 0;
+  t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
+    const url = actorUrl(input, init);
+    assert.equal(url.pathname, "/proxy/files");
+    assert.equal(url.searchParams.get("path"), path);
+    if (init.method === "PUT") {
+      puts++;
+      assert.equal(Buffer.from(init.body as Uint8Array).toString(), intended);
+      throw new TypeError("fetch failed");
+    }
+    return new Response(persisted);
+  });
+  const endpoints = new SandboxEndpointSession(async () => endpoint);
+  const files = new FallbackSandboxFileClient(new SandboxFileClient(endpoints), {
+    read: async (target) => { assert.equal(target, path); reads++; return persisted; },
+    access: async () => {},
+    write: async (target, content) => {
+      assert.equal(target, path);
+      writes++;
+      persisted = Buffer.from(content);
+    },
+  }, { endpoints });
+  const operations = createSandboxFileOperations(files, undefined, undefined, async (content) => {
+    if (content !== intended) throw new Error("plan rejected");
+  });
+  await assert.rejects(operations.write.writeFile(path, "{}"), /plan rejected/);
+  assert.equal(puts, 0);
+  assert.equal(writes, 0);
+  await operations.write.writeFile(path, intended);
+  assert.equal(puts, 3);
+  assert.equal(writes, 1);
+  assert.equal(reads, 1);
+  assert.equal(persisted.toString(), intended);
+});
+
+test("Actor file permission errors and cancellation do not retry or fall back", async (t) => {
+  for (const status of [401, 403, 404]) {
+    let requests = 0;
+    const fetch = t.mock.method(globalThis, "fetch", async () => {
+      requests++;
+      return new Response(null, { status });
+    });
+    const endpoints = new SandboxEndpointSession(async () => endpoint);
+    const unexpected = async (): Promise<never> => { throw new Error("unexpected terminal fallback"); };
+    const files = new FallbackSandboxFileClient(new SandboxFileClient(endpoints),
+      { read: unexpected, access: unexpected, write: unexpected }, { endpoints });
+    await assert.rejects(files.read("/workspace/file"), (error: unknown) =>
+      error instanceof SandboxFileError && error.status === status);
+    assert.equal(requests, 1);
+    fetch.mock.restore();
+  }
+  const controller = new AbortController();
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    requests++;
+    controller.abort();
+    throw new TypeError("fetch failed");
+  });
+  const endpoints = new SandboxEndpointSession(async () => endpoint);
+  const unexpected = async (): Promise<never> => { throw new Error("unexpected terminal fallback"); };
+  const files = new FallbackSandboxFileClient(new SandboxFileClient(endpoints),
+    { read: unexpected, access: unexpected, write: unexpected }, { endpoints });
+  await assert.rejects(files.write("/workspace/file", "content", controller.signal), /aborted/);
+  assert.equal(requests, 1);
 });
 
 test("an unavailable fixed Actor fails this call and resolves again on the next one", async () => {
