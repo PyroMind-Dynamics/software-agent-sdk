@@ -811,6 +811,153 @@ def test_primary_dataset_report_registers_files_despite_bad_auxiliary_values():
     assert exc.value.field == "files"
 
 
+@pytest.mark.parametrize("include_train_stats", [False, True])
+def test_dataset_reports_include_verified_outputs_for_new_and_saved_reports(
+    tmp_path, include_train_stats
+):
+    context = RequestContext(user_id="owner")
+    snapshots = FileArtifactSnapshots(tmp_path / "storage")
+    versions = Versions(SQLiteVersionStore(tmp_path / "versions.db"), snapshots)
+    root = snapshots.user_root(context)
+    (root / "run").mkdir(parents=True)
+    train = b'{"label":"pass"}\n{"label":"defect"}\n'
+    val = b'{"label":"fail"}\n'
+    (root / "run/train.jsonl").write_bytes(train)
+    (root / "run/val.jsonl").write_bytes(val)
+    (root / "run/other.jsonl").write_bytes(val)
+    (root / "run/reward.py").write_text("# reward\n")
+    body = {
+        "schema_version": 1,
+        "metrics": [{"label": "train_rows", "value": 2, "unit": "count"}],
+    }
+    if include_train_stats:
+        body["files"] = [
+            {"name": "Train", "path": "/workspace/run/train.jsonl", "sample_count": 2}
+        ]
+    (root / "run/report.json").write_text(json.dumps(body))
+    read_bounded = Mock(
+        side_effect=lambda path, limit: snapshots.path(path, context).read_bytes()
+    )
+    storage = cast(
+        EvaluationStorage,
+        SimpleNamespace(
+            read=lambda path: snapshots.path(path, context).read_bytes(),
+            read_bounded=read_bounded,
+            list=lambda path: {f.name for f in snapshots.path(path, context).iterdir()},
+        ),
+    )
+    project = ProjectView.model_validate(
+        {
+            "project_id": "project",
+            "conversation_id": "session",
+            "plan_sequence": 3,
+            "creation_command_id": "create",
+            "plan": {
+                "stages": [{"id": "data", "kind": "dataset", "name": "Dataset"}],
+                "tasks": [
+                    {
+                        "id": "build",
+                        "stage_id": "data",
+                        "name": "Prepare data",
+                        "outputs": [
+                            {"name": "train_sft", "kind": "dataset"},
+                            {"name": "val_sft", "kind": "dataset"},
+                            {"name": "reward", "kind": "code"},
+                            {"name": "stats", "kind": "report"},
+                        ],
+                    }
+                ],
+            },
+        }
+    )
+    row = {
+        "id": "build",
+        "stage_id": "data",
+        "business_status": "completed",
+        "verified_outputs": {
+            "train_sft": "/workspace/run/train.jsonl",
+            "val_sft": "/workspace/run/val.jsonl",
+            "reward": "/workspace/run/reward.py",
+            "stats": "/workspace/run/report.json",
+        },
+    }
+    (run,) = plan_executions(project, [row])
+    report = register_plan_delivery(
+        versions, storage, project.plan.tasks[0], run, row, "session", context
+    )
+    frozen = json.loads(snapshots.read_text(snapshot_result(report), context))
+    expected_paths = ["/workspace/run/train.jsonl", "/workspace/run/val.jsonl"]
+    assert [item["path"] for item in frozen["files"]] == expected_paths
+    assert [item["sample_count"] for item in frozen["files"]] == [2, 1]
+    assert [item["size_bytes"] for item in frozen["files"]] == [len(train), len(val)]
+    assert [item["distributions"] for item in frozen["files"]] == [
+        {"label": {"pass": 1, "defect": 1}},
+        {"label": {"fail": 1}},
+    ]
+    assert frozen["metrics"] == body["metrics"]
+
+    scope = versions.project("session", context)
+    assert scope is not None
+    other_attempt = versions.save(
+        scope,
+        "other-attempt",
+        SaveVersion(
+            kind="dataset",
+            logical_key="build/other",
+            source=SnapshotSource(storage_ref="/run/other.jsonl", reference_only=True),
+            summary={"plan_execution": [3, "project:build:2"]},
+        ),
+        context,
+    )
+    saved = versions.save(
+        scope,
+        "previous-delivery",
+        SaveVersion(
+            kind="report",
+            logical_key=report.logical_key,
+            source=SnapshotSource(
+                text=json.dumps({**body, "files": []}), filename="report.json"
+            ),
+            summary=report.manifest.summary,
+            parents=[
+                *report.manifest.parents,
+                VersionParent(version_id=other_attempt.id, relation="other"),
+            ],
+        ),
+        context,
+    )
+    snapshot = ConversationSnapshot.model_validate(
+        {
+            "conversation_id": "session",
+            "capabilities": {},
+            "project": project,
+            "experiment_executions": (with_plan_report(run, saved),),
+        }
+    )
+    read_bounded.reset_mock()
+    details = observation_report_details(
+        snapshot,
+        project.project_id,
+        "data",
+        None,
+        versions,
+        context,
+        read_dataset_file=read_bounded,
+    )
+    assert details.report_version_ids == (saved.id,)
+    assert [file.path for file in details.files] == expected_paths
+    assert [file.size_bytes for file in details.files] == [len(train), len(val)]
+    assert [file.sample_count for file in details.files] == [2, 1]
+    assert [file.distributions for file in details.files] == [
+        {"label": {"pass": 1, "defect": 1}},
+        {"label": {"fail": 1}},
+    ]
+    assert [call.args[0] for call in read_bounded.call_args_list] == [
+        "/run/train.jsonl",
+        "/run/val.jsonl",
+    ]
+
+
 def test_legacy_detection_preserves_summary_reports_and_skips_oversized_non_reports():
     def read(path):
         if path == "/run/config.json":

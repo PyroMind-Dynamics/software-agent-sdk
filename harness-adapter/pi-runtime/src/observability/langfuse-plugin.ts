@@ -14,6 +14,7 @@ import {
   type LangfuseGeneration,
   LangfuseOtelSpanAttributes,
   type LangfuseTool,
+  getLangfuseTracerProvider,
   setLangfuseTracerProvider,
   startObservation,
 } from "@langfuse/tracing";
@@ -413,6 +414,7 @@ export function createRuntime(
   config: LangfuseConfig,
   resolveTraceAttributes: () => TraceAttributes,
   recorder?: ObservationRecorder,
+  installAsDefault = true,
 ): Runtime {
   const redactSecrets = createSecretRedactor(config.publicKey, config.secretKey);
   const processor = new LangfuseSpanProcessor({
@@ -437,7 +439,7 @@ export function createRuntime(
     sampler: new AlwaysOnSampler(),
     spanLimits: { attributeValueLengthLimit: Infinity, attributeCountLimit: Infinity },
   });
-  setLangfuseTracerProvider(provider);
+  if (installAsDefault) setLangfuseTracerProvider(provider);
   return { processor, provider, shutdown: false };
 }
 
@@ -471,9 +473,12 @@ const debug = (...args: unknown[]) => {
   if (DEBUG) console.error("[pi-langfuse]", ...args);
 };
 
-export default function (pi: ExtensionAPI, recorder?: ObservationRecorder) {
+export default function (
+  pi: ExtensionAPI, recorder?: ObservationRecorder, subagent?: { role: string; conversationId: string },
+) {
   debug("factory start");
   const config = loadConfig();
+  const userName = process.env.PYROMIND_OBSERVABILITY_USER_NAME?.trim();
   if (!config) {
     pi.on("session_start", (_event, ctx) => {
       if (ctx.hasUI) {
@@ -501,8 +506,21 @@ export default function (pi: ExtensionAPI, recorder?: ObservationRecorder) {
   };
 
   const ensureRuntime = (): Runtime => {
-    if (!runtime || runtime.shutdown) runtime = createRuntime(config, () => traceAttributes, recorder);
+    if (!runtime || runtime.shutdown) runtime = createRuntime(config, () => traceAttributes, recorder, !subagent);
     return runtime;
+  };
+
+  // Native children can share the parent's Node process. Scope their tracer
+  // to the synchronous span creation so concurrent sessions keep their exporter.
+  const observe = <T>(start: () => T): T => {
+    if (!subagent) return start();
+    const previous = getLangfuseTracerProvider();
+    setLangfuseTracerProvider(ensureRuntime().provider);
+    try {
+      return start();
+    } finally {
+      setLangfuseTracerProvider(previous);
+    }
   };
 
   const resolveTurnNumber = (ctx: ExtensionContext, promptText: string): number => {
@@ -547,6 +565,7 @@ export default function (pi: ExtensionAPI, recorder?: ObservationRecorder) {
   // The turn root is the parent for subagents. pi runs tool calls in parallel,
   // so one global variable cannot point to one of many tool spans.
   const publishParentContext = (root: LangfuseSpan, sessionId: string) => {
+    if (subagent) return;
     const ctx = root.otelSpan.spanContext();
     // Do not publish a root that the sampler dropped. Child spans would point
     // to a trace with no exported root.
@@ -560,6 +579,7 @@ export default function (pi: ExtensionAPI, recorder?: ObservationRecorder) {
   // A child must not attach to a turn that has ended. The inherited values
   // stay valid, so put them back instead of a plain delete.
   const withdrawParentContext = () => {
+    if (subagent) return;
     for (const [key, value] of Object.entries(inheritedParentEnv)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -653,20 +673,20 @@ export default function (pi: ExtensionAPI, recorder?: ObservationRecorder) {
     const { text: promptText, meta: userMeta } = truncateText(prompt);
     const userText = [promptText, ...promptImages.map(describeImage)].filter(Boolean).join("\n");
     lastPromptText = userText;
-    const isSubagent = Boolean(inheritedParent);
+    const isSubagent = Boolean(inheritedParent || subagent);
+    const traceSessionId = inheritedParent?.sessionId
+      ?? (recorder?.parentContext ? recorder.conversationId : subagent?.conversationId ?? sessionId);
     traceAttributes = {
-      ...(isSubagent ? {} : { [LangfuseOtelSpanAttributes.TRACE_NAME]: TRACE_NAME }),
-      ...(isSubagent ? {} : {
+      ...(inheritedParent ? {} : { [LangfuseOtelSpanAttributes.TRACE_NAME]: isSubagent ? SUBAGENT_ROOT_OBSERVATION_NAME : TRACE_NAME }),
+      ...(inheritedParent ? {} : {
         [LangfuseOtelSpanAttributes.TRACE_INPUT]: JSON.stringify({ role: event.messageType, content: userText }),
       }),
-      [LangfuseOtelSpanAttributes.TRACE_SESSION_ID]: isSubagent
-        ? (inheritedParent!.sessionId ?? sessionId)
-        : recorder?.parentContext ? recorder.conversationId : sessionId,
+      [LangfuseOtelSpanAttributes.TRACE_SESSION_ID]: traceSessionId,
       [LangfuseOtelSpanAttributes.TRACE_TAGS]: [...BASE_TAGS, ...(observationRunKind() === "scripted_test" ? ["scripted-test"] : [])],
       ...(config.userId ? { [LangfuseOtelSpanAttributes.TRACE_USER_ID]: config.userId } : {}),
     };
 
-    const root = startObservation(
+    const root = observe(() => startObservation(
       isSubagent ? SUBAGENT_ROOT_OBSERVATION_NAME : ROOT_OBSERVATION_NAME,
       {
         input: { role: event.messageType, content: userText },
@@ -680,13 +700,15 @@ export default function (pi: ExtensionAPI, recorder?: ObservationRecorder) {
           user_text_meta: userMeta,
           ...(gitBranch ? { git_branch: gitBranch } : {}),
           ...(ctx.model ? { model: ctx.model.id, provider: ctx.model.provider } : {}),
-          ...(isSubagent
-            ? { pi_subagent: true, subagent_depth: inheritedParent!.depth, parent_session_id: inheritedParent!.sessionId }
+          ...(subagent ? { subagent_role: subagent.role, conversation_id: subagent.conversationId, pi_subagent: true } : {}),
+          ...(subagent && userName ? { user_name: userName } : {}),
+          ...(inheritedParent
+            ? { pi_subagent: true, subagent_depth: inheritedParent.depth, parent_session_id: inheritedParent.sessionId }
             : {}),
         },
       },
       { asType: "agent", ...((recorder?.parentContext ?? inheritedParent?.spanContext) ? { parentSpanContext: recorder?.parentContext ?? inheritedParent?.spanContext } : {}) },
-    );
+    ));
 
     recorder?.attach(root);
     state = {
@@ -699,11 +721,11 @@ export default function (pi: ExtensionAPI, recorder?: ObservationRecorder) {
       userText,
       turnImages: [...promptImages],
     };
-    publishParentContext(root, sessionId);
+    publishParentContext(root, traceSessionId);
     debug("root created, turn", turnNumber);
   });
 
-  pi.on("before_provider_request", (_event, ctx) => {
+  const startGeneration = (ctx: ExtensionContext, startTime?: Date) => {
     if (!state) return;
     // A new provider request while one is open means the previous HTTP
     // attempt was retried/superseded — close it instead of leaking it.
@@ -720,7 +742,8 @@ export default function (pi: ExtensionAPI, recorder?: ObservationRecorder) {
           ? { role: "tool", tool_results: state.pendingToolResults }
           : undefined;
 
-    const obs = state.root.startObservation(
+    const parent = state.root.otelSpan.spanContext();
+    const obs = observe(() => startObservation(
       GENERATION_PREFIX,
       {
         input: generationInput,
@@ -730,10 +753,19 @@ export default function (pi: ExtensionAPI, recorder?: ObservationRecorder) {
           ...(ctx.model ? { provider: ctx.model.provider } : {}),
         },
       },
-      { asType: "generation" },
-    );
+      { asType: "generation", startTime, parentSpanContext: parent },
+    ));
     state.openGeneration = { obs, index, sawFirstToken: false, finished: false };
     if (recorder) recorder.generation = obs;
+  };
+
+  pi.on("before_provider_request", (_event, ctx) => startGeneration(ctx));
+  pi.on("message_start", (event, ctx) => {
+    // Host-mediated child providers stream the response over IPC and do not
+    // invoke the local provider-payload hook.
+    if (subagent && state && !state.openGeneration && event.message.role === "assistant") {
+      startGeneration(ctx, new Date(event.message.timestamp));
+    }
   });
 
   pi.on("message_update", (event) => {
@@ -826,7 +858,8 @@ export default function (pi: ExtensionAPI, recorder?: ObservationRecorder) {
       input = t.text;
       argsMeta = t.meta;
     }
-    const obs = state.root.startObservation(
+    const root = state.root;
+    const obs = observe(() => root.startObservation(
       `${TOOL_PREFIX} ${event.toolName}${typeof redactedArgs.path === "string" ? ` ${basename(redactedArgs.path).slice(0, 100)}` : ""}`,
       {
         input,
@@ -837,7 +870,7 @@ export default function (pi: ExtensionAPI, recorder?: ObservationRecorder) {
         },
       },
       { asType: "tool" },
-    );
+    ));
     state.openTools.set(event.toolCallId, { obs, name: event.toolName, startedAt: new Date() });
     recorder?.toolStarted(event.toolCallId, obs);
   });
@@ -858,12 +891,13 @@ export default function (pi: ExtensionAPI, recorder?: ObservationRecorder) {
     if (event.isError) state.sawError = true;
     state.turnImages.push(...images);
 
-    if (result?.usage) {
-      const usageObs = startObservation(
+    const usage = result?.usage;
+    if (usage) {
+      const usageObs = observe(() => startObservation(
         TOOL_USAGE_OBSERVATION_NAME,
         {
-          usageDetails: buildUsageDetails(result.usage),
-          costDetails: buildCostDetails(result.usage),
+          usageDetails: buildUsageDetails(usage),
+          costDetails: buildCostDetails(usage),
           // Best effort: pi does not record which model the tool used
           // internally. The session model keeps the no-cost fallback priceable;
           // the flag below marks the attribution as approximate.
@@ -873,7 +907,7 @@ export default function (pi: ExtensionAPI, recorder?: ObservationRecorder) {
             tool_name: open.name,
             source: "tool_result_usage",
             model_is_session_model: true,
-            ...(result.usage.cacheWrite1h ? { cache_write_1h_tokens: result.usage.cacheWrite1h } : {}),
+            ...(usage.cacheWrite1h ? { cache_write_1h_tokens: usage.cacheWrite1h } : {}),
           },
         },
         {
@@ -881,9 +915,9 @@ export default function (pi: ExtensionAPI, recorder?: ObservationRecorder) {
           parentSpanContext: open.obs.otelSpan.spanContext(),
           startTime: open.startedAt,
         },
-      );
+      ));
       usageObs.end();
-      debug("tool result usage traced", open.name, result.usage.input, result.usage.output);
+      debug("tool result usage traced", open.name, usage.input, usage.output);
     }
 
     open.obs.update({
@@ -917,11 +951,12 @@ export default function (pi: ExtensionAPI, recorder?: ObservationRecorder) {
     startedAt?: Date,
   ): void => {
     if (state) {
-      const obs = startObservation(name, attributes, {
+      const parent = state.root.otelSpan.spanContext();
+      const obs = observe(() => startObservation(name, attributes, {
         asType: "generation",
-        parentSpanContext: state.root.otelSpan.spanContext(),
+        parentSpanContext: parent,
         ...(startedAt ? { startTime: startedAt } : {}),
-      });
+      }));
       obs.end();
       return;
     }
@@ -935,7 +970,7 @@ export default function (pi: ExtensionAPI, recorder?: ObservationRecorder) {
       [LangfuseOtelSpanAttributes.TRACE_TAGS]: BASE_TAGS,
       ...(config.userId ? { [LangfuseOtelSpanAttributes.TRACE_USER_ID]: config.userId } : {}),
     };
-    const obs = startObservation(
+    const obs = observe(() => startObservation(
       name,
       {
         ...attributes,
@@ -952,7 +987,7 @@ export default function (pi: ExtensionAPI, recorder?: ObservationRecorder) {
         ...(startedAt ? { startTime: startedAt } : {}),
         ...(inheritedParent ? { parentSpanContext: inheritedParent.spanContext } : {}),
       },
-    );
+    ));
     obs.end();
     void flush();
   }

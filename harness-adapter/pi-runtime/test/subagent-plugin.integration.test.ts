@@ -14,10 +14,19 @@ test("real plugin bridges tools and model, resumes persisted history, and owns b
   await mkdir(join(root, "skills"));
   await writeFile(join(root, "public_data", "evidence.txt"), "CHILD_EVIDENCE_937\n");
   const requests: any[] = [];
+  const exportedSpans: any[] = [];
   let stalled = 0;
   let finishGuidance: (() => void) | undefined;
   const server = createServer(async (req, res) => {
     let body = ""; for await (const chunk of req) body += chunk;
+    if (req.url === "/api/public/otel/v1/traces") {
+      const batch = JSON.parse(body);
+      for (const resource of batch.resourceSpans) {
+        for (const scope of resource.scopeSpans) exportedSpans.push(...scope.spans);
+      }
+      res.writeHead(200, { "content-type": "application/json" }).end("{}");
+      return;
+    }
     const request = JSON.parse(body); requests.push(request);
     const isParent = request.tools?.some((tool: any) => tool.function.name === "subagent");
     const last = request.messages.at(-1);
@@ -43,13 +52,20 @@ test("real plugin bridges tools and model, resumes persisted history, and owns b
     res.end("data: [DONE]\n\n");
   });
   await new Promise<void>((resolve) => server.listen(0,"127.0.0.1",resolve));
-  t.after(() => server.close());
   const port = (server.address() as any).port;
+  const tracingEnv = { LANGFUSE_PUBLIC_KEY: "pk-lf-native-test", LANGFUSE_SECRET_KEY: "sk-lf-native-test",
+    LANGFUSE_BASE_URL: `http://127.0.0.1:${port}`, LANGFUSE_TRACING_ENABLED: "true" };
+  for (const [key, value] of Object.entries(tracingEnv)) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
   const events: any[] = [];
   const peer = { emit: (event: any) => events.push(event), request: async () => ({allow:true}) } as unknown as JsonlRpcPeer;
   const config = {session_id:"plugin-integration",workspace_root:root,terminal_backend:"os-sandbox",session_path:join(root,"pi","session.jsonl"),system_prompt:"Parent only",skills_directory:join(root,"skills"),skill_roots:[],model:{provider:"openai",id:"custom-chat-model",api_key:"PRIVATE_TEST_CREDENTIAL_824",base_url:`http://127.0.0.1:${port}/v1`},tools:[]};
   let {session, subagents} = await createPiSession(config,peer);
   t.after(async () => { await subagents.stopAll(); await session.abort(); await session.waitForIdle(); await session.extensionRunner.emit({type:"session_shutdown",reason:"quit"});session.dispose();await subagents.close(); });
+  t.after(() => server.close());
   await subagents.attach(session);
   const launchId = 'test-launch-receipt';
   subagents.observeCall(launchId, { agent: 'search', task: 'Not started', async: true });
@@ -80,6 +96,15 @@ test("real plugin bridges tools and model, resumes persisted history, and owns b
   assert.match(description, /action:"resume"/);
   assert.doesNotMatch(description, /guide tool-reference|guide workflows|fields not in this schema go in options/);
   await session.prompt("LAUNCH_WITH_MESSAGE");
+  const parentSpan = exportedSpans.find(span => span.name === "Conversational Turn" &&
+    JSON.stringify(span.attributes).includes("LAUNCH_WITH_MESSAGE"));
+  assert.ok(parentSpan, "parent turn was exported");
+  const childSpan = exportedSpans.find(span => span.name === "Subagent Turn" && span.parentSpanId === parentSpan.spanId);
+  assert.ok(childSpan, "native child belongs to the launching turn");
+  assert.equal(childSpan.traceId, parentSpan.traceId);
+  const childNames = exportedSpans.filter(span => span.parentSpanId === childSpan.spanId).map(span => span.name);
+  assert.ok(childNames.includes("LLM Call"));
+  assert.ok(childNames.includes("Tool: read evidence.txt"));
   const launch = session.messages.find(m => m.role === "toolResult" && m.toolCallId === "launch-with-message");
   assert.ok(launch?.role === "toolResult" && !launch.isError, JSON.stringify(launch));
   assert.match(JSON.stringify(launch.content), /CHILD_EVIDENCE_937/);

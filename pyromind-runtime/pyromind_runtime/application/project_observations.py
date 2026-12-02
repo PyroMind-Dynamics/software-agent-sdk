@@ -2,7 +2,8 @@
 
 import hashlib
 import json
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import PurePosixPath
 
@@ -30,6 +31,8 @@ from pyromind_runtime.domain.observations import (
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, TimelineOperation
 from pyromind_runtime.domain.stage_analysis import ReportIssue, StageAnalysisMetric
 from pyromind_runtime.domain.storage_paths import (
+    StoragePathError,
+    from_storage_api_path,
     normalize_workspace_path,
     to_storage_api_path,
 )
@@ -44,6 +47,8 @@ TRAINING_METRICS = tuple(
     MetricConfig(key=key, title=key, axis="training_step", axis_key="step")
     for key in ("loss", "eval_loss", "learning_rate", "reward")
 )
+DATASET_STATISTICS_MAX_BYTES = 8 * 1024 * 1024
+DATASET_STATISTICS_MAX_FILES = 4
 
 
 def _baseline_task_ids(snapshot: ConversationSnapshot, stage_id: str) -> set[str]:
@@ -539,6 +544,7 @@ def observation_report_details(
     *,
     report_version_id: str | None = None,
     load_dataset_source: Callable[[str], bytes] | None = None,
+    read_dataset_file: Callable[[str, int], bytes | None] | None = None,
 ) -> ObservationReportDetails:
     overview = project_observations(snapshot, project_id)
     node = next((item for item in overview.nodes if item.id == node_id), None)
@@ -609,6 +615,7 @@ def observation_report_details(
     metrics: list[StageAnalysisMetric] = []
     summaries: list[str] = []
     files: dict[str, ObservationDatasetFile] = {}
+    verified_dataset_paths: set[str] = set()
     checks: dict[str, bool] = {}
     issues: list[ReportIssue] = []
     read_errors: list[Exception] = []
@@ -732,6 +739,12 @@ def observation_report_details(
                                 )
                         except (OSError, ValueError, LookupError, RuntimeError):
                             pass
+                if source_run is not None:
+                    dataset_outputs = _registered_dataset_outputs(
+                        versions, artifact, source_run, producers
+                    )
+                    listed = with_dataset_output_files(listed, dataset_outputs)
+                    verified_dataset_paths.update(dataset_outputs.values())
                 files.update((file.path, file) for file in listed)
                 if report_checks:
                     checks.update(report_checks)
@@ -760,7 +773,11 @@ def observation_report_details(
         if issues:
             raise ValueError("Selected observation report is invalid")
         raise FileNotFoundError("Observation stage report is unavailable")
-    file_entries = tuple(files.values())[:32]
+    file_entries = tuple(
+        fill_dataset_file_statistics(
+            list(files.values())[:32], verified_dataset_paths, read_dataset_file
+        )
+    )
     missing_sizes = {
         to_storage_api_path(file.path)
         for file in file_entries
@@ -826,6 +843,121 @@ def baseline_evaluation_metrics(body: object) -> list[StageAnalysisMetric]:
         for key in ("precision", "recall")
     )
     return report_metrics({"metrics": results})
+
+
+def _registered_dataset_outputs(
+    versions: Versions,
+    report: ArtifactVersion,
+    run: ExperimentExecutionView,
+    producers: Mapping[str, str | None],
+) -> dict[str, str]:
+    outputs = {}
+    for parent in report.manifest.parents:
+        try:
+            source = versions.store.get_version(report.project_id, parent.version_id)
+        except (ValueError, LookupError):
+            continue
+        if (
+            source.kind == "dataset"
+            and source.state in {"ready", "reference_only"}
+            and (path := source.manifest.source.storage_ref)
+            and artifact_belongs_to_execution(source, run, producers)
+        ):
+            try:
+                outputs[parent.relation] = to_storage_api_path(path)
+            except StoragePathError:
+                continue
+    return outputs
+
+
+def with_dataset_output_files(
+    files: list[ObservationDatasetFile], outputs: Mapping[str, str]
+) -> list[ObservationDatasetFile]:
+    by_path = {file.path: file for file in files}
+    for name, reference in outputs.items():
+        try:
+            path = from_storage_api_path(reference)
+        except StoragePathError:
+            continue
+        if path not in by_path:
+            by_path[path] = ObservationDatasetFile(name=name[:128], path=path)
+    return list(by_path.values())[:32]
+
+
+def _jsonl_file_counts(content: bytes) -> tuple[int | None, dict[str, int]]:
+    count = 0
+    labels: Counter[str] = Counter()
+    try:
+        for line in content.splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                return None, {}
+            count += 1
+            label = row.get("label")
+            if type(label) is int:
+                label = str(label)
+            if isinstance(label, str) and 0 < len(label.strip()) <= 128:
+                label = label.strip()
+                if label in labels or len(labels) < 128:
+                    labels[label] += 1
+    except (ValueError, RecursionError):
+        return None, {}
+    return count, dict(labels) if sum(labels.values()) == count else {}
+
+
+def fill_dataset_file_statistics(
+    files: list[ObservationDatasetFile],
+    verified_paths: set[str],
+    read: Callable[[str, int], bytes | None] | None,
+) -> list[ObservationDatasetFile]:
+    if read is None or not verified_paths:
+        return files
+    verified = {to_storage_api_path(path) for path in verified_paths}
+    remaining = DATASET_STATISTICS_MAX_FILES
+    result = list(files)
+    for index, file in enumerate(files):
+        path = to_storage_api_path(file.path)
+        if (
+            path not in verified
+            or not path.lower().endswith(".jsonl")
+            or (file.size_bytes or 0) > DATASET_STATISTICS_MAX_BYTES
+            or (
+                file.size_bytes is not None
+                and file.sample_count is not None
+                and file.distributions.get("label")
+            )
+        ):
+            continue
+        if not remaining:
+            break
+        remaining -= 1
+        try:
+            content = read(path, DATASET_STATISTICS_MAX_BYTES)
+        except (OSError, ValueError, LookupError, EvaluationStorageUnavailableError):
+            continue
+        if content is None or len(content) > DATASET_STATISTICS_MAX_BYTES:
+            continue
+        if file.size_bytes is not None and file.size_bytes != len(content):
+            continue
+        count, labels = _jsonl_file_counts(content)
+        if count is not None and file.sample_count is not None:
+            if file.sample_count != count:
+                continue
+        distributions = dict(file.distributions)
+        if labels and not distributions.get("label"):
+            distributions["label"] = labels
+        result[index] = file.model_copy(
+            update={
+                "size_bytes": len(content),
+                "sample_count": file.sample_count
+                if file.sample_count is not None
+                else count,
+                "distributions": distributions,
+            }
+        )
+    return result
 
 
 def restore_dataset_file_statistics(

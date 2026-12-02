@@ -11,7 +11,11 @@ from pyromind_agent_server.external_task_registry import WorkflowExternalTaskReg
 from pyromind_common.platform.workflows import submit_workflow
 from pyromind_runtime.application import conversation_runtime
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
-from pyromind_runtime.application.plan_execution import PLAN_PATH, plan_executions
+from pyromind_runtime.application.plan_execution import (
+    PLAN_PATH,
+    independent_plan_steps,
+    plan_executions,
+)
 from pyromind_runtime.application.preparation import Preparations
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.events import ProductEvent
@@ -552,6 +556,130 @@ async def test_train_callback_dispatches_eval_with_verified_output_before_report
     assert [job["task_id"] for job in store.load_snapshot().experiment_queue or ()] == [
         f"project-continue:{project.project_id}:eval"
     ]
+
+
+async def test_verified_preparation_baseline_is_imported_without_blocking_train(
+    sdk_project_runtime, monkeypatch
+):
+    runtime, context, active_project = sdk_project_runtime
+    project = ProjectView.model_validate(
+        {
+            **active_project.model_dump(),
+            "baseline": {
+                "run_id": "preparation-run",
+                "task_id": "1578",
+                "cluster": active_project.cluster,
+                "output_dir": "/agent-runs/conversation/baseline/preparation-run",
+                "status": "completed",
+                "predictions_sha256": "a" * 64,
+                "request": {
+                    "source_path": "/source.jsonl",
+                    "dataset_path": "/sample.jsonl",
+                    "dataset_sha256": "b" * 64,
+                    "model_path": "/models/base",
+                    "task_prompt": "Evaluate the baseline",
+                    "dataset_mapping": {},
+                },
+            },
+            "plan": {
+                "stages": [
+                    {"id": "init", "kind": "init", "name": "Init"},
+                    {"id": "data", "kind": "dataset", "name": "Dataset"},
+                    {"id": "train", "kind": "train", "name": "Train"},
+                ],
+                "stage_executions": {"init": ["1578"]},
+                "tasks": [
+                    {
+                        "id": "baseline_bench",
+                        "stage_id": "init",
+                        "kind": "bench",
+                        "name": "Baseline",
+                        "outputs": [
+                            {"name": "predictions", "kind": "trajectory"},
+                            {"name": "baseline_report", "kind": "report"},
+                        ],
+                    },
+                    {
+                        "id": "build_data",
+                        "stage_id": "data",
+                        "name": "Build data",
+                        "outputs": [{"name": "samples", "kind": "dataset"}],
+                    },
+                    {
+                        "id": "train_model",
+                        "stage_id": "train",
+                        "name": "Train",
+                        "inputs": [
+                            {
+                                "name": "samples",
+                                "task_id": "build_data",
+                                "output_name": "samples",
+                            }
+                        ],
+                    },
+                ],
+            },
+        }
+    )
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    store = runtime._store(project.conversation_id)
+    (data,) = plan_executions(
+        project,
+        [{"id": "build_data", "stage_id": "data", "business_status": "completed"}],
+    )
+    runtime._record_execution(
+        store,
+        data.model_copy(
+            update={"execution_outputs": {"samples": "/workspace/prepared.jsonl"}}
+        ),
+    )
+    start = store.load_snapshot()
+    assert [run.task_id for run in start.experiment_executions or ()] == ["build_data"]
+    rows = [
+        {
+            "id": "train_model",
+            "business_status": "ready_blocked",
+            "blocked_by": ["baseline_bench"],
+        }
+    ]
+    steps = list(independent_plan_steps(project, start, rows))
+    assert [(task.id, inputs) for task, inputs, _ in steps] == [
+        ("train_model", {"samples": "/workspace/prepared.jsonl"})
+    ]
+    environment = await runtime.platform_sdk_context(project.conversation_id, context)
+    contexts = {
+        row["task_id"]: row
+        for row in json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])
+    }
+    train = contexts["train_model"]
+    assert train["out_ids"]["workflow_run"] and "blocked_by" not in train
+    assert contexts["baseline_bench"]["out_ids"] == {}
+    assert (
+        await runtime.bind_plan_submission(
+            project.conversation_id, "baseline_bench", 1, context
+        )
+        == "1578"
+    )
+
+    saved = runtime._sync_preparation_baseline_execution(store, start, project)
+    result = runtime._sync_preparation_baseline_execution(store, saved, project)
+    assert result.through_seq == saved.through_seq
+    baseline = next(
+        run
+        for run in result.experiment_executions or ()
+        if run.task_id == "baseline_bench"
+    )
+    root = "/agent-runs/conversation/baseline/preparation-run"
+    assert (baseline.state, baseline.platform_task_id, baseline.preparation_run_id) == (
+        "succeeded",
+        "1578",
+        "preparation-run",
+    )
+    assert baseline.execution_outputs == {
+        "predictions": f"/workspace{root}/predictions.jsonl"
+    }
+    assert baseline.report_uri == f"{root}/report.json"
+    assert baseline.registered_report_ids == ()
 
 
 async def test_sdk_context_is_stable_without_a_submission_ledger_and_survives_restart(

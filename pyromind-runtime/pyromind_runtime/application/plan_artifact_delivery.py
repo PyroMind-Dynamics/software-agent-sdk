@@ -12,6 +12,8 @@ from pyromind_runtime.application.project_observations import (
     baseline_evaluation_metrics,
     dataset_report_checks,
     dataset_report_files,
+    fill_dataset_file_statistics,
+    with_dataset_output_files,
 )
 from pyromind_runtime.application.stage_analysis import (
     artifact_belongs_to_execution,
@@ -41,6 +43,7 @@ from pyromind_runtime.domain.versions import (
     fingerprint,
 )
 from pyromind_runtime.ports.storage import (
+    BoundedStorageReader,
     EvaluationStorage,
     EvaluationStorageTooLargeError,
 )
@@ -315,10 +318,8 @@ def validate_plan_report(
             draft_report is not None and report_output and name == report_output.name
         )
     }
-    if stage == "dataset":
-        check_paths.update(
-            to_storage_api_path(file.path) for file in dataset_report_files(document)
-        )
+    dataset_files = dataset_report_files(document) if stage == "dataset" else []
+    check_paths.update(to_storage_api_path(file.path) for file in dataset_files)
     if any(
         is_superseded_output(path, failed_output_dirs)
         for path in check_paths.union(paths.values())
@@ -330,6 +331,17 @@ def validate_plan_report(
             directories[parent] = storage.list(parent)
         if PurePosixPath(path).name not in directories[parent]:
             raise InvalidPlanDelivery("missing_output", path[:240])
+    if stage == "dataset":
+        dataset_outputs = {
+            name: path for name, path in paths.items() if kinds.get(name) == "dataset"
+        }
+        if dataset_outputs:
+            dataset_files = with_dataset_output_files(dataset_files, dataset_outputs)
+            if draft_report is None and isinstance(storage, BoundedStorageReader):
+                dataset_files = fill_dataset_file_statistics(
+                    dataset_files, set(dataset_outputs.values()), storage.read_bounded
+                )
+            document["files"] = [file.model_dump(mode="json") for file in dataset_files]
     return document
 
 

@@ -84,6 +84,7 @@ from pyromind_runtime.application.plan_execution import (
     completed_callback_task,
     completed_plan_write,
     delivery_rows,
+    has_plan_report,
     independent_plan_steps,
     model_evaluation_retry,
     next_approved_task,
@@ -92,6 +93,7 @@ from pyromind_runtime.application.plan_execution import (
     plan_executions,
     platform_output_directories,
     platform_results_ready,
+    preparation_baseline_execution,
     read_plan_tasks,
     recover_plan_delivery_rows,
     resolve_plan_output_paths,
@@ -346,6 +348,7 @@ from pyromind_runtime.ports.observability import ExecutionObserver
 from pyromind_runtime.ports.preparation import PreparationStore, ResourceMediaReader
 from pyromind_runtime.ports.project_flywheel import ProjectFlywheel
 from pyromind_runtime.ports.storage import (
+    BoundedStorageReader,
     DatasetReplayReader,
     EvaluationStorage,
     EvaluationStorageMissingError,
@@ -2108,6 +2111,7 @@ class ConversationRuntime:
         }
         retries = None
         blockers = []
+        baseline = preparation_baseline_execution(project)
         for task in project.plan.tasks:
             inputs = {
                 i.output_name
@@ -2115,8 +2119,10 @@ class ConversationRuntime:
                 if i.task_id == task.id and i.output_name
             }
             run = self._plan_attempt(snapshot, project, task.id)
+            if run is None and baseline and baseline.task_id == task.id:
+                run = baseline
             if task.report_output and task.report_output.name in inputs:
-                if not run or not run.registered_report_ids:
+                if not run or not has_plan_report(run, task.report_output.name):
                     blockers.append(task.id)
                     continue
                 inputs.remove(task.report_output.name)
@@ -2491,6 +2497,7 @@ class ConversationRuntime:
         executions: list[JsonObject] = []
         if project is not None:
             stages = {stage.id: stage for stage in project.plan.stages}
+            baseline = preparation_baseline_execution(project)
             pending = [
                 task
                 for task in snapshot.external_tasks
@@ -2501,6 +2508,8 @@ class ConversationRuntime:
                 if not stage.enabled or stage.placeholder:
                     continue
                 current = self._plan_attempt(snapshot, project, task.id)
+                if current is None and baseline and baseline.task_id == task.id:
+                    current = baseline
                 execution = ProjectTaskReference(
                     project_id=project.project_id,
                     task_id=task.id,
@@ -2530,7 +2539,11 @@ class ConversationRuntime:
                     store, snapshot, project, task
                 )
                 contexts: JsonObject = {}
-                if not blocked_by and not waiting_for:
+                if (
+                    not blocked_by
+                    and not waiting_for
+                    and not (current and current.preparation_run_id)
+                ):
                     contexts.update(out_ids(execution))
                 entry: JsonObject = {
                     "project_id": execution.project_id,
@@ -2654,6 +2667,17 @@ class ConversationRuntime:
             raise ValueError("cannot submit work for a disabled stage")
         store = self._store(scope)
         if platform_task_id is None and not failed:
+            current = self._plan_attempt(store.load_snapshot(), project, task.id)
+            if current is None:
+                baseline = preparation_baseline_execution(project)
+                if baseline and baseline.task_id == task.id:
+                    current = baseline
+            if (
+                current
+                and current.preparation_run_id
+                and current.plan_attempt == attempt
+            ):
+                return current.platform_task_id
             model_eval = task.id in model_evaluation_tasks(
                 project, store.preparation_policy()
             )
@@ -2788,16 +2812,22 @@ class ConversationRuntime:
             )
         if run == previous:
             return
-        event, _ = store.append(
-            ProductEvent(
-                conversation_id=snapshot.conversation_id,
-                type="experiment_execution.changed",
-                payload={
-                    "execution": run.model_dump(mode="json"),
-                    **({"binding_only": True} if binding_only else {}),
-                },
-            )
+        event = ProductEvent(
+            conversation_id=snapshot.conversation_id,
+            type="experiment_execution.changed",
+            payload={
+                "execution": run.model_dump(mode="json"),
+                **({"binding_only": True} if binding_only else {}),
+            },
         )
+        if run.preparation_run_id and previous is None:
+            identity = fingerprint([run.run_id, run.plan_sequence])
+            event = event.model_copy(
+                update={"event_id": f"preparation-baseline:{identity}"}
+            )
+        event, _ = store.append(event)
+        if event.seq <= snapshot.through_seq:
+            return
         self._publish(event)
 
         if self._development_lineage is not None:
@@ -2807,6 +2837,18 @@ class ConversationRuntime:
                 )
             except Exception as exc:
                 logger.warning("Stage archive pending (%s)", type(exc).__name__)
+
+    def _sync_preparation_baseline_execution(
+        self,
+        store: FileProductStore,
+        snapshot: ConversationSnapshot,
+        project: ProjectView,
+    ) -> ConversationSnapshot:
+        baseline = preparation_baseline_execution(project)
+        if baseline is None or self._plan_attempt(snapshot, project, baseline.task_id):
+            return snapshot
+        self._record_execution(store, baseline)
+        return store.load_snapshot()
 
     async def _capture_plan_progress(
         self,
@@ -2824,7 +2866,9 @@ class ConversationRuntime:
                 project = await self.get_project(scope, active.context)
                 if project is None:
                     return []
-                snapshot = store.load_snapshot()
+                snapshot = self._sync_preparation_baseline_execution(
+                    store, store.load_snapshot(), project
+                )
                 try:
                     text = await active.adapter.read_workspace_text(
                         active.handle, PLAN_PATH, active.context, max_bytes=1024 * 1024
@@ -2960,6 +3004,8 @@ class ConversationRuntime:
                     is not None,
                 ):
                     previous = previous_runs.get(run.run_id)
+                    if previous and previous.preparation_run_id:
+                        continue
                     if (
                         run.state == "queued"
                         and (run.plan_attempt or 1) > 1
@@ -3328,6 +3374,7 @@ class ConversationRuntime:
                 run.project_id == project.project_id
                 and run.plan_sequence == project.plan_sequence
                 and run.role_id == "main"
+                and not run.preparation_run_id
                 and run.stage_id in stages
                 and run.state == "succeeded"
                 and run.report_state == "not_started"
@@ -5085,6 +5132,13 @@ class ConversationRuntime:
                 return []
 
         factory = self._observation_storage_factory
+
+        def read_dataset_file(path: str, limit: int) -> bytes | None:
+            storage = factory(context) if factory else None
+            if isinstance(storage, BoundedStorageReader):
+                return storage.read_bounded(path, limit)
+            return None
+
         return await asyncio.to_thread(
             observation_report_details,
             snapshot,
@@ -5098,6 +5152,7 @@ class ConversationRuntime:
             load_dataset_source=(lambda path: factory(context).read(path))
             if factory
             else None,
+            read_dataset_file=read_dataset_file,
         )
 
     async def get_project_training_series(
@@ -6860,6 +6915,10 @@ class ConversationRuntime:
             self._plan_io(self._preparations.store.project, owner),
             self._plan_io(self._preparations.store.identity, owner),
         )
+        if project is not None and not policy.allowed_roles:
+            snapshot = self._sync_preparation_baseline_execution(
+                store, snapshot, project
+            )
         return snapshot.model_copy(
             update={
                 "project_identity": identity,
@@ -7001,6 +7060,7 @@ class ConversationRuntime:
         # A delivery can finish after the turn and survive a process restart.
         deliveries = any(
             run.role_id == "main"
+            and not run.preparation_run_id
             and run.delivery_outputs
             and run.report_state in {"not_started", "registering", "ready"}
             for run in snapshot.experiment_executions or ()

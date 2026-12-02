@@ -76,6 +76,13 @@ class EvaluationStorage(Protocol):
 
 
 @runtime_checkable
+class BoundedStorageReader(Protocol):
+    def read_bounded(self, path: str, max_bytes: int) -> bytes:
+        """Read the whole object or raise if it exceeds max_bytes."""
+        ...
+
+
+@runtime_checkable
 class DeletableEvaluationStorage(Protocol):
     """Optional garbage-collection capability of a storage implementation."""
 

@@ -88,6 +88,9 @@ class ExperimentExecutionView(ContractModel):
     platform_task_ids: tuple[str, ...] = Field(
         default=(), exclude_if=lambda value: not value
     )
+    preparation_run_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     artifacts: tuple[JsonObject, ...] = ()
     intent: str = "prepare"
     summary: str | None = None

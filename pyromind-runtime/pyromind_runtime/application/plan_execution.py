@@ -29,6 +29,7 @@ from pyromind_runtime.domain.storage_paths import (
     StoragePathError,
     from_storage_api_path,
     normalize_workspace_path,
+    to_storage_api_path,
 )
 from pyromind_runtime.domain.versions import ArtifactVersion
 
@@ -189,6 +190,75 @@ def plan_executions(
             run = with_plan_report(run, report)
         validate_persisted_payload(run.model_dump(mode="json"))
         yield run
+
+
+def preparation_baseline_execution(
+    project: ProjectView,
+) -> ExperimentExecutionView | None:
+    """Project a verified preparation receipt onto its approved Init bench task."""
+    baseline = project.baseline
+    if (
+        baseline is None
+        or baseline.status != "completed"
+        or not baseline.task_id
+        or not baseline.predictions_sha256
+        or (project.cluster and baseline.cluster != project.cluster)
+    ):
+        return None
+    identities = {baseline.task_id, baseline.run_id}
+    stages = {
+        stage.id: stage
+        for stage in project.plan.stages
+        if stage.kind == "init"
+        and stage.enabled
+        and not stage.placeholder
+        and identities.intersection(project.plan.stage_executions.get(stage.id, ()))
+    }
+    tasks = [
+        t for t in project.plan.tasks if t.kind == "bench" and t.stage_id in stages
+    ]
+    if len(tasks) != 1:
+        return None
+    task = tasks[0]
+    stage = stages[task.stage_id]
+    try:
+        output_root = from_storage_api_path(baseline.output_dir)
+    except StoragePathError:
+        return None
+    predictions = [
+        output.name for output in task.outputs if output.kind == "trajectory"
+    ]
+    report_path = f"{output_root}/report.json"
+    report = task.report_output
+    return ExperimentExecutionView(
+        run_id=f"{project.project_id}:{task.id}:1",
+        project_id=project.project_id,
+        plan_sequence=project.plan_sequence,
+        stage_snapshot=stage.model_dump(mode="json"),
+        plan_attempt=1,
+        stage_id=stage.id,
+        task_id=task.id,
+        task_name=task.name,
+        role_id="main",
+        intent="execute",
+        state="succeeded",
+        report_state="not_started",
+        report_required=report is not None,
+        preparation_run_id=baseline.run_id,
+        platform_task_id=baseline.task_id,
+        execution_outputs={predictions[0]: f"{output_root}/predictions.jsonl"}
+        if len(predictions) == 1
+        else {},
+        delivery_outputs={report.name: report_path} if report else {},
+        report_uri=to_storage_api_path(report_path),
+    )
+
+
+def has_plan_report(run: ExperimentExecutionView, output_name: str) -> bool:
+    return bool(
+        run.registered_report_ids
+        or (run.preparation_run_id and run.delivery_outputs.get(output_name))
+    )
 
 
 def with_plan_report(
@@ -915,6 +985,8 @@ def independent_plan_steps(
         previous = current.get(run.task_id)
         if previous is None or (run.plan_attempt or 1) > (previous.plan_attempt or 1):
             current[run.task_id] = run
+    if baseline := preparation_baseline_execution(project):
+        current.setdefault(baseline.task_id, baseline)
     resources = {item.id: item.reference for item in project.plan.resources}
     enabled = {s.id for s in project.plan.stages if s.enabled and not s.placeholder}
     tasks = {task.id: task for task in project.plan.tasks if task.stage_id in enabled}
@@ -950,8 +1022,14 @@ def independent_plan_steps(
         run = current.get(task.id)
         if not child and run and run.state == "succeeded":
             receipt = external.get(run.platform_task_id or "")
-            if not run.platform_task_id or (
-                receipt and receipt.status == "succeeded" and receipt.resume_auto_run
+            if (
+                run.preparation_run_id
+                or not run.platform_task_id
+                or (
+                    receipt
+                    and receipt.status == "succeeded"
+                    and receipt.resume_auto_run
+                )
             ):
                 completed_main.add(task.stage_id)
                 continue
@@ -1021,8 +1099,8 @@ def independent_plan_steps(
                     and (
                         key in tasks
                         and (
-                            not tasks[key].report_output
-                            or current[key].registered_report_ids
+                            (report := tasks[key].report_output) is None
+                            or has_plan_report(current[key], report.name)
                         )
                     )
                     for key in blockers
@@ -1043,7 +1121,7 @@ def independent_plan_steps(
                 if (
                     report
                     and report.name == item.output_name
-                    and not producer.registered_report_ids
+                    and not has_plan_report(producer, report.name)
                 ):
                     break
                 path = verified_input_path(
@@ -1286,6 +1364,9 @@ def with_platform_states(
     )
     runs = []
     for run in snapshot.experiment_executions or ():
+        if run.preparation_run_id:
+            runs.append(run)
+            continue
         model_eval = (
             run.role_id == "main" and model_evals and run.task_id in model_evals
         )
