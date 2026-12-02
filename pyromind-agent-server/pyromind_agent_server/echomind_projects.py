@@ -20,7 +20,7 @@ from pyromind_runtime.domain.experiment_plans import (
     PlanRevision,
     WorkflowPlan,
 )
-from pyromind_runtime.domain.preparation import ProjectView
+from pyromind_runtime.domain.preparation import ProjectIdentity, ProjectView
 from pyromind_runtime.infrastructure.file_product_store import (
     FileProductStore,
     ProductStoreError,
@@ -127,6 +127,7 @@ class ProjectEdge(BaseModel):
 class ProjectRecord(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    preparing: bool = Field(default=False, exclude_if=lambda value: not value)
     schema_version: Literal[2] = 2
     project_id: str
     name: str
@@ -284,6 +285,20 @@ class ProjectStore:
             owner_user_id=owner_user_id,
         )
 
+    def bind_identity(
+        self, identity: ProjectIdentity, *, conversation_id: str, user_id: str
+    ) -> None:
+        self._bind(
+            project_id=identity.project_id,
+            plan=None,
+            name=identity.name or "未命名项目",
+            description="",
+            skill=EXPERIMENT_PLANNING_SKILL,
+            conversation_id=conversation_id,
+            cluster=identity.cluster or "",
+            owner_user_id=user_id,
+        )
+
     def bind_preparation(
         self,
         project: ProjectView,
@@ -294,7 +309,7 @@ class ProjectStore:
         return self._bind(
             project_id=project.project_id,
             plan=project.plan,
-            name=project.plan.goal,
+            name=project.name or project.plan.goal,
             description=project.plan.goal,
             skill=EXPERIMENT_PLANNING_SKILL,
             conversation_id=project.conversation_id,
@@ -319,7 +334,7 @@ class ProjectStore:
         self,
         *,
         project_id: str,
-        plan: ExperimentContext | WorkflowPlan,
+        plan: ExperimentContext | WorkflowPlan | None,
         name: str,
         description: str,
         skill: str,
@@ -338,24 +353,42 @@ class ProjectStore:
                 if (
                     existing.project.owner_user_id != owner_user_id
                     or existing.project.conversation_id != conversation_id
-                    or existing.project.cluster != cluster
+                    or (
+                        cluster
+                        and existing.project.cluster
+                        and existing.project.cluster != cluster
+                    )
                 ):
                     raise PermissionError("Project belongs to another owner")
-                if existing.project.lifecycle == "frozen":
+                if existing.project.lifecycle == "frozen" or (
+                    plan is None and not existing.project.preparing
+                ):
                     return existing
+                if plan is None:
+                    cluster = cluster or existing.project.cluster
+                    if name == "未命名项目":
+                        name = existing.project.name
+                    if (
+                        name == existing.project.name
+                        and cluster == existing.project.cluster
+                    ):
+                        return existing
                 graph_id = existing.graph.graph_id
                 created_at = existing.project.created_at
             else:
                 graph_id = str(uuid4())
                 created_at = _utc_now()
 
-            node_payloads, edge_payloads = build_graph_payload(plan=plan)
+            node_payloads, edge_payloads = (
+                build_graph_payload(plan=plan) if plan else ([], [])
+            )
             project = ProjectRecord(
                 project_id=project_id,
                 name=name,
                 description=description,
                 skill=skill,
-                requirements=_requirements_from_plan(plan),
+                preparing=plan is None,
+                requirements=_requirements_from_plan(plan) if plan else [],
                 owner_user_id=owner_user_id,
                 conversation_id=conversation_id,
                 cluster=cluster,
@@ -365,7 +398,7 @@ class ProjectStore:
             graph = ProjectGraph(
                 graph_id=graph_id,
                 project_id=project_id,
-                template=EXPERIMENT_GRAPH_TEMPLATE,
+                template=EXPERIMENT_GRAPH_TEMPLATE if plan else None,
                 lifecycle="development",
                 nodes=[
                     ProjectNode.model_validate(node_payload)
@@ -406,6 +439,14 @@ class ProjectStore:
                 continue
             try:
                 project = self._load_optional(project_dir.name)
+                if (
+                    project
+                    and project.project.preparing
+                    and not FileProductStore(
+                        self.conversations_dir / project.project.conversation_id
+                    ).metadata_path.is_file()
+                ):
+                    continue
                 if project is not None and self._conversation_archived(project):
                     continue
             except (OSError, ValidationError, ValueError, ProductStoreError):

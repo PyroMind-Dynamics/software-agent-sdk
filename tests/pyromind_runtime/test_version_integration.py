@@ -798,6 +798,27 @@ def test_platform_snapshot_upload_and_resume_use_original_bytes(tmp_path, monkey
         snapshots.read_text(result, context)
 
 
+@pytest.mark.parametrize("status_code", [401, 403, 503])
+def test_platform_snapshot_read_preserves_storage_failure_kind(
+    tmp_path, monkeypatch, status_code
+):
+    snapshots = platform.PlatformArtifactSnapshots(tmp_path)
+    context = RequestContext(user_id="42")
+    result = snapshots.staging.save(
+        SnapshotSource(text="<p>evidence</p>", filename="case.html"),
+        "/.pyromind-agent/c/review-evidence/test",
+        context,
+    )
+
+    def unavailable(*args, **kwargs):
+        raise platform.StorageReadError("http", status_code=status_code)
+
+    monkeypatch.setattr(snapshots, "_download", unavailable)
+    error = PermissionError if status_code in {401, 403} else OSError
+    with pytest.raises(error):
+        snapshots.read_text(result, context)
+
+
 def test_platform_dataset_sizes_group_files_and_stat_missing_entries(
     tmp_path, monkeypatch
 ):
@@ -839,7 +860,9 @@ def test_version_code_respects_architecture_boundaries():
     root = Path(__file__).resolve().parents[2]
     for relative in (
         "pyromind-runtime/pyromind_runtime/application/versions.py",
+        "pyromind-runtime/pyromind_runtime/application/reward_reviews.py",
         "pyromind-runtime/pyromind_runtime/domain/versions.py",
+        "pyromind-runtime/pyromind_runtime/domain/user_input.py",
         "pyromind-runtime/pyromind_runtime/ports/versions.py",
         "pyromind-runtime/pyromind_runtime/infrastructure/sqlite_version_store.py",
     ):

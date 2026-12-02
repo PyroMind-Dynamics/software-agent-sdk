@@ -8,6 +8,7 @@ from pyromind_runtime.domain.base import ContractModel
 from pyromind_runtime.domain.content import ContentBlock, JsonObject
 from pyromind_runtime.domain.execution_policy import CheckpointRef
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
+from pyromind_runtime.domain.versions import SnapshotResult
 
 
 # Maximum UTF-8 JSON payload size for each request or answer.
@@ -55,6 +56,9 @@ class UserInputQuestion(ContractModel):
     id: str = Field(min_length=1, max_length=128)
     prompt: str = Field(min_length=1)
     evidence: InputHtmlArtifact | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    evidence_snapshot: SnapshotResult | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
     review_fields: tuple[ReviewField, ...] = Field(
@@ -144,6 +148,7 @@ class UserInputRequest(ContractModel):
             "review_fields",
             "submit_if_all",
             "evidence",
+            "evidence_snapshot",
             "review_revision",
             "previous_score",
             "overall_score",

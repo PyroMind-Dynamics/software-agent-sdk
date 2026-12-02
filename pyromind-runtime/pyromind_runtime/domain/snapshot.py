@@ -18,7 +18,11 @@ from pyromind_runtime.domain.experiment_plans import (
     ExperimentContextView,
     ExperimentPlanView,
 )
-from pyromind_runtime.domain.preparation import PreparationView, ProjectView
+from pyromind_runtime.domain.preparation import (
+    PreparationView,
+    ProjectIdentity,
+    ProjectView,
+)
 from pyromind_runtime.domain.stage_analysis import StageAnalysisJob
 from pyromind_runtime.domain.task_correlation import TaskCorrelation
 from pyromind_runtime.domain.user_input import PendingUserInput
@@ -279,6 +283,9 @@ class ConversationSnapshot(ContractModel):
     preparation: PreparationView | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    project_identity: ProjectIdentity | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     project: ProjectView | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -348,7 +355,9 @@ class ConversationSummary(ContractModel):
     @classmethod
     def from_snapshot(cls, snapshot: ConversationSnapshot) -> ConversationSummary:
         project = snapshot.project
-        title = project.plan.goal if project else None
+        title = snapshot.project_identity.name if snapshot.project_identity else None
+        if not title and project:
+            title = project.name or project.plan.goal
         if not title and snapshot.preparation and snapshot.preparation.plan:
             title = snapshot.preparation.plan.goal
         if not title:

@@ -11,6 +11,7 @@ from uuid import uuid4
 import httpx
 
 from pyromind_common.tools.pyromind_dataset.definition import (
+    StorageReadError,
     _default_storage_base_url,
     _extract_api_data,
     download_file_from_pyromind,
@@ -150,19 +151,32 @@ class PlatformArtifactSnapshots:
         ):
             raise ValueError("Registered Storage reference is unavailable")
 
-    def read_text(self, result: SnapshotResult, context: RequestContext) -> str:
+    def read_text(
+        self,
+        result: SnapshotResult,
+        context: RequestContext,
+        *,
+        max_bytes: int = 2 * 1024 * 1024,
+    ) -> str:
         root = self._snapshot_root(result)
         reference = storage_path(result.storage_ref)
         relative = PurePosixPath(reference).relative_to(root + "/content").as_posix()
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            manifest = pool.submit(self._manifest, root, result, context)
-            content = self._download(reference, context)
-            files = manifest.result()
-        if hashlib.sha256(content).hexdigest() != files.pop(relative, None):
-            raise ValueError("snapshot missing or content digest changed")
-        self._verify_files(root, files, context)
-        if len(content) > 2 * 1024 * 1024:
-            raise ValueError("text comparison requires a file under 2 MiB")
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                manifest = pool.submit(self._manifest, root, result, context)
+                content = self._download(reference, context)
+                files = manifest.result()
+            if hashlib.sha256(content).hexdigest() != files.pop(relative, None):
+                raise ValueError("snapshot missing or content digest changed")
+            self._verify_files(root, files, context)
+        except StorageReadError as exc:
+            if exc.status_code in {401, 403}:
+                raise PermissionError("Snapshot storage access denied") from exc
+            if exc.retryable:
+                raise OSError("Snapshot storage is temporarily unavailable") from exc
+            raise
+        if len(content) > max_bytes:
+            raise ValueError(f"snapshot text exceeds the {max_bytes} byte read limit")
         return content.decode("utf-8")
 
     def file_sizes(

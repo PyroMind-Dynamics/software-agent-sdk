@@ -119,11 +119,13 @@ from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.echomind_resources import RuntimeResourceProposalArguments
 from pyromind_runtime.domain.errors import ProductRuntimeError
+from pyromind_runtime.domain.events import ExecutionResource
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.reward_bundle import GET_PROJECT_REWARD
 from pyromind_runtime.domain.storage_paths import resolve_conversation_storage_path
 from pyromind_runtime.domain.task_correlation import TaskOrigin
 from pyromind_runtime.domain.versions import VersionToolRequest
+from pyromind_runtime.ports.harness import ResourceReporter
 
 
 _STORAGE_COOKIE_SECRET = "PYROMIND_STORAGE_AUTH_COOKIE"
@@ -318,6 +320,21 @@ class ToolExecutionContext:
     evaluation_reward: JsonObject | None = None
     sdk_submissions_enabled: bool = False
     sdk_secrets: SecretRegistry | None = None
+    resource_scope: str | None = None
+    resource_reporter: ResourceReporter | None = None
+
+    async def record_resource(self, kind: str, resource_id: str) -> None:
+        if self.resource_scope and self.resource_reporter:
+            await self.resource_reporter(
+                self.resource_scope,
+                self.conversation_id,
+                self.request_context,
+                ExecutionResource(
+                    kind=kind,
+                    resource_id=resource_id,
+                    cluster=platform_cluster_route(self.request_context.x_cluster),
+                ),
+            )
 
 
 def _legacy_task_associations(context: ToolExecutionContext) -> list[dict[str, str]]:

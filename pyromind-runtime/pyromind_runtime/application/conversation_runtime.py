@@ -8,7 +8,14 @@ import logging
 import shutil
 import threading
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterator,
+    Mapping,
+)
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -115,14 +122,16 @@ from pyromind_runtime.application.reusable_workflows import (
     started_run,
 )
 from pyromind_runtime.application.reward_reviews import (
+    case_evidence_target,
     case_review_card,
     combined_reward_review,
     load_reward_candidate,
     new_approval_id,
     prepare_reward_snapshot,
+    read_case_html,
     reward_target,
     same_reward,
-    verify_case_html,
+    snapshot_case_evidence,
 )
 from pyromind_runtime.application.reward_workflows import (
     training_workflow,
@@ -172,7 +181,12 @@ from pyromind_runtime.domain.commands import (
     RollbackWorkflowCommand,
     UserMessageCommand,
 )
-from pyromind_runtime.domain.content import JsonObject, JsonValue, TextContent
+from pyromind_runtime.domain.content import (
+    ContentBlock,
+    JsonObject,
+    JsonValue,
+    TextContent,
+)
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.echomind_chat import (
     CHAT_PREFIX,
@@ -199,7 +213,7 @@ from pyromind_runtime.domain.evaluation import (
     AnnotationSaveResult,
     AnnotationSummaryResult,
 )
-from pyromind_runtime.domain.events import ProductEvent
+from pyromind_runtime.domain.events import ExecutionResource, ProductEvent
 from pyromind_runtime.domain.experiment_execution import (
     ExperimentExecutionView,
 )
@@ -226,6 +240,7 @@ from pyromind_runtime.domain.preparation import (
     CaseReviewReceipt,
     PreparationState,
     PreparationView,
+    ProjectIdentity,
     ProjectView,
     ReviewRewardCases,
     SetPreparationPlan,
@@ -238,11 +253,9 @@ from pyromind_runtime.domain.reward_bundle import (
     APPROVE_REWARD,
     MAX_REWARD_FILE_BYTES,
     REWARD_BUNDLE_KEY,
-    REWARD_QUESTION_ID,
-    START_REWARD_REVIEW,
     RewardBundle,
+    RewardCandidate,
     RewardReview,
-    StartRewardReview,
 )
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.domain.snapshot import (
@@ -276,7 +289,6 @@ from pyromind_runtime.domain.user_input import (
     PreparedUserInput,
     UserInputPresentation,
     UserInputRequest,
-    UserInputResolution,
 )
 from pyromind_runtime.domain.versions import (
     ArtifactVersion,
@@ -442,6 +454,7 @@ class ConversationRuntime:
         accepted_node_output_reader: AcceptedNodeOutputReader | None = None,
         preparation_store: PreparationStore | None = None,
         resource_media_reader: ResourceMediaReader | None = None,
+        title_generator: Callable[[str], Awaitable[str]] | None = None,
         experiment_plan_project_binder: ExperimentPlanProjectBinder | None = None,
         observer: ExecutionObserver | None = None,
         external_tasks: ExternalTaskRegistry | None = None,
@@ -491,6 +504,7 @@ class ConversationRuntime:
             else None
         )
         self._execution_event_task: asyncio.Task[None] | None = None
+        self._title_generator = title_generator
         self._experiment_plan_project_binder = experiment_plan_project_binder
         self._observer = observer
         self._resource_limits = resource_limits
@@ -707,6 +721,12 @@ class ConversationRuntime:
                 # Refresh profile prompts and tools within the saved role boundary.
                 project = await self.get_project(conversation_id, context)
                 active = project is not None
+                if policy.create_project_on_open:
+                    owner = self._preparation_owner(conversation_id, context)
+                    identity = await self._prepare_identity(owner, context.x_cluster)
+                    policy = policy.model_copy(
+                        update={"resource_scope": identity.project_id}
+                    )
                 if project and project.cluster:
                     context = replace(context, x_cluster=project.cluster)
                 saved_roles = set(store.access_policy()["delegated_roles"] or ())
@@ -801,19 +821,44 @@ class ConversationRuntime:
             if pending and pending.presentation
             else None
         )
+        evidence_snapshot = None
         if question_id is not None:
-            artifact = (
-                next(
-                    (q.evidence for q in pending.questions if q.id == question_id), None
-                )
+            question = (
+                next((q for q in pending.questions if q.id == question_id), None)
                 if pending
                 else None
             )
+            artifact = question.evidence if question else None
+            evidence_snapshot = question.evidence_snapshot if question else None
         if artifact is None:
             raise FileNotFoundError("pending HTML presentation not found")
-        html = await self.read_workspace_text(
-            conversation_id, artifact.path, context, max_bytes=4 * 1024 * 1024
-        )
+
+        async def read_html(path: str) -> str | None:
+            if evidence_snapshot is not None:
+                target = case_evidence_target(conversation_id, artifact.sha256)
+                if (
+                    evidence_snapshot.storage_ref != target + "/content/case.html"
+                    or evidence_snapshot.manifest_ref != target + "/manifest.json"
+                ):
+                    raise PermissionError("Evidence snapshot belongs to another scope")
+                if self.versions is None:
+                    raise ProductRuntimeError(
+                        "reward_review_unavailable",
+                        "Evidence snapshot storage unavailable",
+                    )
+                return await asyncio.to_thread(
+                    self.versions.snapshots.read_text,
+                    evidence_snapshot,
+                    context,
+                    max_bytes=4 * 1024 * 1024,
+                )
+            return await self.read_workspace_text(
+                conversation_id, path, context, max_bytes=4 * 1024 * 1024
+            )
+
+        if question_id is not None:
+            return await read_case_html(read_html, artifact, question_id)
+        html = await read_html(artifact.path)
         if html is None or hashlib.sha256(html.encode()).hexdigest() != artifact.sha256:
             raise ValueError("HTML presentation is missing or has changed")
         return html
@@ -1004,254 +1049,173 @@ class ConversationRuntime:
         policy = store.preparation_policy()
         if policy and policy.baseline_required_for:
             current = await self._import_init_receipt(owner, current, context)
-        if policy and policy.baseline_required_for and current.baseline is None:
-            raise ValueError("Complete the baseline before reviewing its Reward")
-        if tool_name == "review_reward_cases":
-            batch = ReviewRewardCases.model_validate(arguments)
-            baseline = current.baseline
-            if (
-                not baseline
-                or baseline.cluster != cluster
-                or baseline.status != "completed"
-            ):
-                raise ValueError("Review requires a completed baseline in this cluster")
-            raw = await read(batch.batch_path)
-            if not raw:
-                raise ValueError("Scored batch file missing")
-            previous = current.case_review
-            prior = None
-            if previous and previous.baseline_run_id == baseline.run_id:
-                for event in reversed(await asyncio.to_thread(store.replay)):
-                    if (
-                        event.type == "input.requested"
-                        and event.payload.get("request_id") == previous.request_id
-                    ):
-                        prior = UserInputRequest.model_validate(
-                            {"questions": event.payload["questions"]}
-                        )
-                        break
-            card = case_review_card(raw, batch.batch_sha256, baseline, prior)
-            assert card.request
-            candidate_digest = None
-            request = None
-            candidate_files = {}
-            if batch.candidate_directory:
-                request = StartRewardReview(
-                    candidate_directory=batch.candidate_directory,
-                    judge_kind=batch.judge_kind,
-                    requirements=batch.requirements,
-                )
-                candidate_files = await load_reward_candidate(
-                    request, read, allow_incomplete=True
-                )
-                if not candidate_files:
-                    request = None
-                    card = PreparedUserInput(
-                        request=UserInputRequest(
-                            questions=card.request.questions,
-                            presentation=UserInputPresentation(
-                                title="逐条复核样本评分",
-                                content=(
-                                    TextContent(
-                                        text="冻结材料尚未齐全，本轮仅收集逐条反馈。"
-                                    ),
+        batch = ReviewRewardCases.model_validate(arguments)
+        baseline = current.baseline
+        if (
+            not baseline
+            or baseline.cluster != cluster
+            or baseline.status != "completed"
+        ):
+            raise ValueError("Review requires a completed baseline in this cluster")
+        raw = await read(batch.batch_path)
+        if not raw:
+            raise ValueError("Scored batch file missing")
+        previous = current.case_review
+        prior = None
+        if previous and previous.baseline_run_id == baseline.run_id:
+            for event in reversed(await asyncio.to_thread(store.replay)):
+                if (
+                    event.type == "input.requested"
+                    and event.payload.get("request_id") == previous.request_id
+                ):
+                    prior = UserInputRequest.model_validate(
+                        {"questions": event.payload["questions"]}
+                    )
+                    break
+        card = case_review_card(raw, batch.batch_sha256, baseline, prior)
+        assert card.request
+        candidate_digest = None
+        request = None
+        candidate_files = {}
+        if batch.candidate_directory:
+            request = RewardCandidate(
+                candidate_directory=batch.candidate_directory,
+                judge_kind=batch.judge_kind,
+                requirements=batch.requirements,
+            )
+            candidate_files = await load_reward_candidate(request, read)
+            if not candidate_files:
+                request = None
+                card = PreparedUserInput(
+                    request=UserInputRequest(
+                        questions=card.request.questions,
+                        presentation=UserInputPresentation(
+                            title="逐条复核样本评分",
+                            content=(
+                                TextContent(
+                                    text="冻结材料尚未齐全，本轮仅收集逐条反馈。"
                                 ),
                             ),
-                        )
+                        ),
                     )
-            assert card.request
-            if candidate_files:
-                calibration = json.loads(candidate_files["calibration_review.json"])
-                scores = {q.id: q.overall_score for q in card.request.questions}
-                if (
-                    not isinstance(calibration, list)
-                    or len(calibration) != len(scores)
-                    or any(
-                        not isinstance(row, dict)
-                        or row.get("case_id") not in scores
-                        or row.get("score") != scores[row["case_id"]]
-                        or row.get("predictions_sha256") != baseline.predictions_sha256
-                        for row in calibration
-                    )
-                    or len({row["case_id"] for row in calibration}) != len(scores)
-                ):
-                    raise ValueError(
-                        "Final candidate must match reviewed scores and predictions"
-                    )
-                candidate_digest = fingerprint(candidate_files)
-            for question in card.request.questions:
-                artifact = question.evidence
-                assert artifact
-                html = await self.read_workspace_text(
-                    conversation_id, artifact.path, context, max_bytes=4 * 1024 * 1024
                 )
-                verify_case_html(
-                    html,
-                    artifact,
-                    question.id,
-                )
-            if previous and previous.request_id == request_id:
-                if (
-                    previous.batch_digest != batch.batch_sha256
-                    or previous.candidate_digest != candidate_digest
-                ):
-                    raise ValueError(
-                        "Review request already used for a different scored batch"
-                    )
-                if not request:
-                    return card
-            case_ids = tuple(q.id for q in card.request.questions)
+        assert card.request
+        if candidate_files:
+            candidate_digest = fingerprint(candidate_files)
+            calibration = json.loads(candidate_files["calibration_review.json"])
+            scores = {q.id: q.overall_score for q in card.request.questions}
+            if not isinstance(calibration, list) or not all(
+                isinstance(row, dict) and isinstance(row.get("case_id"), str)
+                for row in calibration
+            ):
+                raise ValueError("calibration_review.json requires rows with case_id")
             if (
-                previous
-                and previous.baseline_run_id == baseline.run_id
-                and not set(previous.case_ids).issubset(case_ids)
+                len(calibration) != len(scores)
+                or {row["case_id"] for row in calibration} != scores.keys()
+            ):
+                raise ValueError("Calibration cases differ from the reviewed batch")
+            for row in calibration:
+                if row.get("predictions_sha256") != baseline.predictions_sha256:
+                    raise ValueError(
+                        f"Calibration predictions differ for case {row['case_id']}"
+                    )
+                row["score"] = scores[row["case_id"]]
+            candidate_files["calibration_review.json"] = json.dumps(
+                calibration, ensure_ascii=False
+            )
+        if previous and previous.request_id == request_id:
+            if (
+                previous.batch_digest != batch.batch_sha256
+                or previous.candidate_digest != candidate_digest
             ):
                 raise ValueError(
-                    "Rescore all previously reviewed predictions in this baseline"
+                    "Review request already used for a different scored batch"
                 )
-            receipt = (
-                previous
-                if previous and previous.request_id == request_id
-                else CaseReviewReceipt(
-                    previous_request_ids=(
-                        *previous.previous_request_ids,
-                        previous.request_id,
-                    )
-                    if previous and previous.baseline_run_id == baseline.run_id
-                    else (),
-                    request_id=request_id,
-                    baseline_run_id=baseline.run_id,
-                    batch_digest=batch.batch_sha256,
-                    candidate_digest=candidate_digest,
-                    case_ids=case_ids,
-                )
+        case_ids = tuple(q.id for q in card.request.questions)
+        if (
+            previous
+            and previous.baseline_run_id == baseline.run_id
+            and not set(previous.case_ids).issubset(case_ids)
+        ):
+            raise ValueError(
+                "Rescore all previously reviewed predictions in this baseline"
             )
-            updated = current.model_copy(
-                update={
-                    "case_review": receipt,
-                    "reward_review": None,
-                    "approved_reward": None,
-                    "reward_approval_id": None,
-                    "phase": "collecting",
-                    "plan": None,
-                    "entry_task": None,
-                    "baseline": baseline.model_copy(update={"scoring": None}),
-                }
+
+        async def read_evidence(path: str) -> str | None:
+            return await self.read_workspace_text(
+                conversation_id, path, context, max_bytes=4 * 1024 * 1024
             )
-            if request:
-                if candidate_files["task_prompt.md"] != baseline.request.task_prompt:
-                    raise ValueError(
-                        "Candidate task prompt differs from the reviewed baseline"
-                    )
-                # The resolved input event under this receipt holds the actual verdicts.
-                candidate_files["case_review.json"] = json.dumps(
-                    {"review": receipt.model_dump()}, ensure_ascii=False
-                )
-                return await self._stage_reward_review(
+
+        card = card.model_copy(
+            update={
+                "request": await snapshot_case_evidence(
+                    card.request,
                     conversation_id,
-                    owner,
-                    current,
                     context,
-                    cluster,
-                    request_id,
-                    request,
-                    candidate_files,
-                    case_card=card.request,
-                    updated=updated,
+                    read_evidence,
+                    self.versions.snapshots,
+                    prior,
                 )
-            await self._plan_io(
-                self._preparations.store.save, owner, updated, current.revision
-            )
-            self._notify_preparation(conversation_id, "preparation.changed")
-            return card
-        request = StartRewardReview.model_validate(arguments)
-        files = await load_reward_candidate(request, read)
-        if baseline := current.baseline:
-            if baseline.status != "completed" or baseline.cluster != cluster:
-                raise ValueError(
-                    "Complete the current preparation baseline before "
-                    "calibrating its Reward"
-                )
-            if files["task_prompt.md"] != baseline.request.task_prompt:
-                raise ValueError(
-                    "Task prompt changed; regenerate the baseline before "
-                    "freezing its Reward"
-                )
-            cases = json.loads(files["calibration_review.json"])
-            if (
-                not isinstance(cases, list)
-                or not cases
-                or any(
-                    not isinstance(case, dict)
-                    or case.get("case_id") not in baseline.sample_ids
-                    or case.get("predictions_sha256") != baseline.predictions_sha256
-                    for case in cases
-                )
-            ):
-                raise ValueError(
-                    "Calibration evidence must identify reviewed cases and the "
-                    "exact preparation predictions SHA-256"
-                )
-            if store.permits_tool("review_reward_cases"):
-                receipt = current.case_review
-                if (
-                    not receipt
-                    or receipt.baseline_run_id != baseline.run_id
-                    or receipt.candidate_digest != fingerprint(files)
-                    or set(receipt.case_ids) != {item["case_id"] for item in cases}
-                ):
-                    raise ValueError(
-                        "Review the final scored cases with review_reward_cases "
-                        "using the same candidate_directory and judge_kind"
-                    )
-                events = await asyncio.to_thread(store.replay)
-                resolution = next(
-                    (
-                        event.payload
-                        for event in reversed(events)
-                        if event.type == "input.resolved"
-                        and event.payload.get("request_id") == receipt.request_id
-                    ),
-                    {},
-                )
-                accepted = (
-                    UserInputResolution.model_validate(
-                        {
-                            key: resolution[key]
-                            for key in UserInputResolution.model_fields
-                            if key in resolution
-                        }
-                    )
-                    if resolution
-                    else None
-                )
-                if (
-                    not accepted
-                    or accepted.outcome != "answered"
-                    or {a.question_id for a in accepted.answers}
-                    != set(receipt.case_ids)
-                    or any(a.option_id != "correct" for a in accepted.answers)
-                ):
-                    raise ValueError(
-                        "Apply outstanding corrections and review the rescored batch"
-                    )
-                files["case_review.json"] = json.dumps(
-                    {
-                        "review": receipt.model_dump(),
-                        "answers": [answer.model_dump() for answer in accepted.answers],
-                    },
-                    ensure_ascii=False,
-                )
-        return await self._stage_reward_review(
-            conversation_id,
-            owner,
-            current,
-            context,
-            cluster,
-            request_id,
-            request,
-            files,
+            }
         )
+        if previous and previous.request_id == request_id and not request:
+            return card
+        receipt = (
+            previous
+            if previous and previous.request_id == request_id
+            else CaseReviewReceipt(
+                previous_request_ids=(
+                    *previous.previous_request_ids,
+                    previous.request_id,
+                )
+                if previous and previous.baseline_run_id == baseline.run_id
+                else (),
+                request_id=request_id,
+                baseline_run_id=baseline.run_id,
+                batch_digest=batch.batch_sha256,
+                candidate_digest=candidate_digest,
+                case_ids=case_ids,
+            )
+        )
+        updated = current.model_copy(
+            update={
+                "case_review": receipt,
+                "reward_review": None,
+                "approved_reward": None,
+                "reward_approval_id": None,
+                "phase": "collecting",
+                "plan": None,
+                "entry_task": None,
+                "baseline": baseline.model_copy(update={"scoring": None}),
+            }
+        )
+        if request:
+            assert card.request is not None
+            if candidate_files["task_prompt.md"] != baseline.request.task_prompt:
+                raise ValueError(
+                    "Candidate task prompt differs from the reviewed baseline"
+                )
+            # The resolved input event under this receipt holds the actual verdicts.
+            candidate_files["case_review.json"] = json.dumps(
+                {"review": receipt.model_dump()}, ensure_ascii=False
+            )
+            return await self._stage_reward_review(
+                conversation_id,
+                owner,
+                current,
+                context,
+                cluster,
+                request_id,
+                request,
+                candidate_files,
+                case_card=card.request,
+                updated=updated,
+            )
+        await self._plan_io(
+            self._preparations.store.save, owner, updated, current.revision
+        )
+        self._notify_preparation(conversation_id, "preparation.changed")
+        return card
 
     async def _stage_reward_review(
         self,
@@ -1261,11 +1225,11 @@ class ConversationRuntime:
         context: RequestContext,
         cluster: str,
         request_id: str,
-        request: StartRewardReview,
+        request: RewardCandidate,
         files: dict[str, str],
         *,
-        case_card: UserInputRequest | None = None,
-        updated: PreparationState | None = None,
+        case_card: UserInputRequest,
+        updated: PreparationState,
     ) -> PreparedUserInput:
         assert self.versions and self._preparations
         for text in (*files.values(), request.requirements):
@@ -1275,8 +1239,7 @@ class ConversationRuntime:
                         "request credentials cannot be included in a Reward bundle"
                     )
         source, digest, card = prepare_reward_snapshot(request, files)
-        if case_card:
-            card = combined_reward_review(case_card, card)
+        card = combined_reward_review(case_card, card)
         if same_reward(current.approved_reward, cluster, digest):
             assert current.approved_reward is not None
             await asyncio.to_thread(
@@ -1318,14 +1281,10 @@ class ConversationRuntime:
             cluster=cluster,
             verified_studio_entry=True,
         )
-        pending_state = updated or current
-        updated = pending_state.model_copy(
+        updated = updated.model_copy(
             update={
                 "training_method": "rubric_rl",
                 "reward_review": RewardReview(request_id=request_id, bundle=bundle),
-                "approved_reward": None,
-                "reward_approval_id": None,
-                "phase": "planning" if pending_state.plan else "collecting",
                 "review_pending": True,
             }
         )
@@ -1347,17 +1306,16 @@ class ConversationRuntime:
         context: RequestContext,
     ) -> None:
         action = next((q for q in pending.questions if q.submit_if_all), None)
-        approval_question = action.id if action else REWARD_QUESTION_ID
-        store = self._store(conversation_id)
-        enabled = store.permits_tool("review_reward_cases") or (
-            action is None and store.permits_tool(START_REWARD_REVIEW)
-        )
-        if not enabled or not any(
-            a.question_id == approval_question and a.option_id == APPROVE_REWARD
+        if action is None or not self._store(conversation_id).permits_tool(
+            "review_reward_cases"
+        ):
+            return
+        if not any(
+            a.question_id == action.id and a.option_id == APPROVE_REWARD
             for a in command.answers
         ):
             return
-        if action and any(
+        if any(
             a.option_id != action.submit_if_all
             for a in command.answers
             if a.question_id != action.id
@@ -1370,9 +1328,7 @@ class ConversationRuntime:
         state = await self._plan_io(self._preparations.store.get, owner)
         review = state.reward_review
         if review is None or review.request_id != pending.request_id:
-            if action:
-                raise UserInputValidationError("This review has been replaced.")
-            return
+            raise UserInputValidationError("This review has been replaced.")
         if review.bundle.cluster != context.x_cluster:
             raise UserInputValidationError("Reward review belongs to another cluster.")
         if self.versions is None:
@@ -1495,6 +1451,83 @@ class ConversationRuntime:
         if not cluster:
             raise ValueError("x-cluster is required to create a Project")
         return cluster
+
+    async def _prepare_identity(
+        self,
+        owner: PlanOwner,
+        cluster: str | None,
+        content: tuple[ContentBlock, ...] = (),
+    ) -> ProjectIdentity:
+        assert self._preparations is not None
+        store = self._preparations.store
+        identity = await self._plan_io(store.ensure_identity, owner, cluster)
+        text = " ".join(
+            part.text.strip() for part in content if isinstance(part, TextContent)
+        ).strip()
+        if text and identity.name is None:
+            fallback = text.splitlines()[0][:40]
+            try:
+                validate_persisted_payload(fallback)
+            except ValueError:
+                fallback = "未命名项目"
+            claimed = await self._plan_io(store.set_name, owner, fallback)
+            if claimed and self._title_generator:
+                try:
+                    async with asyncio.timeout(4):
+                        title = await self._title_generator(text[:2000])
+                    if title:
+                        await self._plan_io(
+                            store.set_name, owner, title[:80], expected=fallback
+                        )
+                except (ValueError, TimeoutError, OSError):
+                    logger.info("Short title unavailable; using first line")
+            identity = await self._plan_io(store.ensure_identity, owner, cluster)
+        if self._experiment_plan_project_binder:
+            await self._plan_io(
+                self._experiment_plan_project_binder.bind_identity, identity, owner
+            )
+        return identity
+
+    async def record_execution_resource(
+        self,
+        scope: str,
+        conversation_id: str,
+        context: RequestContext,
+        resource: ExecutionResource,
+    ) -> None:
+        binder = self._experiment_plan_project_binder
+        if not binder or not self._preparations:
+            return
+        owner = PlanOwner(
+            user_id=context.user_id,
+            conversation_id=conversation_id,
+            profile_id=context.profile_id,
+        )
+        identity = await self._plan_io(self._preparations.store.identity, owner)
+        if not identity or identity.project_id != scope:
+            raise PermissionError("Resource scope belongs to another conversation")
+        if not identity.cluster:
+            identity = await self._prepare_identity(owner, resource.cluster)
+        if identity.cluster != resource.cluster:
+            raise PermissionError("Resource belongs to another cluster")
+        await self._plan_io(binder.record_resource, identity, owner, resource)
+
+    async def project_resources(
+        self, conversation_id: str, project_id: str, context: RequestContext
+    ) -> list[JsonObject]:
+        owner = self._preparation_owner(conversation_id, context)
+        assert self._preparations
+        identity = await self._plan_io(self._preparations.store.identity, owner)
+        if (
+            not identity
+            or UUID(identity.project_id) != UUID(project_id)
+            or identity.cluster != context.x_cluster
+        ):
+            raise PermissionError(
+                "Resource scope belongs to another project or cluster"
+            )
+        binder = self._experiment_plan_project_binder
+        return await self._plan_io(binder.resources, identity) if binder else []
 
     async def get_preparation(
         self, conversation_id: str, context: RequestContext
@@ -1874,7 +1907,7 @@ class ConversationRuntime:
                     conversation_id,
                     "project-start:" + project.project_id,
                     "project_start",
-                    "The user created this Project. Maintain the accepted plan at "
+                    "The user approved this plan. Maintain the accepted plan at "
                     f"{PLAN_PATH} with the conversation file tools. "
                     f"{action} within the approved scope. "
                     f"{plan_evidence_instruction(project)}"
@@ -6529,14 +6562,18 @@ class ConversationRuntime:
                 raise ProductRuntimeError(
                     "plan_store_unavailable", "Preparation database is not configured"
                 )
-            await self._plan_io(
-                self._preparations.store.initialize,
-                PlanOwner(
-                    user_id=context.user_id,
-                    conversation_id=spec.conversation_id,
-                    profile_id=context.profile_id,
-                ),
+            owner = PlanOwner(
+                user_id=context.user_id,
+                conversation_id=spec.conversation_id,
+                profile_id=context.profile_id,
             )
+            await self._plan_io(self._preparations.store.initialize, owner)
+            if spec.create_project_on_open:
+                identity = await self._prepare_identity(
+                    owner, context.x_cluster, spec.initial_message
+                )
+                spec = spec.model_copy(update={"resource_scope": identity.project_id})
+                context = replace(context, x_cluster=identity.cluster)
         handle = await adapter.create_session(spec, context)
         self._log_timing(
             "adapter.create_session_ms",
@@ -6625,7 +6662,9 @@ class ConversationRuntime:
         try:
             store = await self._authorized_store(conversation_id, context)
             snapshot = await self._load_saved_snapshot(conversation_id, store, context)
-            if snapshot.project and snapshot.project.cluster:
+            if snapshot.project_identity and snapshot.project_identity.cluster:
+                context = replace(context, x_cluster=snapshot.project_identity.cluster)
+            elif snapshot.project and snapshot.project.cluster:
                 context = replace(context, x_cluster=snapshot.project.cluster)
             if (
                 self._sdk_workflow_archive
@@ -6816,12 +6855,14 @@ class ConversationRuntime:
             conversation_id=conversation_id,
             profile_id=context.profile_id,
         )
-        preparation, project = await asyncio.gather(
+        preparation, project, identity = await asyncio.gather(
             self._plan_io(self._preparations.store.get, owner),
             self._plan_io(self._preparations.store.project, owner),
+            self._plan_io(self._preparations.store.identity, owner),
         )
         return snapshot.model_copy(
             update={
+                "project_identity": identity,
                 "preparation": PreparationView.from_state(preparation, policy),
                 "project": project,
             }
@@ -7171,8 +7212,12 @@ class ConversationRuntime:
             or self._preparations is None
         ):
             return None
-        bound = self._preparations.store.project(owner)
-        if bound is None or UUID(bound.project_id) != UUID(project_id):
+        bound = self._preparations.store.identity(owner)
+        if (
+            bound is None
+            or bound.cluster != context.x_cluster
+            or UUID(bound.project_id) != UUID(project_id)
+        ):
             return None
         adapter = self.adapters.get(store.harness_id())
         if isinstance(adapter, LineageWorkspaceProvider):
@@ -7287,6 +7332,18 @@ class ConversationRuntime:
                 conversation_id, store, command, context
             )
         if store.preparation_policy() is not None:
+            if (
+                isinstance(command, UserMessageCommand)
+                and not immediate
+                and self._preparations
+            ):
+                owner = self._preparation_owner(conversation_id, context)
+                identity = await self._plan_io(self._preparations.store.identity, owner)
+                if identity and (not identity.name or not identity.cluster):
+                    identity = await self._prepare_identity(
+                        owner, context.x_cluster, command.content
+                    )
+                    context = replace(context, x_cluster=identity.cluster)
             if store.needs_development_policy():
                 project = await self.get_project(conversation_id, context)
                 if project is not None and project.reward_bundle is None:
@@ -8987,9 +9044,10 @@ class ConversationRuntime:
             self._preparations is not None
             and await asyncio.to_thread(store.preparation_policy) is not None
         ):
-            project = await self.get_project(conversation_id, context)
-            if project and project.cluster:
-                return replace(context, x_cluster=project.cluster)
+            owner = self._preparation_owner(conversation_id, context)
+            identity = await self._plan_io(self._preparations.store.identity, owner)
+            if identity and identity.cluster:
+                return replace(context, x_cluster=identity.cluster)
         return context
 
     async def _read_store(

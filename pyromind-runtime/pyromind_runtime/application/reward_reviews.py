@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import secrets
 from collections.abc import Awaitable, Callable
@@ -9,6 +10,8 @@ from pydantic import ConfigDict, Field
 
 from pyromind_runtime.domain.base import ContractModel
 from pyromind_runtime.domain.content import TextContent
+from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.errors import ProductRuntimeError
 from pyromind_runtime.domain.preparation import PreparationBaseline
 from pyromind_runtime.domain.reward_bundle import (
     APPROVE_REWARD,
@@ -16,9 +19,9 @@ from pyromind_runtime.domain.reward_bundle import (
     REWARD_QUESTION_ID,
     REWARD_WORKDIR,
     RewardBundle,
+    RewardCandidate,
     RewardManifest,
     Rubric,
-    StartRewardReview,
     freeze_reward_files,
 )
 from pyromind_runtime.domain.user_input import (
@@ -31,13 +34,92 @@ from pyromind_runtime.domain.user_input import (
     UserInputRequest,
 )
 from pyromind_runtime.domain.versions import SnapshotSource, fingerprint
+from pyromind_runtime.ports.versions import ArtifactSnapshotPort
+
+
+def case_evidence_target(conversation_id: str, sha256: str) -> str:
+    return f"/.pyromind-agent/{conversation_id}/review-evidence/{sha256}"
+
+
+async def read_case_html(
+    read: Callable[[str], Awaitable[str | None]],
+    artifact: InputHtmlArtifact,
+    case_id: str,
+) -> str:
+    for attempt in range(3):
+        try:
+            html = await read(artifact.path)
+        except ProductRuntimeError as exc:
+            if exc.code != "harness_operation_failed" or attempt == 2:
+                raise
+        except OSError as exc:
+            if isinstance(exc, PermissionError):
+                raise
+            if attempt == 2:
+                raise ProductRuntimeError(
+                    "reward_review_unavailable",
+                    f"Case evidence unavailable: {case_id} ({artifact.path}). Retry.",
+                ) from exc
+        else:
+            try:
+                return verify_case_html(html, artifact, case_id)
+            except ValueError:
+                if attempt == 2:
+                    raise
+        await asyncio.sleep(0.1 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
+async def snapshot_case_evidence(
+    request: UserInputRequest,
+    conversation_id: str,
+    context: RequestContext,
+    read: Callable[[str], Awaitable[str | None]],
+    snapshots: ArtifactSnapshotPort,
+    prior: UserInputRequest | None = None,
+) -> UserInputRequest:
+    previous = {q.id: q for q in prior.questions} if prior else {}
+    questions = []
+    for question in request.questions:
+        artifact = question.evidence
+        assert artifact is not None
+        old = previous.get(question.id)
+        if old and old.evidence == artifact and old.evidence_snapshot:
+            snapshot = old.evidence_snapshot
+
+            async def read_snapshot(_path: str) -> str:
+                return await asyncio.to_thread(
+                    snapshots.read_text, snapshot, context, max_bytes=4 * 1024 * 1024
+                )
+
+            await read_case_html(read_snapshot, artifact, question.id)
+        else:
+            html = await read_case_html(read, artifact, question.id)
+            snapshot = await asyncio.to_thread(
+                snapshots.save,
+                SnapshotSource(text=html, filename="case.html"),
+                case_evidence_target(conversation_id, artifact.sha256),
+                context,
+            )
+        questions.append(question.model_copy(update={"evidence_snapshot": snapshot}))
+    return request.model_copy(update={"questions": tuple(questions)})
 
 
 def verify_case_html(
     html: str | None, artifact: InputHtmlArtifact, case_id: str
-) -> None:
-    if not html or hashlib.sha256(html.encode()).hexdigest() != artifact.sha256:
-        raise ValueError(f"Missing or changed case evidence: {case_id}")
+) -> str:
+    if html is None:
+        raise ValueError(f"Case evidence missing: {case_id} ({artifact.path})")
+    content = html.encode()
+    if not content:
+        raise ValueError(f"Case evidence empty: {case_id} ({artifact.path})")
+    actual = hashlib.sha256(content).hexdigest()
+    if actual != artifact.sha256:
+        raise ValueError(
+            f"Case evidence changed: {case_id} ({artifact.path}, {len(content)} B). "
+            f"Expected SHA-256 {artifact.sha256}, read {actual}"
+        )
+    return html
 
 
 class ScoredCase(ContractModel):
@@ -109,10 +191,8 @@ def case_review_card(
 
 
 async def load_reward_candidate(
-    request: StartRewardReview,
+    request: RewardCandidate,
     read: Callable[[str], Awaitable[str | None]],
-    *,
-    allow_incomplete: bool = False,
 ) -> dict[str, str]:
     directory = PurePosixPath(request.candidate_directory)
     if (
@@ -130,9 +210,7 @@ async def load_reward_candidate(
     for name in names:
         text = await read(str(PurePosixPath(REWARD_WORKDIR) / directory / name))
         if text is None:
-            if allow_incomplete:
-                return {}
-            raise ValueError(f"Reward candidate is missing {name}")
+            return {}
         if len(text.encode("utf-8")) > MAX_REWARD_FILE_BYTES:
             raise ValueError(f"Reward candidate file exceeds 64 KiB: {name}")
         files[name] = text
@@ -209,7 +287,7 @@ def combined_reward_review(
 
 
 def prepare_reward_snapshot(
-    request: StartRewardReview, files: dict[str, str]
+    request: RewardCandidate, files: dict[str, str]
 ) -> tuple[SnapshotSource, str, UserInputRequest]:
     frozen, manifest, rubric, prompt = freeze_reward_files(request, files)
     digest = hashlib.sha256(frozen["manifest.json"].encode("utf-8")).hexdigest()

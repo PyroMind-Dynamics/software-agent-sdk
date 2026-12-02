@@ -6,6 +6,8 @@ from pyromind_runtime.domain.preparation import PreparationPolicy
 
 
 class SessionPolicy(ContractModel):
+    create_project_on_open: bool = False
+    resource_scope: str | None = None
     preparation_policy: PreparationPolicy | None = None
     tool_allowlist: tuple[str, ...] | None = None
     skill_allowlist: tuple[str, ...] | None = None

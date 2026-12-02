@@ -209,6 +209,7 @@ class FixedActorExecutionManager:
                 self._interpreters.pop(key, None)
                 workspace = self._workspace(key)
                 await asyncio.to_thread(self._attach, workspace, files)
+                await context.record_resource("actor", self._transport.actor_target)
                 self._prepared[key] = workspace
             return self._prepared[key]
 

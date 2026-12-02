@@ -429,6 +429,10 @@ def _load_project(
     store = ProjectStore.for_conversations_dir(service.conversations_dir)
     try:
         project = store.load(project_id, owner_user_id=context.user_id)
+        if project.project.preparing and request.method not in {"GET", "HEAD"}:
+            raise HTTPException(
+                409, "Confirm the workflow plan before starting execution"
+            )
         if require_cluster:
             store.require_cluster(project, context.x_cluster)
     except ProjectNotFoundError as exc:

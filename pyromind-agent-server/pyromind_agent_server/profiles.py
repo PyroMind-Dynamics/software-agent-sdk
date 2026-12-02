@@ -19,6 +19,7 @@ from pyromind_runtime.ports.harness import DelegatedRole
 class ConversationProfile:
     route_prefix: str
     configuration_version: int = 0
+    create_project_on_open: bool = False
     profile_id: str | None = None
     harness_id: str | None = None
     instructions: str = ""
@@ -115,13 +116,14 @@ _PREPARATION_POLICY = _load_preparation_policy()
 
 
 ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
-    configuration_version=56,
+    configuration_version=57,
+    create_project_on_open=True,
     model_prompts=DEEPSEEK_PROMPTS,
     route_prefix="/api/v2/echomind/conversations",
     execution_only=True,
     profile_id=ECHOMIND_MANAGER_PROFILE.name,
     harness_id="pi",
-    instructions="""Before Project creation, plan with the skills in the current
+    instructions="""Before plan confirmation, plan with the skills in the current
 available_skills catalog. Use read with the listed Skill location.
 Read model-evaluation-preparation for the planning contract.
 During preparation you are the user's conversation partner. Answer questions
@@ -148,11 +150,11 @@ evaluation set. Reference intermediate manifests as separate resources. Capture
 the agreed label source and split policy in the Dataset task.
 When the required evidence and decisions are ready, submit the reviewed plan.
 Include confirmed inputs and constraints in the plan, not a separate Checklist.
-The user may revise it in chat and creates/starts the Project with the UI button.
+The user may revise it in chat and confirms the plan with the UI button.
 Run Init in Prepare using inference-evaluation and the standard SDK workflow once the
 task, base model and representative inputs match. Choose the training method after
 receiving the terminal result and verifying the predictions.
-Training starts after Project creation."""
+Training starts after plan confirmation."""
     + "\n\n"
     + PLATFORM_SUBMISSION_HANDOFF,
     development_product_instructions="""Read the plan in the Project notification.

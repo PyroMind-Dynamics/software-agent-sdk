@@ -13,6 +13,7 @@ from pyromind_runtime.domain.experiment_plans import (
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.preparation import (
     PreparationState,
+    ProjectIdentity,
     ProjectView,
 )
 from pyromind_runtime.domain.reward_bundle import RewardBundle
@@ -56,6 +57,68 @@ class SQLPreparationStore:
                 },
                 "owner_key",
             )
+
+    def _ensure_identity(self, conn, owner: PlanOwner, cluster: str | None):
+        key = owner_key(owner)
+        query = sa.select(projects).where(projects.c.owner_key == key).with_for_update()
+        row = conn.execute(query).mappings().first()
+        if row is None:
+            conn.execute(
+                projects.insert().values(
+                    project_id=uuid4().hex,
+                    owner_key=key,
+                    user_id=owner.user_id,
+                    conversation_id=owner.conversation_id,
+                    profile_id=owner.profile_id,
+                    cluster=cluster,
+                )
+            )
+        elif row["cluster"] or not cluster:
+            return row
+        else:
+            conn.execute(
+                projects.update()
+                .where(projects.c.owner_key == key)
+                .values(cluster=cluster)
+            )
+        return conn.execute(query).mappings().one()
+
+    def ensure_identity(self, owner: PlanOwner, cluster: str | None) -> ProjectIdentity:
+        with write_transaction(self.engine) as conn:
+            self._row(conn, owner)
+            row = self._ensure_identity(conn, owner, cluster)
+            return ProjectIdentity(
+                project_id=row["project_id"], name=row["name"], cluster=row["cluster"]
+            )
+
+    def identity(self, owner: PlanOwner) -> ProjectIdentity | None:
+        with self.engine.connect() as conn:
+            row = (
+                conn.execute(
+                    sa.select(
+                        projects.c.project_id, projects.c.name, projects.c.cluster
+                    ).where(projects.c.owner_key == owner_key(owner))
+                )
+                .mappings()
+                .first()
+            )
+            return ProjectIdentity.model_validate(dict(row)) if row else None
+
+    def set_name(
+        self, owner: PlanOwner, name: str, *, expected: str | None = None
+    ) -> bool:
+        validate_persisted_payload(name)
+        with write_transaction(self.engine) as conn:
+            result = conn.execute(
+                projects.update()
+                .where(
+                    projects.c.owner_key == owner_key(owner),
+                    projects.c.name == expected,
+                    projects.c.creation_command_id.is_(None),
+                )
+                .values(name=name)
+            )
+            return result.rowcount == 1
 
     def _row(self, conn, owner):
         row = (
@@ -153,6 +216,7 @@ class SQLPreparationStore:
             raise ValueError("accepted project plan is missing")
         return ProjectView(
             project_id=row["project_id"],
+            name=row["name"],
             conversation_id=row["conversation_id"],
             cluster=row["cluster"],
             plan_sequence=state.revision,
@@ -218,15 +282,14 @@ class SQLPreparationStore:
             reward_bundle = view.reward_for_plan()
             if reward_bundle and reward_bundle.cluster != cluster:
                 raise PermissionError("Reward bundle was approved in another cluster")
-            identity = uuid4().hex
+            identity_row = self._ensure_identity(conn, owner, cluster)
+            if identity_row["cluster"] != cluster:
+                raise PermissionError("Project belongs to another cluster")
+            identity = identity_row["project_id"]
             conn.execute(
-                projects.insert().values(
-                    project_id=identity,
-                    owner_key=owner_key(owner),
-                    user_id=owner.user_id,
-                    conversation_id=owner.conversation_id,
-                    cluster=cluster,
-                    profile_id=owner.profile_id,
+                projects.update()
+                .where(projects.c.project_id == identity)
+                .values(
                     creation_command_id=command_id,
                     workflow_plan_path="public_data/workflowPLAN.json",
                 )
@@ -241,6 +304,7 @@ class SQLPreparationStore:
             )
             return ProjectView(
                 project_id=identity,
+                name=identity_row["name"],
                 conversation_id=owner.conversation_id,
                 cluster=cluster,
                 plan_sequence=expected_revision,

@@ -40,6 +40,7 @@ from pyromind_runtime.application.snapshot_projector import SnapshotProjector
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.events import HarnessEvent
+from pyromind_runtime.domain.preparation import PREPARATION_REVIEW_TOOLS
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
 
 
@@ -552,6 +553,7 @@ def test_preparation_policy_is_trusted_profile_configuration():
     assert DEFAULT_PRODUCT_PROFILE.preparation_policy is None
     tools = set(ECHOMIND_PRODUCT_PROFILE.tool_allowlist or ())
     review_tool = "review_reward_cases"
+    assert set(PREPARATION_REVIEW_TOOLS) == {review_tool}
     assert "request_reward_bundle_review" not in tools
     assert review_tool in tools
     model_id = "openrouter/deepseek/deepseek-v4-flash-0731"
@@ -804,3 +806,18 @@ def test_preparation_exposes_only_review_state_and_catalog():
         assert (
             not {"policy", "facts", "missing", "evidence"} & state.model_dump().keys()
         )
+
+
+def test_early_resource_scope_only_enabled_by_manager_profile():
+    from pyromind_agent_server.profiles import (
+        DEFAULT_PRODUCT_PROFILE,
+        ECHOMIND_PRODUCT_PROFILE,
+    )
+    from pyromind_runtime.domain.echomind_chat import CHAT_TOOLS
+
+    assert ECHOMIND_PRODUCT_PROFILE.create_project_on_open
+    assert not DEFAULT_PRODUCT_PROFILE.create_project_on_open
+    assert DEFAULT_PRODUCT_PROFILE.preparation_policy is None
+    assert ECHOMIND_PRODUCT_PROFILE.tool_allowlist is not None
+    assert "set_preparation_plan" in ECHOMIND_PRODUCT_PROFILE.tool_allowlist
+    assert "set_preparation_plan" not in CHAT_TOOLS

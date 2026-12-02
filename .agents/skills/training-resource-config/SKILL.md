@@ -18,7 +18,7 @@ description: >-
 
 ## 决策入口
 
-创建 Project 前，本技能用于提出训练参数与资源建议，交给
+确认计划前，本技能用于提出训练参数与资源建议，交给
 [实验准备](../model-evaluation-preparation/SKILL.md) 写入可审阅计划；不创建训练任务，
 不沿文档链接读取当前 available_skills 未开放的执行技能。
 Project 创建后，再衔接工作流生成与已获授权的执行流程。

@@ -1,6 +1,6 @@
 ---
 name: model-evaluation-preparation
-description: 创建 Project 前，核对数据、训练或评测需求，补齐影响执行的信息并提交可审阅 workflowPLAN；在 Prepare 运行训练前基模评测。
+description: 确认计划前，核对数据、训练或评测需求，补齐影响执行的信息并提交可审阅 workflowPLAN；在 Prepare 运行训练前基模评测。
 ---
 
 # 实验准备

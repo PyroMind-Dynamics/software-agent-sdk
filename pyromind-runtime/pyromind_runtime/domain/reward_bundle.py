@@ -5,7 +5,7 @@ import hashlib
 import re
 from typing import Literal
 
-from pydantic import Field, TypeAdapter, ValidationError, model_validator
+from pydantic import ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
 from pyromind_runtime.domain.base import ContractModel
 from pyromind_runtime.domain.content import JsonObject
@@ -17,7 +17,6 @@ from pyromind_runtime.domain.versions import SnapshotResult, canonical, fingerpr
 type TrainingMethod = Literal["sft", "rule_rl", "rubric_rl"]
 type JudgeKind = Literal["code", "llm", "hybrid"]
 
-START_REWARD_REVIEW = "request_reward_bundle_review"
 GET_PROJECT_REWARD = "get_project_reward"
 REWARD_BUNDLE_KEY = "reward_bundle"
 APPROVE_REWARD = "approve"
@@ -27,11 +26,8 @@ MAX_REWARD_FILE_BYTES = 64 * 1024
 REWARD_ENTRIES = ("studio_reward", "parse_record", "score_case")
 
 
-class StartRewardReview(ContractModel):
-    """Freeze a workspace Reward bundle and ask the user to confirm it.
-
-    Pass the returned approval ID to set_preparation_plan.
-    """
+class RewardCandidate(ContractModel):
+    """Workspace candidate and execution requirements for a Reward bundle."""
 
     candidate_directory: str = Field(
         description="Candidate directory relative to public_data/rubric_work."
@@ -45,6 +41,8 @@ class StartRewardReview(ContractModel):
 
 
 class Criterion(ContractModel):
+    model_config = ConfigDict(extra="allow")
+
     criterion: str = Field(min_length=1, max_length=800)
     id: str | None = Field(default=None, min_length=1)
     weight: float = Field(default=1, gt=0, allow_inf_nan=False)
@@ -63,6 +61,8 @@ class Criterion(ContractModel):
 
 
 class Rubric(ContractModel):
+    model_config = ConfigDict(extra="allow")
+
     items: tuple[Criterion, ...] = Field(min_length=1, max_length=24)
     aggregation: str = Field(min_length=1, max_length=2000)
 
@@ -125,7 +125,7 @@ class RewardReview(ContractModel):
 
 
 def freeze_reward_files(
-    request: StartRewardReview, files: dict[str, str]
+    request: RewardCandidate, files: dict[str, str]
 ) -> tuple[dict[str, str], RewardManifest, Rubric, str]:
     for text in (*files.values(), request.requirements):
         for url in re.findall(r"""https?://[^\s<>"']+""", text):
@@ -140,19 +140,11 @@ def freeze_reward_files(
             ".".join(map(str, item["loc"])) + ": " + item["msg"]
             for item in exc.errors(include_input=False, include_url=False)[:6]
         )
-        raise ValueError(
-            f"rubric.json: {details}. Draft items use criterion, weight and "
-            "hard_constraint. Omit id to let Runtime generate it."
-        ) from None
-    files["rubric.json"] = canonical(
-        {
-            "items": [
-                {**item.model_dump(mode="json"), "id": item.stable_id}
-                for item in rubric.items
-            ],
-            "aggregation": rubric.aggregation,
-        }
-    )
+        raise ValueError(f"rubric.json: {details}") from None
+    frozen_rubric = rubric.model_dump(mode="json")
+    for item, frozen_item in zip(rubric.items, frozen_rubric["items"], strict=True):
+        frozen_item["id"] = item.stable_id
+    files["rubric.json"] = canonical(frozen_rubric)
     try:
         script = ast.parse(files["reward.py"], filename="reward.py")
         compile(script, filename="reward.py", mode="exec")

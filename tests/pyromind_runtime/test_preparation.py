@@ -526,6 +526,12 @@ async def test_bound_project_cluster_wins_over_stale_request_routing(
 async def test_http_prepare_create_and_cross_profile_denial(
     preparation_setup, tmp_path
 ):
+    from pyromind_agent_server.api.echomind_lineage import router as lineage_router
+    from pyromind_agent_server.experiment_plan_projects import (
+        EchoMindExperimentPlanProjectBinder,
+    )
+    from pyromind_runtime.domain.events import ExecutionResource
+
     store, _, _ = preparation_setup
     adapter = FakeAdapter("pi")
     adapter.capabilities = adapter.capabilities.model_copy(
@@ -536,10 +542,14 @@ async def test_http_prepare_create_and_cross_profile_denial(
         adapter,
         default_harness_id="pi",
         preparation_store=store,
+        experiment_plan_project_binder=EchoMindExperimentPlanProjectBinder(
+            tmp_path / "conversations"
+        ),
     )
     profile = replace(ECHOMIND_PRODUCT_PROFILE, harness_id="pi")
     app = _app(tmp_path, runtime)
     app.include_router(create_product_router(profile))
+    app.include_router(lineage_router)
     try:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
@@ -551,6 +561,34 @@ async def test_http_prepare_create_and_cross_profile_denial(
             )
             assert response.status_code == 201, response.text
             identity = response.json()["conversation_id"]
+            pid = response.json()["project_identity"]["project_id"]
+            assert adapter.created_specs[0].resource_scope == pid
+            ctx = RequestContext(
+                user_id="42", profile_id=profile.profile_id, x_cluster="west"
+            )
+            await runtime.record_execution_resource(
+                pid,
+                identity,
+                ctx,
+                ExecutionResource(
+                    kind="actor", resource_id="account/actor", cluster="west"
+                ),
+            )
+            path = f"/api/echomind/projects/{pid}/lineage/resources"
+            result = await client.get(path, headers={"x-cluster": "west"})
+            assert result.status_code == 200, result.text
+            assert [r["resource_id"] for r in result.json()["items"]] == [
+                "account/actor"
+            ]
+            assert (
+                await client.get(path, headers={"x-cluster": "east"})
+            ).status_code == 409
+            assert (
+                await client.get(
+                    path,
+                    headers={"x-cluster": "west", "x-pyromind-debug-user-id": "other"},
+                )
+            ).status_code == 404
             view = response.json()["preparation"]
             assert view["phase"] == "collecting"
             assert not {"facts", "missing", "evidence"} & view.keys()
@@ -673,5 +711,121 @@ async def test_prompt_refresh_uses_the_saved_model_after_release(
                     saved.development_policy().product_instructions
                     == selected.development_product_instructions
                 )
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.parametrize("initial", [False, True])
+async def test_project_identity_name_and_resource_lineage_precede_plan(
+    preparation_setup,
+    ready_request,
+    tmp_path,
+    initial,
+    monkeypatch,
+):
+    from pyromind_agent_server.echomind_projects import ProjectStore
+    from pyromind_agent_server.experiment_plan_projects import (
+        EchoMindExperimentPlanProjectBinder,
+    )
+    from pyromind_runtime.domain.events import ExecutionResource
+
+    store, owner, policy = preparation_setup
+    root = tmp_path / "conversations"
+    context = RequestContext(
+        user_id=owner.user_id, profile_id=owner.profile_id, x_cluster="cluster"
+    )
+    message = (TextContent(text="Compare these two models on the incoming images"),)
+    resource = ExecutionResource(kind="sandbox", resource_id="first", cluster="cluster")
+    calls = []
+
+    async def title(text):
+        calls.append(text)
+        if not initial:
+            raise TimeoutError
+        return "Image model comparison"
+
+    class PrewarmingAdapter(FakeAdapter):
+        async def create_session(self, spec: SessionSpec, context: RequestContext):
+            identity = store.identity(owner)
+            assert identity and spec.resource_scope == identity.project_id
+            await runtime.record_execution_resource(
+                identity.project_id, spec.conversation_id, context, resource
+            )
+            return await super().create_session(spec, context)
+
+    adapter = PrewarmingAdapter()
+    runtime = ConversationRuntime(
+        root,
+        adapter,
+        preparation_store=store,
+        title_generator=title,
+        experiment_plan_project_binder=EchoMindExperimentPlanProjectBinder(root),
+    )
+    monkeypatch.setenv("PYROMIND_PROJECT_LINEAGE_ENABLED", "1")
+    monkeypatch.delenv("PYROMIND_PROJECT_LINEAGE_PROJECT_IDS", raising=False)
+    try:
+        snapshot = await runtime.create_conversation(
+            SessionSpec(
+                conversation_id=owner.conversation_id,
+                user_id=owner.user_id,
+                profile_id=owner.profile_id,
+                workspace_root=str(root / owner.conversation_id),
+                preparation_policy=policy,
+                create_project_on_open=True,
+                initial_message=message if initial else (),
+                delegated_roles=(DelegatedRole(name="eval"),),
+            ),
+            context,
+        )
+        assert snapshot.project is None and snapshot.project_identity
+        pid = snapshot.project_identity.project_id
+        if not initial:
+            assert not calls
+            await runtime.submit_command(
+                owner.conversation_id,
+                UserMessageCommand(command_id="first", content=message),
+                context,
+            )
+        name = "Image model comparison" if initial else message[0].text[:40]
+        assert calls == [message[0].text]
+        catalog = ProjectStore.for_conversations_dir(root)
+        project = catalog.load(pid, owner_user_id=owner.user_id)
+        assert project.project.preparing and project.project.name == name
+        assert not project.graph.nodes and not adapter.external_task_notifications
+        await runtime.record_execution_resource(
+            pid, owner.conversation_id, context, resource
+        )
+        await runtime.record_execution_resource(
+            pid,
+            owner.conversation_id,
+            context,
+            resource.model_copy(update={"resource_id": "second"}),
+        )
+        rows = await runtime.project_resources(owner.conversation_id, pid, context)
+        assert [r["resource_id"] for r in rows] == ["first", "second"]
+        assert all(r["conversation_id"] == owner.conversation_id for r in rows)
+        with pytest.raises(PermissionError):
+            await runtime.project_resources(
+                owner.conversation_id, pid, replace(context, profile_id="another")
+            )
+        with pytest.raises(PermissionError):
+            await runtime.record_execution_resource(pid, "another", context, resource)
+        revision = store.get(owner).revision
+        ready = Preparations(store).set_plan(owner, ready_request, policy, revision)
+        command = CreateProjectCommand(
+            command_id="accept", expected_preparation_revision=ready.revision
+        )
+        receipt = await runtime.submit_command(owner.conversation_id, command, context)
+        assert receipt.response["project_id"] == pid
+        assert (
+            await runtime.submit_command(owner.conversation_id, command, context)
+            == receipt
+        )
+        bound = catalog.load(pid, owner_user_id=owner.user_id)
+        assert not bound.project.preparing and bound.project.name == name
+        assert bound.graph.graph_id == project.graph.graph_id
+        assert (
+            await runtime.project_resources(owner.conversation_id, pid, context) == rows
+        )
     finally:
         await runtime.close()

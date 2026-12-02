@@ -677,14 +677,15 @@ async def test_business_tool_workspace_follows_sandbox_replacement(
         "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
         lambda **kwargs: ("", 0, False),
     )
-    adapter = PiAdapter(tmp_path, terminal_backend="sandbox")
+    report = AsyncMock()
+    adapter = PiAdapter(tmp_path, terminal_backend="sandbox", resource_reporter=report)
     adapter._sandbox = SandboxExecutionManager(client_factory=lambda context: client)
     context = _context(tmp_path)
     session = _PiSession(
         context.conversation_id,
         context.workspace_root,
         files,
-        {},
+        {"resource_scope": "scope"},
         context.request_context,
     )
 
@@ -697,6 +698,11 @@ async def test_business_tool_workspace_follows_sandbox_replacement(
     assert isinstance(before, SandboxWorkspace) and isinstance(after, SandboxWorkspace)
     assert before._sandbox_id == "sbx-1"
     assert after._sandbox_id == endpoint["sandbox_id"] == "sbx-2"
+
+    assert [call.args[3].resource_id for call in report.await_args_list] == [
+        "sbx-1",
+        "sbx-2",
+    ]
 
 
 def test_prewarm_logs_why_the_sandbox_could_not_be_prepared(

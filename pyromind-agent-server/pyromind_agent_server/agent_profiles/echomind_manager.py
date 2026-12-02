@@ -100,9 +100,9 @@ Capture the authorized actions, inputs, outputs and acceptance conditions. For
 iterative work, agree on a budget and stopping criteria. Once reviewable, submit
 the plan via set_preparation_plan(plan, entry_task_id). Submit a revised plan once
 its prerequisite evidence and decisions are ready.
-The user creates and starts the Project in the workbench. Until then, inspect data
-and run Init using inference-evaluation. Read the verified predictions before selecting
-the training route.
+The user confirms the plan and starts execution in the workbench. Until then, inspect
+data and run Init using inference-evaluation. Read the verified predictions before
+selecting the training route.
 
 """
     + PLATFORM_SUBMISSION_HANDOFF

@@ -11,10 +11,8 @@ from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.experiment_execution import DelegateExperimentTask
 from pyromind_runtime.domain.experiment_plans import ExperimentContext
 from pyromind_runtime.domain.reward_bundle import (
-    START_REWARD_REVIEW,
     RewardBundle,
     RewardReview,
-    StartRewardReview,
     TrainingMethod,
 )
 from pyromind_runtime.domain.storage_paths import to_storage_api_path
@@ -255,7 +253,14 @@ class SetPreparationPlan(ContractModel):
         return schema
 
 
+class ProjectIdentity(ContractModel):
+    project_id: str
+    name: str | None = None
+    cluster: str | None = None
+
+
 class ProjectView(ContractModel):
+    name: str | None = Field(default=None, exclude_if=lambda value: value is None)
     project_id: str
     conversation_id: str
     plan_sequence: int
@@ -296,6 +301,5 @@ class ReviewRewardCases(ContractModel):
 
 
 PREPARATION_REVIEW_TOOLS = {
-    START_REWARD_REVIEW: StartRewardReview,
     "review_reward_cases": ReviewRewardCases,
 }

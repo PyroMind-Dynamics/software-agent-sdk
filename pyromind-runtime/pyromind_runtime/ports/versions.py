@@ -79,7 +79,13 @@ class ArtifactSnapshotPort(Protocol):
 
     def verify_reference(self, storage_ref: str, context: RequestContext) -> None: ...
 
-    def read_text(self, result: SnapshotResult, context: RequestContext) -> str: ...
+    def read_text(
+        self,
+        result: SnapshotResult,
+        context: RequestContext,
+        *,
+        max_bytes: int = 2 * 1024 * 1024,
+    ) -> str: ...
 
     def file_sizes(
         self, references: tuple[str, ...], context: RequestContext

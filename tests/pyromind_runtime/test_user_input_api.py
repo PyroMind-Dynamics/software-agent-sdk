@@ -11,6 +11,7 @@ from pyromind_agent_server.config import Config
 from pyromind_agent_server.service_context import ProductServiceContext
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
+from pyromind_runtime.domain.errors import ProductRuntimeError
 
 from .fake_adapter import FakeAdapter
 
@@ -114,6 +115,31 @@ async def test_create_conversation_accepts_user_input_enabled(tmp_path) -> None:
         snapshot = runtime._store(conversation_id).load_snapshot()
         assert snapshot.capabilities.user_input_reply is True
         assert snapshot.pending_inputs[0].request_id == "input-1"
+    finally:
+        await runtime.close()
+
+
+async def test_html_storage_failure_returns_retryable_error(tmp_path, monkeypatch):
+    runtime = ConversationRuntime(tmp_path / "conversations", _input_adapter())
+
+    async def unavailable(*args, **kwargs):
+        raise ProductRuntimeError(
+            "reward_review_unavailable", "Evidence storage offline"
+        )
+
+    monkeypatch.setattr(runtime, "read_input_html", unavailable)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=_app(tmp_path, runtime)),
+            base_url="http://test",
+            headers={"x-pyromind-debug-user-id": "42"},
+        ) as client:
+            response = await client.get(
+                "/api/v2/pyromind/conversations/test/pending-inputs/review/html",
+                params={"question_id": "a"},
+            )
+        assert response.status_code == 503
+        assert response.json()["detail"]["code"] == "reward_review_unavailable"
     finally:
         await runtime.close()
 
