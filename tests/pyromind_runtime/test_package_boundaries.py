@@ -623,6 +623,7 @@ def test_preparation_policy_is_trusted_profile_configuration():
         "avi-baseline-evaluation",
         "frozen-reward-evaluation",
         "generate-workflow-dsl",
+        "training-resource-config",
         "workflow-execution",
         "training-analysis",
     }

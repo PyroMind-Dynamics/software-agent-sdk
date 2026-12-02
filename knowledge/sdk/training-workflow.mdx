@@ -47,10 +47,49 @@ with PyroMindAPIClient(
     print(f"Task ID: {task.task_id}")
 ```
 
-独立调用方将 `out_id` 替换为真实外部关联标识。Agent 会话从 `PYROMIND_TASK_CONTEXTS`
-按场景取值；Project 场景从 `PYROMIND_PROJECT_EXECUTIONS` 选择任务及 attempt 的 `out_ids`。
+独立调用方将 `out_id` 替换为真实外部关联标识。Agent 使用下面的当前执行上下文，
 不要自行拼造归属。`out_id` 是必填字段，不承诺服务端幂等或重复提交去重。
 示例关闭 SDK 自动重试；超时或连接中断后先核对平台是否已经创建任务，避免重复提交。
+
+### Agent 任务关联上下文
+
+两种环境变量均先用 `json.loads` 解析外层。按任务类型选出的值已经是完整的
+`out_id` 字符串，原样传给提交接口；不再从中读取 `out_id` 字段，也不解析或重新序列化
+其中的签名内容。任务类型按当前提交用途选择，如 `workflow_run`、`evaluation`、
+`data_preparation`。
+
+普通会话的 `PYROMIND_TASK_CONTEXTS` 是「任务类型 → out_id 字符串」的映射。
+以下以会话评测为例：
+
+```python
+contexts = json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])
+out_id = contexts["evaluation"]
+if not isinstance(out_id, str) or not out_id.strip():
+    raise ValueError("Current evaluation context must provide a nonempty out_id string")
+```
+
+Project 的 `PYROMIND_PROJECT_EXECUTIONS` 是执行记录列表，每项包含
+`project_id`、`task_id`、`attempt` 和 `out_ids`；其中 `out_ids` 同样是
+「任务类型 → out_id 字符串」的映射。先从已授权计划和当前运行记录确定
+`current_project_id`、`current_task_id`、`current_attempt`，再选择对应记录。
+以下以 Project 工作流提交为例：
+
+```python
+executions = json.loads(os.environ["PYROMIND_PROJECT_EXECUTIONS"])
+entry = next(
+    item for item in executions
+    if item["project_id"] == current_project_id
+    and item["task_id"] == current_task_id
+    and item["attempt"] == current_attempt
+)
+out_id = entry["out_ids"]["workflow_run"]
+if not isinstance(out_id, str) or not out_id.strip():
+    raise ValueError("Current Project execution must provide a nonempty out_id string")
+```
+
+Project 提交不能回退到普通会话关联。没有匹配记录、所需任务类型或有效字符串时，
+先核对当前任务、attempt 及执行前置条件，不猜字段、不自行生成关联值。
+`out_ids` 为空且记录含 `blocked_by` 或 `waiting_for` 时，按记录解决前置条件或等待已有任务回调。
 
 `validate_workflow` 默认返回 `(valid, errors)`，使用 `client` 可获取节点定义。
 它不替代服务端 DSL 校验、集群资源检查或对应场景的业务约束。

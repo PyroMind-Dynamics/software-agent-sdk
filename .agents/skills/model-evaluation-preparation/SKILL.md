@@ -19,6 +19,8 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 有限预览不能说明全量数据已经验证。能查证的信息自行获取；无法确定、影响执行的
 信息且阻塞当前步骤时，用 ask_user 确认。训练配置、候选评测集与阈值等可调整的建议写进计划供审阅。presentation 是对象，不是 JSON 字符串。
 缺少依据时不猜测，不把历史产物当作本轮确认或执行授权。
+提出训练参数或 GPU 资源建议时，读取 [训练配置决策](../training-resource-config/SKILL.md)，
+按任务、模型、数据和资源给出依据，并写入待审阅计划；训练执行仍在 Project 创建后开始。
 
 ## 训练前 Init
 
@@ -26,7 +28,7 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 
 用户要审阅训练方案时，Prepare 先执行原 Init。当前输入、指令、基模足以推理即可提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。按 [inference-evaluation](../inference-evaluation/SKILL.md) 走 `stage_evaluation(EvaluationOptions(operation="inference"), …) → validate_workflow_dsl → SDK submit_workflow`。AVI 质检另读 [AVI 基线口径](../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。未指定 Storage 基模时按中心仓标识 clone，缺少业务选择时给出选项。
 
-有 GT 时用原 Init 评分并产出 HTML 和逐条预测；评分口径待校准时可用 `mode="baseline_predictions"`、`task_prompt` 和 `baseline_dataset_sha256` 先保存预测。采用视觉 Judge 的 rubric-RL 可以直接在原图上生成预测，无需先为整批补写参考答案。标签来源作为评审证据保留，模型预标注不能当作人工 GT。模型生成前确认训练、校准与独立测试的来源分组。保持原任务指令和输入图片不变。挂载环境以本会话的工作目录为 root，从当前会话的脚本与参考文档获取 SDK 用法，使用 `StagingDirectory.mounted(root / "public_data" / "init" / str(run_id))`。runtime_dir 为 `root / ".agents/skills/inference-evaluation/scripts"`，校验 DSL 传 `staged.workflow_path.relative_to(root)`。使用本会话的 evaluation out_id 提交，取得回执后在 `/workspace/agent-runs/<conversation_id>/prepare-init.json` 保存 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`。训练准备使用 purpose="training_plan"，单独评测使用 "evaluation_only"。Runtime 根据已验证产物接续训练规划。报告任务 ID，待回调后读取原目录的 report.json 和 predictions.jsonl，引用样本和结果解释路线。恢复会话时先读该回执，已完成的推理直接复用。
+有 GT 时用原 Init 评分并产出 HTML 和逐条预测；评分口径待校准时可用 `mode="baseline_predictions"`、`task_prompt` 和 `baseline_dataset_sha256` 先保存预测。采用视觉 Judge 的 rubric-RL 可以直接在原图上生成预测，无需先为整批补写参考答案。标签来源作为评审证据保留，模型预标注不能当作人工 GT。模型生成前确认训练、校准与独立测试的来源分组。保持原任务指令和输入图片不变。挂载环境以本会话的工作目录为 root，从当前会话的脚本与参考文档获取 SDK 用法，使用 `StagingDirectory.mounted(root / "public_data" / "init" / str(run_id))`。runtime_dir 为 `root / ".agents/skills/inference-evaluation/scripts"`，校验 DSL 传 `staged.workflow_path.relative_to(root)`。按 [SDK 任务关联契约](../../../knowledge/sdk/training-workflow.mdx#agent-任务关联上下文) 获取本会话的 evaluation 关联值并提交，取得回执后在 `/workspace/agent-runs/<conversation_id>/prepare-init.json` 保存 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`。训练准备使用 purpose="training_plan"，单独评测使用 "evaluation_only"。Runtime 根据已验证产物接续训练规划。报告任务 ID，待回调后读取原目录的 report.json 和 predictions.jsonl，引用样本和结果解释路线。恢复会话时先读该回执，已完成的推理直接复用。
 
 用真实预测对照任务契约和 GT，分开看训练示例与验证样本。标出评分器、参考答案或格式约定造成的误差。按核心能力的逐项表现给出**本轮**推荐路线、样本依据和复评条件；单一总分或少量样本不足以推断全量水平。
 

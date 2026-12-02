@@ -31,6 +31,7 @@ ECHOMIND_MANAGER_DEVELOPMENT_SKILLS = (
     "avi-baseline-evaluation",
     "frozen-reward-evaluation",
     "generate-workflow-dsl",
+    "training-resource-config",
     "workflow-execution",
     "training-analysis",
 )
