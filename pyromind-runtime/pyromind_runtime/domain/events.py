@@ -9,6 +9,12 @@ from pyromind_runtime.domain.base import AwareDatetime, ContractModel, utc_now
 from pyromind_runtime.domain.content import JsonObject
 
 
+class ExecutionResource(ContractModel):
+    kind: str
+    resource_id: str
+    cluster: str
+
+
 type HarnessEventType = Literal[
     "history.synced",
     "workflow.modified",

@@ -6,6 +6,7 @@ from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.experiment_plans import PlanOwner
 from pyromind_runtime.domain.preparation import (
     PreparationState,
+    ProjectIdentity,
     ProjectView,
 )
 from pyromind_runtime.domain.reward_bundle import RewardBundle
@@ -13,6 +14,16 @@ from pyromind_runtime.domain.reward_bundle import RewardBundle
 
 class PreparationStore(Protocol):
     def initialize(self, owner: PlanOwner) -> None: ...
+
+    def ensure_identity(
+        self, owner: PlanOwner, cluster: str | None
+    ) -> ProjectIdentity: ...
+
+    def identity(self, owner: PlanOwner) -> ProjectIdentity | None: ...
+
+    def set_name(
+        self, owner: PlanOwner, name: str, *, expected: str | None = None
+    ) -> bool: ...
 
     def get(self, owner: PlanOwner) -> PreparationState: ...
 

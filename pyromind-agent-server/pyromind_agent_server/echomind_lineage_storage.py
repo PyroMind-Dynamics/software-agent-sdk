@@ -11,6 +11,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -29,7 +30,9 @@ from pyromind_agent_server.echomind_storage import (
     project_directory,
 )
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
+from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.events import ExecutionResource
 from pyromind_runtime.domain.lineage_evidence import validate_archive_document
 from pyromind_runtime.infrastructure.mounted_lineage import (
     MAX_DOCUMENT,
@@ -238,6 +241,43 @@ class ArchiveOutbox:
                 prefix=prefix,
             )
             return path
+
+    def record_resource(
+        self, conversation_id: str, resource: ExecutionResource
+    ) -> None:
+        scope = self._scope()
+        if (resource.cluster, conversation_id) != scope[1:]:
+            raise PermissionError("Resource does not belong to this archive")
+        data = resource.model_dump(mode="json")
+        key = hashlib.sha256(canonical_json_bytes(data)).hexdigest()
+        path = f"dev/resources/{key}.json"
+        data.update(
+            project_id=self.project_id,
+            conversation_id=conversation_id,
+            first_seen_at=datetime.now(UTC).isoformat(),
+        )
+        validate_archive_document(data)
+        with self._connection() as db:
+            # Replays preserve the first attachment timestamp.
+            if not self._insert(
+                db, path, scope, payload=canonical_json_bytes(data), identity=key
+            ):
+                raise ArchiveConflict("Resource belongs to a different archive binding")
+
+    def resources(self) -> list[JsonObject]:
+        if not self.db.exists():
+            return []
+        with self._reader() as db:
+            if db is None:
+                return []
+            return [
+                json.loads(row[0])
+                for row in db.execute(
+                    "SELECT payload FROM objects WHERE scope=? "
+                    "AND path LIKE 'dev/resources/%' ORDER BY rowid",
+                    (self._read_scope(),),
+                )
+            ]
 
     def entry(self, relative_path: str) -> dict[str, Any] | None:
         path = archive_path(relative_path)

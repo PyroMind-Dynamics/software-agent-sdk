@@ -21,7 +21,7 @@ from uuid import uuid4
 
 import pytest
 
-from pyromind_runtime.domain.reward_bundle import StartRewardReview, freeze_reward_files
+from pyromind_runtime.domain.reward_bundle import RewardCandidate, freeze_reward_files
 
 
 MODULE_PATH = (
@@ -2379,7 +2379,7 @@ def studio_reward(completions, *, cases):
             for row, response in zip(cases, completions, strict=True)]
 """
     files, _, _, _ = freeze_reward_files(
-        StartRewardReview(
+        RewardCandidate(
             candidate_directory="v1", judge_kind="code", requirements="Python"
         ),
         {
@@ -2404,7 +2404,7 @@ def studio_reward(completions, *, cases):
     if reviewed:
         with pytest.raises(ValueError, match="accept completions"):
             freeze_reward_files(
-                StartRewardReview(
+                RewardCandidate(
                     candidate_directory="legacy",
                     judge_kind="code",
                     requirements="Python",

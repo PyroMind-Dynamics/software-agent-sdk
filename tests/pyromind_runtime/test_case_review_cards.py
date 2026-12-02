@@ -1,11 +1,12 @@
 import hashlib
 import json
+from dataclasses import replace
 from typing import Any
 
 import pytest
 
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
-from pyromind_runtime.application.reward_reviews import case_review_card
+from pyromind_runtime.application.reward_reviews import case_review_card, read_case_html
 from pyromind_runtime.application.user_input_coordinator import (
     UserInputValidationError,
     validate_answers,
@@ -13,10 +14,10 @@ from pyromind_runtime.application.user_input_coordinator import (
 from pyromind_runtime.application.versions import Versions
 from pyromind_runtime.domain.commands import InputResponseCommand
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.errors import ProductRuntimeError
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.preparation import BaselineInputs, PreparationBaseline
-from pyromind_runtime.domain.reward_bundle import START_REWARD_REVIEW
-from pyromind_runtime.domain.user_input import PendingUserInput
+from pyromind_runtime.domain.user_input import InputHtmlArtifact, PendingUserInput
 from pyromind_runtime.infrastructure.file_artifact_snapshots import (
     FileArtifactSnapshots,
 )
@@ -101,7 +102,10 @@ def test_four_independent_visual_judgments():
         case_review_card(raw + " ", digest, baseline)
 
 
-async def test_only_reviewed_candidate_can_be_frozen(preparation_setup, tmp_path):
+@pytest.mark.parametrize("use_snapshots", [True, False])
+async def test_only_reviewed_candidate_can_be_frozen(
+    preparation_setup, tmp_path, use_snapshots
+):
     store, owner, policy = preparation_setup
     context = RequestContext(
         user_id=owner.user_id, profile_id=owner.profile_id, x_cluster="test"
@@ -112,13 +116,14 @@ async def test_only_reviewed_candidate_can_be_frozen(preparation_setup, tmp_path
     adapter.capabilities = adapter.capabilities.model_copy(
         update={"user_input_reply": True}
     )
+    snapshots = FileArtifactSnapshots(tmp_path / "artifacts")
     runtime = ConversationRuntime(
         root,
         adapter,
         preparation_store=store,
         versions=Versions(
             SQLiteVersionStore(tmp_path / "versions.db"),
-            FileArtifactSnapshots(tmp_path / "artifacts"),
+            snapshots,
         ),
     )
     try:
@@ -167,14 +172,18 @@ async def test_only_reviewed_candidate_can_be_frozen(preparation_setup, tmp_path
                 "def score_case(case,response): return 1.0"
             ),
             "rubric.json": json.dumps(
-                {"items": [{"criterion": "value"}], "aggregation": "mean"}
+                {
+                    "items": [{"criterion": "value", "evaluator": "code"}],
+                    "levels": {"pass": 1, "fail": 0},
+                    "aggregation": "mean",
+                }
             ),
             "calibration_review.json": json.dumps(
                 [
                     {
                         "case_id": "a",
                         "predictions_sha256": "1" * 64,
-                        "score": 1,
+                        "score": 0.389,
                         "summary": "数值",
                     }
                 ]
@@ -182,11 +191,13 @@ async def test_only_reviewed_candidate_can_be_frozen(preparation_setup, tmp_path
         }
         for name, content in files.items():
             (directory / name).write_text(content)
-        html = "<!doctype html><p>preview</p>"
+        html = "<!doctype html><p>原始证据</p>"
+        if use_snapshots:
+            html += "<!--" + "x" * (2 * 1024 * 1024) + "-->"
         (directory.parent / "a.html").write_text(html)
         case = {
             "case_id": "a",
-            "overall_score": 1,
+            "overall_score": 0.3889,
             "criteria": [
                 dict(
                     id="value",
@@ -214,17 +225,13 @@ async def test_only_reviewed_candidate_can_be_frozen(preparation_setup, tmp_path
                 judge_kind="code",
             )
 
-        freeze = dict(
-            candidate_directory="candidate", judge_kind="code", requirements="Python"
-        )
-
         async def review(tool, args, request_id):
             return await runtime.preparation_review(
                 scope, tool, args, request_id, context
             )
 
         with pytest.raises(PermissionError, match="not enabled"):
-            await review(START_REWARD_REVIEW, freeze, "freeze")
+            await review("request_reward_bundle_review", batch(), "freeze")
         calibration_path = directory / "calibration_review.json"
         calibration_path.unlink()
         initial = await review("review_reward_cases", batch(), "initial")
@@ -239,7 +246,7 @@ async def test_only_reviewed_candidate_can_be_frozen(preparation_setup, tmp_path
             card = await review("review_reward_cases", batch(), request_id)
             assert card.request is not None
             if request_id == "r2":
-                assert card.request.questions[0].previous_score == 1
+                assert card.request.questions[0].previous_score == 0.3889
                 assert card.request.questions[0].review_fields[0].previous_level == "1"
             product.append(
                 ProductEvent(
@@ -248,15 +255,55 @@ async def test_only_reviewed_candidate_can_be_frozen(preparation_setup, tmp_path
                     type="input.requested",
                     payload={
                         "request_id": request_id,
-                        **card.request.model_dump(mode="json"),
+                        **card.request.model_dump(
+                            mode="json",
+                            exclude=(
+                                {}
+                                if use_snapshots
+                                else {"questions": {"__all__": {"evidence_snapshot"}}}
+                            ),
+                        ),
                     },
                 )
             )
+            if use_snapshots:
+                (directory.parent / "a.html").unlink()
+                retry = await review("review_reward_cases", batch(), request_id)
+                assert retry.request is not None
+                assert (
+                    retry.request.questions[0].evidence_snapshot
+                    == card.request.questions[0].evidence_snapshot
+                )
             assert (
                 await runtime.read_input_html(scope, request_id, context, "a") == html
             )
+            if use_snapshots and request_id == "r1":
+                event = next(
+                    event
+                    for event in product.replay()
+                    if event.type == "input.requested"
+                    and event.payload.get("request_id") == request_id
+                )
+                persisted = PendingUserInput.model_validate(event.payload)
+                snapshot = persisted.questions[0].evidence_snapshot
+                assert snapshot is not None
+                restored = FileArtifactSnapshots(tmp_path / "artifacts")
+                assert (
+                    restored.read_text(snapshot, context, max_bytes=4 * 1024 * 1024)
+                    == html
+                )
+                snapshot_path = snapshots.path(snapshot.storage_ref, context)
+                snapshot_path.write_text("<p>tampered</p>")
+                with pytest.raises(ValueError, match="digest changed"):
+                    await runtime.read_input_html(scope, request_id, context, "a")
+                snapshot_path.write_text(html)
+            with pytest.raises(PermissionError):
+                await runtime.read_input_html(
+                    scope, request_id, replace(context, profile_id="foreign"), "a"
+                )
             with pytest.raises(FileNotFoundError):
                 await runtime.read_input_html(scope, request_id, context, "other")
+            (directory.parent / "a.html").write_text(html)
             answers: list[dict[str, Any]] = [dict(question_id="a", option_id=verdict)]
             if verdict == "incorrect":
                 answers[0]["corrections"] = [
@@ -307,14 +354,31 @@ async def test_only_reviewed_candidate_can_be_frozen(preparation_setup, tmp_path
                 assert store.get(owner).approved_reward is None
                 case["criteria"][0].update(machine_level="0", reason="漏读 Ø")
                 case["overall_score"] = 0
-                with pytest.raises(ValueError, match="reviewed scores"):
-                    await review("review_reward_cases", batch(), "mismatched")
                 record = json.loads(files["calibration_review.json"])
-                record[0]["score"] = 0
-                (directory / "calibration_review.json").write_text(json.dumps(record))
+                for field, value, error in (
+                    ("case_id", "foreign", "Calibration cases differ"),
+                    ("predictions_sha256", "2" * 64, "Calibration predictions differ"),
+                ):
+                    calibration_path.write_text(
+                        json.dumps([{**record[0], field: value}])
+                    )
+                    with pytest.raises(ValueError, match=error):
+                        await review("review_reward_cases", batch(), "mismatched")
+                calibration_path.write_text(files["calibration_review.json"])
         assert store.get(owner).case_review.previous_request_ids == ("initial", "r1")
         approved = store.get(owner).approved_reward
         assert approved and approved.approval_result() == card.accepted_result
+        frozen_dir = approved.snapshot.storage_ref
+        manifest = json.loads(
+            snapshots.path(f"{frozen_dir}/manifest.json", context).read_text()
+        )
+        assert manifest["calibration"][0]["score"] == case["overall_score"]
+        rubric = json.loads(
+            snapshots.path(f"{frozen_dir}/rubric.json", context).read_text()
+        )
+        assert rubric["levels"] == {"pass": 1, "fail": 0}
+        assert rubric["items"][0]["evaluator"] == "code"
+        assert rubric["items"][0]["id"]
         assert product.load_snapshot().pending_inputs == ()
     finally:
         await runtime.close()
@@ -338,5 +402,64 @@ def test_review_evidence_accepts_task_specific_html_and_rejects_changed_content(
     )
     html = f'<img src="data:image/png;base64,{image}">'
     verify_case_html(html, artifact(html), "case")
-    with pytest.raises(ValueError, match="changed"):
-        verify_case_html(html + " ", artifact(html), "case")
+    for content, error in ((None, "missing"), ("", "empty"), (html + " ", "changed")):
+        with pytest.raises(ValueError, match=error) as caught:
+            verify_case_html(content, artifact(html), "case")
+        assert artifact(html).path in str(caught.value)
+    assert artifact(html).sha256 in str(caught.value)
+    assert hashlib.sha256((html + " ").encode()).hexdigest() in str(caught.value)
+
+
+@pytest.mark.parametrize("failure", ["missing", "stale", "unavailable", "storage"])
+async def test_case_evidence_retries_reads_without_rescoring(failure):
+    html = "<p>证据</p>"
+    artifact = InputHtmlArtifact(
+        path="public_data/case.html", sha256=hashlib.sha256(html.encode()).hexdigest()
+    )
+    attempts = 0
+
+    async def read(path):
+        nonlocal attempts
+        assert path == artifact.path
+        attempts += 1
+        if attempts == 1:
+            if failure == "missing":
+                return None
+            if failure == "stale":
+                return "<p>上一版</p>"
+            if failure == "storage":
+                raise OSError("temporary storage failure")
+            raise ProductRuntimeError("harness_operation_failed", "temporarily offline")
+        return html
+
+    assert await read_case_html(read, artifact, "a") == html
+    assert attempts == 2
+
+
+async def test_case_evidence_stops_retrying_and_preserves_permission_errors():
+    artifact = InputHtmlArtifact(path="public_data/case.html", sha256="a" * 64)
+    attempts = 0
+
+    async def read(path):
+        nonlocal attempts
+        attempts += 1
+        raise OSError("storage offline")
+
+    with pytest.raises(
+        ProductRuntimeError, match="Case evidence unavailable"
+    ) as caught:
+        await read_case_html(read, artifact, "a")
+    assert caught.value.code == "reward_review_unavailable"
+    assert attempts == 3
+
+    async def forbidden(path):
+        raise PermissionError("foreign conversation")
+
+    with pytest.raises(PermissionError):
+        await read_case_html(forbidden, artifact, "a")
+
+    async def malformed(path):
+        raise ValueError("invalid snapshot manifest")
+
+    with pytest.raises(ValueError, match="invalid snapshot manifest"):
+        await read_case_html(malformed, artifact, "a")

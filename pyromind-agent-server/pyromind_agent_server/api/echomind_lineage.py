@@ -6,6 +6,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from pyromind_agent_server.api.echomind_projects import _load_project
+from pyromind_agent_server.api.router import get_product_runtime
 from pyromind_agent_server.dependencies import check_session_api_key
 from pyromind_agent_server.echomind_lineage_submission import safe_storage_uri
 from pyromind_agent_server.echomind_run_lineage import (
@@ -20,6 +21,18 @@ router = APIRouter(
     tags=["EchoMind Project lineage"],
     dependencies=[Depends(check_session_api_key)],
 )
+
+
+@router.get("/resources")
+async def resources(project_id: str, request: Request) -> dict[str, Any]:
+    context, project, _ = _load_project(request, project_id, require_cluster=True)
+    try:
+        items = await get_product_runtime(request).project_resources(
+            project.project.conversation_id, project_id, context
+        )
+    except (FileNotFoundError, PermissionError) as exc:
+        raise HTTPException(404, "Project resources not found") from exc
+    return {"items": items}
 
 
 @router.get("/runs")

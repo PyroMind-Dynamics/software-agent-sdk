@@ -4,6 +4,7 @@ import json
 
 import pytest
 from pydantic import ValidationError
+
 from pyromind_runtime.application import SnapshotProjector
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.commands import InputResponseCommand
@@ -201,6 +202,7 @@ def test_tool_json_schema_is_array_with_bounds() -> None:
     assert questions["maxItems"] == 3
     encoded = json.dumps(schema, ensure_ascii=False)
     assert "duplicate_policy" not in encoded
+    assert "evidence_snapshot" not in encoded
 
 
 def test_resolution_omits_empty_optional_fields() -> None:

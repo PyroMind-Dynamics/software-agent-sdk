@@ -117,7 +117,6 @@ from pyromind_runtime.domain.preparation import (
 from pyromind_runtime.domain.project_storage import StorageProxyConfig
 from pyromind_runtime.domain.reward_bundle import (
     GET_PROJECT_REWARD,
-    START_REWARD_REVIEW,
 )
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.domain.snapshot import (
@@ -135,6 +134,7 @@ from pyromind_runtime.ports.harness import (
     ForkSpec,
     InterruptedInputRecord,
     ProductCheckpoint,
+    ResourceReporter,
     RestoreWorkflowResult,
     RestoreWorkflowSpec,
     SessionHandle,
@@ -327,7 +327,9 @@ class PiAdapter:
         apply_workspace_quota: Callable[[Path, str], None] | None = None,
         pipeline_runs: Callable[[str], PipelineRuns] | None = None,
         workflow_call: WorkflowCall | None = None,
+        resource_reporter: ResourceReporter | None = None,
     ) -> None:
+        self._resource_reporter = resource_reporter
         if workflow_call is not None:
             raise ValueError("Historical experience workflows are unavailable")
         if getattr(sys, "frozen", False):
@@ -724,9 +726,6 @@ class PiAdapter:
                 if name in (session.config.get("tool_allowlist") or ())
             ]
         if self._preparation_review is not None and session.user_input_enabled:
-            enabled_reviews = set(session.config.get("tool_allowlist") or ())
-            if "review_reward_cases" in enabled_reviews:
-                enabled_reviews.discard(START_REWARD_REVIEW)
             specs += [
                 {
                     "name": name,
@@ -735,7 +734,7 @@ class PiAdapter:
                     "interactive": True,
                 }
                 for name, model in PREPARATION_REVIEW_TOOLS.items()
-                if name in enabled_reviews
+                if name in (session.config.get("tool_allowlist") or ())
             ]
         if self._preparation_call is not None:
             descriptions = {
@@ -1388,6 +1387,7 @@ class PiAdapter:
             "skill_allowlist": policy.skill_allowlist,
         }
         for name in (
+            "resource_scope",
             "product_instructions",
             "command_allowlist",
             "delegated_roles",
@@ -1818,6 +1818,7 @@ class PiAdapter:
                 **source.config,
                 "session_id": spec.target_conversation_id,
             }
+            target_config.pop("resource_scope", None)
             target_files.initialize(target_config)
             if sandbox_fork:
                 target_files.save_pending_sandbox_staging(
@@ -2859,8 +2860,7 @@ class PiAdapter:
             )
         )
 
-    @staticmethod
-    def _control_tool_context(session: _PiSession) -> ToolExecutionContext:
+    def _control_tool_context(self, session: _PiSession) -> ToolExecutionContext:
         return ToolExecutionContext(
             conversation_id=session.session_id,
             workspace_root=session.workspace_root,
@@ -2868,6 +2868,8 @@ class PiAdapter:
             model_configuration=session.model_configuration,
             extra=session.extra,
             sdk_secrets=session.sdk_secrets,
+            resource_scope=session.config.get("resource_scope"),
+            resource_reporter=self._resource_reporter,
         )
 
     async def _execute_business_tool(
@@ -3443,6 +3445,7 @@ def _session_config(spec: SessionSpec) -> dict[str, Any]:
     )
     return {
         "session_id": spec.conversation_id,
+        **({"resource_scope": spec.resource_scope} if spec.resource_scope else {}),
         "product_instructions": spec.product_instructions,
         "profile_id": spec.profile_id,
         "command_allowlist": spec.command_allowlist,

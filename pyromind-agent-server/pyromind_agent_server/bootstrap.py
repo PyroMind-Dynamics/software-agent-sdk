@@ -66,6 +66,7 @@ from pyromind_agent_server.task_monitor_worker import TOKEN_ENV
 from pyromind_agent_server.training_metric_source import PlatformTrainingMetricSource
 from pyromind_agent_server.workflow_status import set_workflow_status_dispatcher
 from pyromind_agent_server.workflow_status_dispatcher import WorkflowStatusDispatcher
+from pyromind_common.sdk.utils.short_title import generate_short_title
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.pipeline_runs import PipelineRuns
 from pyromind_runtime.application.task_monitor import TaskMonitor
@@ -75,6 +76,7 @@ from pyromind_runtime.domain.capabilities import ResourceLimits
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.echomind_resources import RuntimeResourceProposalArguments
+from pyromind_runtime.domain.events import ExecutionResource
 from pyromind_runtime.domain.task_correlation import TaskCorrelation
 from pyromind_runtime.domain.versions import VersionToolRequest
 from pyromind_runtime.domain.workflow_execution import DatasetRecipeReceipt
@@ -156,9 +158,22 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
 
     terminal_backend = resolve_pi_terminal_backend()
     config = getattr(app.state, "config", None)
+
+    async def record_resource(
+        scope: str,
+        conversation_id: str,
+        context: RequestContext,
+        resource: ExecutionResource,
+    ) -> None:
+        assert isinstance(runtime, ConversationRuntime)
+        await runtime.record_execution_resource(
+            scope, conversation_id, context, resource
+        )
+
     pi_adapter = PiAdapter(
         service.conversations_dir,
         terminal_backend=terminal_backend,
+        resource_reporter=record_resource,
         platform_sdk_enabled=(
             config.platform_sdk_enabled if isinstance(config, Config) else True
         ),
@@ -212,6 +227,7 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
         development_lineage=build_development_archive(projects_root, versions),
         default_harness_id=backend,
         preparation_store=preparation_store,
+        title_generator=generate_short_title,
         graph_repair_submitter=GraphRepairProposals(projects_root),
         experiment_index=SQLExperimentIndex(preparation_store.engine)
         if preparation_store is not None

@@ -17,6 +17,7 @@ projects = Table(
     Column("conversation_id", String(128), nullable=False),
     Column("cluster", String(255)),
     Column("profile_id", String(128)),
+    Column("name", String(80)),
     Column("creation_command_id", String(128)),
     Column("workflow_plan_path", String(4096)),
 )

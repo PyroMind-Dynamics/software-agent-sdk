@@ -1,6 +1,7 @@
 """Real Pi calls with model responses supplied by a local streaming server."""
 
 import asyncio
+import hashlib
 import json
 from dataclasses import replace
 
@@ -21,7 +22,7 @@ from pyromind_runtime.domain.commands import (
 )
 from pyromind_runtime.domain.content import JsonObject, TextContent
 from pyromind_runtime.domain.context import RequestContext
-from pyromind_runtime.domain.reward_bundle import START_REWARD_REVIEW
+from pyromind_runtime.domain.preparation import BaselineInputs, PreparationBaseline
 from pyromind_runtime.infrastructure.file_artifact_snapshots import (
     FileArtifactSnapshots,
 )
@@ -219,7 +220,7 @@ async def test_reward_review_freezes_the_approved_bytes_and_registers_once(
     async def respond(request):
         calls.append(await request.json())
         if len(calls) == 1:
-            return stream(START_REWARD_REVIEW, review_arguments, "review")
+            return stream("review_reward_cases", review_arguments, "review")
         if len(calls) == 2:
             answer = json.loads(calls[-1]["messages"][-1]["content"])
             assert answer["status"] == "approved"
@@ -273,7 +274,7 @@ async def test_reward_review_freezes_the_approved_bytes_and_registers_once(
                     tool_allowlist=(
                         "ask_user",
                         "set_preparation_plan",
-                        START_REWARD_REVIEW,
+                        "review_reward_cases",
                     ),
                     development_tool_allowlist=("read",),
                     delegated_roles=(DelegatedRole(name="eval"),),
@@ -303,17 +304,80 @@ async def test_reward_review_freezes_the_approved_bytes_and_registers_once(
                     "def parse_record(record):\n    return record\n"
                     "def score_case(case, response):\n    return 1.0\n"
                 ),
-                "calibration_review.json": (
-                    '[{"case_id":"case-1","score":1,'
-                    '"summary":"Supported reason, user agreed."}]'
-                ),
             }.items():
                 (candidate / name).write_text(content, encoding="utf-8")
+
+            baseline = PreparationBaseline(
+                run_id="init",
+                status="completed",
+                cluster="test-cluster",
+                output_dir="/out",
+                predictions_sha256="1" * 64,
+                sample_ids=("case-1",),
+                request=BaselineInputs(
+                    source_path="/source",
+                    dataset_path="/eval.jsonl",
+                    dataset_sha256="a" * 64,
+                    model_path="base",
+                    task_prompt=original_task,
+                    dataset_mapping={},
+                ),
+            )
+            current = store.get(owner)
+            store.save(
+                owner,
+                current.model_copy(update={"baseline": baseline}),
+                current.revision,
+            )
+            html = "<p>Supported reason</p>"
+            (candidate.parent / "case.html").write_text(html)
+            raw = json.dumps(
+                {
+                    "baseline_run_id": "init",
+                    "predictions_sha256": "1" * 64,
+                    "cases": [
+                        {
+                            "case_id": "case-1",
+                            "overall_score": 1,
+                            "html_artifact": {
+                                "path": "public_data/rubric_work/case.html",
+                                "sha256": hashlib.sha256(html.encode()).hexdigest(),
+                            },
+                            "criteria": [
+                                {
+                                    "id": "reason",
+                                    "label": "Reason matches evidence",
+                                    "levels": ["pass", "fail"],
+                                    "machine_level": "pass",
+                                    "reason": "Supported reason",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            )
+            (candidate.parent / "batch.json").write_text(raw)
+            review_arguments.update(
+                batch_path="public_data/rubric_work/batch.json",
+                batch_sha256=hashlib.sha256(raw.encode()).hexdigest(),
+            )
+            (candidate / "calibration_review.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "case_id": "case-1",
+                            "score": 1,
+                            "predictions_sha256": "1" * 64,
+                            "summary": "Supported reason, user agreed.",
+                        }
+                    ]
+                )
+            )
 
             with pytest.raises(PermissionError):
                 await runtime.preparation_review(
                     scope,
-                    START_REWARD_REVIEW,
+                    "review_reward_cases",
                     review_arguments,
                     "foreign",
                     replace(context, profile_id="foreign"),
@@ -364,7 +428,11 @@ async def test_reward_review_freezes_the_approved_bytes_and_registers_once(
                             "request_id": pending.request_id,
                             "status": "answered",
                             "answers": [
-                                {"question_id": "reward_bundle", "option_id": "approve"}
+                                {"question_id": "case-1", "option_id": "correct"},
+                                {
+                                    "question_id": "reward_bundle",
+                                    "option_id": "approve",
+                                },
                             ],
                         }
                     ),
@@ -388,10 +456,10 @@ async def test_reward_review_freezes_the_approved_bytes_and_registers_once(
                 patch.setattr(version_store, "reserve_version", unavailable)
                 with pytest.raises(OSError, match="temporarily unavailable"):
                     await runtime.submit_command(scope, command, context)
-                assert runtime._store(scope).permits_tool(START_REWARD_REVIEW)
+                assert runtime._store(scope).permits_tool("review_reward_cases")
             receipt = await runtime.submit_command(scope, command, context)
             assert receipt.status == "completed"
-            assert not runtime._store(scope).permits_tool(START_REWARD_REVIEW)
+            assert not runtime._store(scope).permits_tool("review_reward_cases")
             assert await runtime.submit_command(scope, command, context) == receipt
             project = await runtime.get_project(scope, context)
             assert project is not None and project.reward_bundle is not None

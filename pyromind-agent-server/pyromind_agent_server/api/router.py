@@ -122,6 +122,7 @@ async def configure_session(
                 ),
                 command_allowlist=profile.command_allowlist,
                 preparation_policy=profile.preparation_policy,
+                create_project_on_open=profile.create_project_on_open,
             ),
             context,
         )
@@ -279,6 +280,7 @@ def create_product_router(
             command_allowlist=profile.command_allowlist,
             delegated_roles=profile.delegated_roles,
             preparation_policy=profile.preparation_policy,
+            create_project_on_open=profile.create_project_on_open,
         )
         try:
             snapshot = await get_product_runtime(request).create_conversation(
@@ -519,6 +521,8 @@ def create_product_router(
             return JSONResponse(
                 {"html": html}, headers={"Cache-Control": "private, no-store"}
             )
+        except ProductRuntimeError as exc:
+            raise _product_error(exc) from exc
         except (FileNotFoundError, PermissionError, ProductStoreError) as exc:
             raise _not_found(conversation_id) from exc
         except ValueError as exc:

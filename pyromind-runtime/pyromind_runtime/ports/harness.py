@@ -10,7 +10,7 @@ from pyromind_runtime.domain.capabilities import HarnessCapabilities, ResourceLi
 from pyromind_runtime.domain.commands import ProductCommand
 from pyromind_runtime.domain.content import ContentBlock, JsonObject
 from pyromind_runtime.domain.context import RequestContext
-from pyromind_runtime.domain.events import HarnessEvent
+from pyromind_runtime.domain.events import ExecutionResource, HarnessEvent
 from pyromind_runtime.domain.preparation import PreparationPolicy
 from pyromind_runtime.domain.project_storage import StorageProxyConfig
 from pyromind_runtime.domain.session_policy import SessionPolicy
@@ -22,6 +22,11 @@ from pyromind_runtime.domain.task_correlation import TaskCorrelation
 from pyromind_runtime.ports.storage import DatasetReplayReader, WorkflowStorageReader
 
 
+type ResourceReporter = Callable[
+    [str, str, RequestContext, ExecutionResource], Awaitable[None]
+]
+
+
 class DelegatedRole(ContractModel):
     """Authorize an adapter-provided role and its tools and skills."""
 
@@ -31,6 +36,8 @@ class DelegatedRole(ContractModel):
 
 
 class SessionSpec(ContractModel):
+    create_project_on_open: bool = False
+    resource_scope: str | None = None
     conversation_id: str = Field(min_length=1)
     user_id: str = Field(min_length=1)
     workspace_root: str = Field(min_length=1)

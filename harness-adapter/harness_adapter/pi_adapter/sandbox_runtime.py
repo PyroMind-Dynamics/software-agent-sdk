@@ -766,6 +766,7 @@ class SandboxExecutionManager:
             sandbox = await self._create(client, settings, context.conversation_id)
             prepare = True
 
+        await context.record_resource("sandbox", sandbox.id)
         if prepare:
             # The sandbox name is derived from the conversation, so record the
             # container before its workspace is ready: a retry has to repair

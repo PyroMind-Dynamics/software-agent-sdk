@@ -153,11 +153,17 @@ class FileArtifactSnapshots:
             with path.open("rb") as stream:
                 stream.read(1)
 
-    def read_text(self, result: SnapshotResult, context: RequestContext) -> str:
+    def read_text(
+        self,
+        result: SnapshotResult,
+        context: RequestContext,
+        *,
+        max_bytes: int = 2 * 1024 * 1024,
+    ) -> str:
         self.verify(result, context)
         path = self.path(result.storage_ref, context)
-        if not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
-            raise ValueError("text comparison requires a file under 2 MiB")
+        if not path.is_file() or path.stat().st_size > max_bytes:
+            raise ValueError(f"snapshot text exceeds the {max_bytes} byte read limit")
         return path.read_text(encoding="utf-8")
 
     def file_sizes(
