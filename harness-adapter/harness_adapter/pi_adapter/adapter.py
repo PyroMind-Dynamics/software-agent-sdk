@@ -593,6 +593,10 @@ class PiAdapter:
                     {
                         "mode": mode,
                         "role": role,
+                        "conversation_id": handle.session_id,
+                        "stage_observation_directory": str(
+                            session.workspace_root / ".observability" / "stage-reports"
+                        ),
                         "model": {
                             **session.config["model"],
                             "api_key": _api_key(session.model_configuration),

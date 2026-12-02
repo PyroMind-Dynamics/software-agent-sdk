@@ -1,4 +1,5 @@
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -16,10 +17,12 @@ from harness_adapter.pi_adapter.business_tool_host import (
 from harness_adapter.pi_adapter.fixed_actor import FixedActorExecutionManager
 from harness_adapter.pi_adapter.persistence import PiSessionFiles
 from harness_adapter.pi_adapter.sdk_environment import (
+    PLATFORM_SDK_INSTRUCTIONS,
     SDK_ATOMIC_TOOL_NAMES,
     SDK_REMOTE_STORAGE_TOOL_NAMES,
 )
 from pyromind_agent_server.agent_profiles.pyromind import PYROMIND_TOOL_ALLOWLIST
+from pyromind_common.platform.workflows import submit_workflow
 from pyromind_common.tools.data_preparation.platform_submit import (
     TASK_ASSOCIATION_DIRNAME,
     DataPreparationTaskAssociation,
@@ -57,6 +60,18 @@ _MIGRATED_SUBMISSION_TOOLS = frozenset(
         "df_submit_evaluation",
     }
 )
+
+
+def test_sdk_instructions_provide_executable_client_and_submission_imports():
+    examples = re.findall(
+        r"```python\n(.*?)\n```", PLATFORM_SDK_INSTRUCTIONS, flags=re.DOTALL
+    )
+    assert examples
+    namespace: dict[str, object] = {}
+    for example in examples:
+        exec(compile(example, "<platform-sdk-instructions>", "exec"), namespace)
+    assert namespace["PyroMindAPIClient"] is PyroMindAPIClient
+    assert namespace["submit_workflow"] is submit_workflow
 
 
 @pytest.fixture

@@ -28,7 +28,74 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 
 用户要审阅训练方案时，Prepare 先执行原 Init。当前输入、指令、基模足以推理即可提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。按 [inference-evaluation](../inference-evaluation/SKILL.md) 走 `pyromind_common.platform.evaluation.stage_evaluation` → `validate_workflow_dsl` → `pyromind_common.platform.workflows.submit_workflow`。AVI 质检另读 [AVI 基线口径](../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。未指定 Storage 基模时按中心仓标识 clone，缺少业务选择时给出选项。
 
-有 GT 时用原 Init 评分并产出 HTML 和逐条预测；评分口径待校准时可用 `mode="baseline_predictions"`、`task_prompt` 和 `baseline_dataset_sha256` 先保存预测。采用视觉 Judge 的 rubric-RL 可以直接在原图上生成预测，无需先为整批补写参考答案。标签来源作为评审证据保留，模型预标注不能当作人工 GT。模型生成前确认训练、校准与独立测试的来源分组。保持原任务指令和输入图片不变。挂载环境以本会话的工作目录为 root，使用 `pyromind_common.platform.preparation.StagingDirectory.mounted(root / "public_data" / "init" / str(run_id))`。runtime_dir 为 `root / ".agents/skills/inference-evaluation/scripts"`，校验 DSL 传 `staged.workflow_path.relative_to(root)`。从 `PYROMIND_TASK_CONTEXTS` 的 JSON 映射读取本会话的 `evaluation` 关联值并提交，取得回执后在 `/workspace/agent-runs/<conversation_id>/prepare-init.json` 保存 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`。训练准备使用 purpose="training_plan"，单独评测使用 "evaluation_only"。Runtime 根据已验证产物接续训练规划。报告任务 ID，待回调后读取原目录的 report.json 和 predictions.jsonl，引用样本和结果解释路线。恢复会话时先读该回执，已完成的推理直接复用。
+有 GT 时用原 Init 评分并产出 HTML 和逐条预测。待校准时可用 `mode="baseline_predictions"`、`task_prompt` 和 `baseline_dataset_sha256` 保存预测。视觉 Judge 可在原图上生成预测。保留标签来源，区分机器预测与人工 GT，核对训练、校准与独立测试分组，保持原任务指令和输入图片。
+
+必要输入齐全后直接准备；只有具体验证错误才定向查对应字段，不预先反复导出 schema 或源码。
+下面是 prediction-only Init 模板，保留上面的 GT 评分与冻结 Reward 分支。
+`source_path` 是已核对的代表性 JSONL 绝对路径；`model_path`、`model_source`、
+`task_prompt`、`gpu_product`、`gpu_count` 使用本轮已确认值。此例映射 `user_prompt`、
+`images`；实际为结构化消息时将数据映射改为 `{"messages_field": "messages"}`。
+终端保持当前会话起始目录；同一 UUID 的配置输入在 `inputs/`，冻结输出在 `runs/`。
+
+```python
+import hashlib
+from pathlib import Path
+from uuid import uuid4
+from pyromind_common.platform.evaluation import stage_evaluation
+from pyromind_common.platform.evaluation_core import (
+    DatasetMapping, EvaluationConfig, EvaluationOptions,
+)
+from pyromind_common.platform.preparation import LocalFiles, StagingDirectory
+
+root = Path.cwd()
+run_id = uuid4()
+base = root / "public_data" / "init"
+inputs = base / "inputs" / str(run_id)
+inputs.mkdir(parents=True)
+dataset_config = DatasetMapping.model_validate({
+    "user_prompt_field": "user_prompt", "media_field": "images",
+})
+evaluation_config = EvaluationConfig.model_validate({
+    "mode": "baseline_predictions", "task_prompt": task_prompt,
+    "baseline_dataset_sha256": hashlib.sha256(Path(source_path).read_bytes()).hexdigest(),
+    "model_source": model_source,
+})
+for name, config in (("dataset_config", dataset_config),
+                     ("evaluation_config", evaluation_config)):
+    (inputs / f"{name}.json").write_text(config.model_dump_json(), encoding="utf-8")
+options = EvaluationOptions.model_validate({
+    "operation": "inference", "input_path": source_path, "model_path": model_path,
+    "dataset_config_path": str((inputs / "dataset_config.json").relative_to(root)),
+    "evaluation_config_path": str((inputs / "evaluation_config.json").relative_to(root)),
+    "gpu_product": gpu_product, "gpu_count": gpu_count,
+})
+staging = StagingDirectory.mounted(base / "runs" / str(run_id))
+staged = stage_evaluation(
+    options, files=LocalFiles(root), staging=staging, run_id=run_id,
+    runtime_dir=root / ".agents/skills/inference-evaluation/scripts",
+)
+print(staged.name, staged.workflow_path.relative_to(root), run_id, staging.storage)
+```
+
+执行参数只放在 `EvaluationOptions`；字段映射只放在 `dataset_config.json`；
+`mode/task_prompt/generation/model_source` 等只放在 `evaluation_config.json`。
+复用现有 `model_validate` 错误中的字段位置修正对应对象或文件，不混到另一层。
+
+用 `staged.workflow_path.relative_to(root)` 和 `staged.name` 调用 `validate_workflow_dsl`。仅在取得有效的 `validated_workflow_path` 后提交，`workflow_name` 为 `staged.name`，`out_id` 来自 `PYROMIND_TASK_CONTEXTS` 映射的 `evaluation`。
+
+```python
+import json
+from pathlib import Path
+from pyromind_sdk import PyroMindAPIClient
+from pyromind_common.platform.workflows import submit_workflow
+workflow = json.loads(Path(validated_workflow_path).read_text(encoding="utf-8"))
+with PyroMindAPIClient(max_retries=0) as client:
+    task = submit_workflow(client, workflow, out_id=out_id, name=workflow_name)
+print(task.task_id, task.status)
+```
+
+在 `/workspace/agent-runs/<conversation_id>/prepare-init.json` 保存 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`。产物目录为 `staging.storage`，训练准备使用 `purpose="training_plan"`，单独评测使用 `"evaluation_only"`。
+报告任务 ID，等待回调后读原目录的 report.json 和 predictions.jsonl。恢复先读回执，复用已完成的推理。Runtime 根据已验证产物接续规划。
 
 用真实预测对照任务契约和 GT，分开看训练示例与验证样本。标出评分器、参考答案或格式约定造成的误差。按核心能力的逐项表现给出**本轮**推荐路线、样本依据和复评条件；单一总分或少量样本不足以推断全量水平。
 

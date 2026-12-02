@@ -117,7 +117,9 @@ class StagingDirectory:
             if target.read_bytes() != content:
                 raise ValueError(
                     f"Frozen input changed: {name} at {target}; "
-                    "use a new local staging directory as well as a new Storage path"
+                    "keep source configurations outside the staging output directory. "
+                    "To change frozen assets, use a new local staging directory "
+                    "and Storage path."
                 )
             return target
         try:

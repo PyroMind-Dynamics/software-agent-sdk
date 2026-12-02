@@ -5,13 +5,38 @@ description: 已激活的 rubric-RL Project 使用冻结 Reward 执行 Init 基�
 
 通过 `get_project_reward` 核对冻结版本；Studio 评分使用该版本的唯一 Reward 条目，权重为 1。按 [inference-evaluation](../inference-evaluation/SKILL.md)
 保留预测、评分、报告与冻结版本的准备契约。
-用 `pyromind_common.platform.evaluation_core.EvaluationOptions` 校验业务参数，
-将已授权的 Reward 快照作为 `frozen_reward` 传给
-`pyromind_common.platform.evaluation.stage_evaluation` 冻结输入和 DSL。
-把 `staged.workflow_path` 转成工作区相对路径，与 `staged.name` 一起交给
-`validate_workflow_dsl`；读取返回的 `validated_workflow_path` 实际图，再用
-`pyromind_common.platform.workflows.submit_workflow` 提交。
-出现 `artifact_unavailable` 时即使 valid=true 也停止，不重构或重写图绕过。
+已授权执行时，`options` 使用本次已校验的 `EvaluationOptions`，`frozen_reward` 使用已绑定的 Reward 快照。
+`root` 为当前会话终端的起始目录（`Path.cwd()`），`staging`、`run_id` 为本次运行目录和 UUID。独立测试用下文的 `selection`，
+其余场景取 `None`。
+
+```python
+from pyromind_common.platform.evaluation import stage_evaluation
+from pyromind_common.platform.preparation import LocalFiles
+
+staged = stage_evaluation(
+    options, files=LocalFiles(root), staging=staging, run_id=run_id,
+    runtime_dir=root / ".agents/skills/inference-evaluation/scripts",
+    frozen_reward=frozen_reward, selection=selection,
+)
+print(staged.name, staged.workflow_path.relative_to(root), run_id, staging.storage)
+```
+
+将 `staged.workflow_path.relative_to(root)` 和 `staged.name` 传给 `validate_workflow_dsl`。
+出现 `artifact_unavailable` 时停止。使用校验返回的 `validated_workflow_path`，`workflow_name` 取 `staged.name`。
+从 `PYROMIND_PROJECT_EXECUTIONS` 选择当前任务和尝试提供的 `out_ids["evaluation"]` 作为 `out_id`。
+
+```python
+import json
+from pathlib import Path
+from pyromind_sdk import PyroMindAPIClient
+from pyromind_common.platform.workflows import submit_workflow
+
+workflow = json.loads(Path(validated_workflow_path).read_text(encoding="utf-8"))
+with PyroMindAPIClient(max_retries=0) as client:
+    task = submit_workflow(client, workflow, out_id=out_id, name=workflow_name)
+print(task.task_id, task.status)
+```
+
 worker 校验包摘要后调用 `reward.py`。
 
 - Project 绑定了 Prepare 基线且已完成冻结重评时，直接读取 baseline.scoring.output_dir 下的 batch_result.json 和 steps/0/predictions.jsonl。核对逐条样本 ID、预测文件摘要、reward_manifest_sha256 和零新增生成请求，再执行计划中的入口任务。旧 Project 计划内的 Init 基线用 `operation="inference"`。评测配置写 `mode: "agent_rubric"`、模型来源和生成设置，省略 `rubrics`。Dataset Mapping 对应真实的输入和稳定 case ID，可以省略 `reference_field`。推理使用冻结任务提示和输入消息。

@@ -33,9 +33,42 @@ description: >-
 `mount_path`，它与当前 terminal 的本地路径不同。创建后保留返回 ID，默认等
 600 秒；未 running 不重复创建。运行实例先 pause 并确认状态，再删除。
 
+创建示例使用已确认的 `sandbox_name` 和 `sandbox_image`；等待返回布尔值，
+超时后保留同一 ID，不重复创建：
+
+```python
+from pyromind_sdk import PyroMindAPIClient
+from pyromind_sdk.client.models import ResourceConfig, SandboxRequest, SandboxType
+with PyroMindAPIClient(max_retries=0) as client:
+    sandbox = client.sandboxes.create(SandboxRequest(
+        name=sandbox_name, sandbox_type=SandboxType.CUSTOM, image=sandbox_image,
+        resources=ResourceConfig(cpu="4", memory="8Gi"),
+    ))
+    print(sandbox.id, sandbox.status)
+    print(client.sandboxes.wait_for_sandbox_status(
+        sandbox.id, target_status="running", timeout=600))
+```
+
+读取、执行使用已确认 running 的 `sandbox_id`；`file_path`、`mount_path` 均为该容器内路径：
+
+```python
+from pyromind_sdk import PyroMindAPIClient
+with PyroMindAPIClient(max_retries=0) as client:
+    data = client.sandboxes.read_file(sandbox_id, file_path)
+    print(data.decode("utf-8")[:2000])
+    for event in client.sandboxes.exec_command_stream(
+        sandbox_id, ["pwd"], cwd=mount_path, timeout=60, tty=False,
+    ):
+        if event.type == "exit":
+            print("exit", event.returncode)
+        elif event.type in {"stdout", "stderr"}:
+            print(event.data)
+```
+
 命令显式设置 cwd 和超时，默认沿用 60 秒；非零退出码是失败，无 exit 的断流或超时
 是结果未确认。长任务保存 PID，用后续命令查询状态和日志，不重复启动。
 任务成功或失败都释放自己创建的容器，除非用户要求保留；失败时报告未释放的 ID。
+删除已有实例或文件须有用户明确授权；先确认实际目标，不能把创建或读取示例顺带扩展为删除。
 
 ## Storage 文件直接落位
 

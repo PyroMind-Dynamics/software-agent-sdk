@@ -86,6 +86,12 @@ class PyromindEvaluationStorage(EvaluationStorage):
             f"/{RUN_MANIFEST_NAME}"
         ):
             max_bytes = self._max_manifest_bytes
+        return self._read(path, max_bytes, self._read_attempts)
+
+    def read_bounded(self, path: str, max_bytes: int) -> bytes:
+        return self._read(path, max_bytes, attempts=1)
+
+    def _read(self, path: str, max_bytes: int, attempts: int) -> bytes:
         try:
             return download_file_from_pyromind(
                 storage_path=path,
@@ -93,7 +99,7 @@ class PyromindEvaluationStorage(EvaluationStorage):
                 headers=self._headers,
                 timeout=self._timeout,
                 max_bytes=max_bytes,
-                attempts=self._read_attempts,
+                attempts=attempts,
             )
         except StorageFileNotFoundError as exc:
             raise EvaluationStorageMissingError(

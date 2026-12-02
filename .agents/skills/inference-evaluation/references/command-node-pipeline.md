@@ -35,9 +35,14 @@ served_model_name 来自服务契约，默认 default，不从 checkpoint 路径
 `stage_evaluation` 不发 HTTP、不提交平台任务；返回的 `StagedEvaluation` 包含
 `name`、`dsl`、`workflow_path`、`frozen_files` 和 `requires_inference`。
 
-Prepare 的 prediction-only Init 复用同一入口。以下代码在本会话 terminal 的起始目录运行，`options_dict` 使用上表字段，配置文件路径相对此目录。记录 run_id 与 `staging.storage`，供提交回执和回调核验使用。
+Prepare 的 prediction-only Init 复用同一入口。以下新运行示例在本会话 terminal 的起始
+目录运行。`options_dict` 使用上表的输入、模型和资源字段；`dataset_config` 是输入字段
+映射对象，`evaluation_config` 是评分或生成配置对象，分别保存后通过两个配置路径传入。
+源配置放在 `public_data/init/inputs/<run_id>/`，SDK 冻结输出放在
+`public_data/init/runs/<run_id>/`；不预写冻结输出中的同名 JSON。
 
 ```python
+import json
 from pathlib import Path
 from uuid import uuid4
 from pyromind_common.platform.evaluation import stage_evaluation
@@ -46,20 +51,51 @@ from pyromind_common.platform.preparation import LocalFiles, StagingDirectory
 
 root = Path.cwd()
 run_id = uuid4()
-staging = StagingDirectory.mounted(root / "public_data" / "init" / str(run_id))
+inputs = root / "public_data/init/inputs" / str(run_id)
+inputs.mkdir(parents=True, exist_ok=True)
+(inputs / "dataset_config.json").write_text(json.dumps(dataset_config), encoding="utf-8")
+(inputs / "evaluation_config.json").write_text(json.dumps(evaluation_config), encoding="utf-8")
+options = EvaluationOptions.model_validate({
+    **options_dict,
+    "dataset_config_path": str((inputs / "dataset_config.json").relative_to(root)),
+    "evaluation_config_path": str((inputs / "evaluation_config.json").relative_to(root)),
+})
+staging = StagingDirectory.mounted(root / "public_data/init/runs" / str(run_id))
 staged = stage_evaluation(
-    EvaluationOptions.model_validate(options_dict),
+    options,
     files=LocalFiles(root), staging=staging, run_id=run_id,
     runtime_dir=root / ".agents/skills/inference-evaluation/scripts",
 )
 print(staged.name, staged.workflow_path.relative_to(root), run_id, staging.storage)
 ```
 
+记录 `run_id` 与 `staging.storage`，供提交回执和回调核验使用。恢复已有运行时沿用原
+`run_id`、目录和冻结配置，不按此新运行示例重新生成目录。
+
+## 提交已校验评测
+
 将 `staging.local` 放在当前工作区内，用工作区相对路径调用
 `validate_workflow_dsl(dsl_path=staged.workflow_path.relative_to(root), name=staged.name)`。
-从返回的 `validated_workflow_path` 读取实际图，交给
-`pyromind_common.platform.workflows.submit_workflow`。
-校验未提供实际图时停止；保存返回的 `task_id`、`run_id` 和 `output_dir`。
+校验未提供实际图时停止。从返回的 `validated_workflow_path` 读取实际图，客户端从
+`pyromind_sdk` 导入；Init 和 Eval 使用本次 `evaluation` 关联值。Project 任务使用对应
+task/attempt 提供的完整关联值。
+
+```python
+import json
+import os
+from pathlib import Path
+
+from pyromind_sdk import PyroMindAPIClient
+from pyromind_common.platform.workflows import submit_workflow
+
+workflow = json.loads(Path(validated_workflow_path).read_text())
+out_id = json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["evaluation"]
+with PyroMindAPIClient(max_retries=0) as client:
+    task = submit_workflow(client, workflow, out_id=out_id)
+print(json.dumps({"task_id": task.task_id, "status": task.status}))
+```
+
+保存返回的 `task_id`、准备时记录的 `run_id` 和 `output_dir`。
 storage 和 checkpoint 的 full 模型使用 Inference → CPU；
 clone 使用 CloneAndCacheModel → Inference → CPU；
 download 使用 DownloadAndCacheModel → Inference → CPU；

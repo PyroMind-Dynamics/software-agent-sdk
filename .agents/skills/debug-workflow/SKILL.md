@@ -38,8 +38,25 @@ bash/Python 执行声明式 `workflow.py`。正式运行使用 workflow-executio
 
 ## 提交与回调
 
-用 `pyromind_common.platform.workflows.DebugBudget.load(Path(os.environ["PYROMIND_DEBUG_STATE_PATH"]))` 读取共享预算，
-调用 `pyromind_common.platform.workflows.submit_debug_workflow(client, workflow, out_id=out_id, budget=budget, validated=True)` 提交。
+已获用户调试授权、取得测试校验返回的有效 `validated_workflow_path` 后提交一次：
+
+```python
+import json
+import os
+from pathlib import Path
+from pyromind_sdk import PyroMindAPIClient
+from pyromind_common.platform.workflows import DebugBudget, submit_debug_workflow
+
+workflow = json.loads(Path(validated_workflow_path).read_text(encoding="utf-8"))
+out_id = json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["workflow_debug"]
+budget = DebugBudget.load(Path(os.environ["PYROMIND_DEBUG_STATE_PATH"]))
+with PyroMindAPIClient(max_retries=0) as client:
+    task = submit_debug_workflow(
+        client, workflow, out_id=out_id, budget=budget, validated=True,
+    )
+print(task.task_id, task.status)
+```
+
 该函数固定 `execution_mode=test`，受理后在文件锁内更新并保存预算。
 使用当前环境提供的调试关联；不要另建计数器。预算保存失败但带实际任务 ID 时只修预算，不再创建任务。
 提交成功返回 `task_id` 和初始状态；告知已提交后结束本轮，

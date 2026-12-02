@@ -52,6 +52,62 @@ python3 .agents/skills/data-processing/scripts/preparation/verify_training_split
 `pyromind_common.platform.workflows.submit_workflow`；
 多片任务使用 `pyromind_common.platform.workflows.submit_workflow_batch`。
 
+## SDK 最小示例
+
+从当前会话目录运行；`files=LocalFiles(Path.cwd())`，`runtime_dir` 指向本 Skill 的 `scripts/preparation`，每个入口各用独立的新 UUID 和会话内挂载目录。
+按当前阶段只选对应入口。`options`、`sample_options`、`replay_options` 为已确认的 `PipelineOptions`；后两者用 full 模式、导出脚本和小样路径。`train_fields`、`train_uses_validation` 使用已确认的 Train 契约。
+
+准备平台图时只冻结文件，不执行小样或提交任务：
+
+```python
+from pyromind_common.platform.preparation import prepare_pipeline
+graph = prepare_pipeline(
+    options, files=files, staging=staging, runtime_dir=runtime_dir,
+    run_id=run_id,
+)
+print(graph["name"], staging.storage)
+```
+
+研发时验证独立小样，使用本批的 `sample_id` 和新目录 `sample_staging`：
+
+```python
+from pyromind_common.platform.preparation import run_pipeline_locally
+sample = run_pipeline_locally(
+    sample_options, files=files, staging=sample_staging,
+    runtime_dir=runtime_dir, run_id=sample_id, train_fields=train_fields,
+    train_uses_validation=train_uses_validation,
+)
+print(sample["train_path"], sample["validation_path"])
+```
+
+仅在固化成功研发配方时使用回放入口；`replay_options.replay_of_task_id` 须引用原成功
+Dataset 任务，每批用独立输入、`replay_id` 和新目录 `replay_staging`：
+
+```python
+from pyromind_common.platform.preparation import verify_pipeline_locally
+proof = verify_pipeline_locally(
+    replay_options, files=files, staging=replay_staging,
+    runtime_dir=runtime_dir, run_id=replay_id, train_fields=train_fields,
+    train_uses_validation=train_uses_validation,
+)
+print(proof)
+```
+
+获准平台执行后，读取校验工具返回的实际图路径；已有明确任务关联时原样使用该值：
+
+```python
+import json
+import os
+from pathlib import Path
+from pyromind_sdk import PyroMindAPIClient
+from pyromind_common.platform.workflows import submit_workflow
+workflow = json.loads(Path(validated_workflow_path).read_text())
+out_id = json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["data_preparation"]
+with PyroMindAPIClient(max_retries=0) as client:
+    task = submit_workflow(client, workflow, out_id=out_id)
+    print(task.task_id, task.status)
+```
+
 ## 范式路由（先做这一步）
 
 | 需求特征 | 处理范式 | playbook |

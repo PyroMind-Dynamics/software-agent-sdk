@@ -68,6 +68,11 @@ GPU 按任务实际需求选择：结合模型规模与精度、上下文长度�
 不要默认使用 H200；仅在较小卡无法满足显存或必要性能要求，或用户明确指定时选用，
 并简述选卡依据。样本量大不直接等于需要大卡，可通过分批、降低并发控制资源需求。
 
+优先复用已确认的资源配置和本轮校验结果。缺少 GPU 枚举或资源字段时，只查当前节点
+定义或依据校验反馈补齐，查询结果在本轮复用。正常准备只查看用户指定的数据与当前
+会话文件，不扫描共享 `public_data` 或其他会话来统计 GPU 用法。
+SDK 参数有具体缺口时定向读取对应参考，不先遍历源码或 schema，也不反复探测环境。
+
 模型来源只写在 evaluation_config_path 指向的 JSON 的 model_source 中，不是提交参数。
 storage 仅用于 Storage 中已有的模型文件，model_path 为其 Storage 绝对路径。
 Storage 中没有目标模型文件时，使用 clone（Clone Model）或 download（Download Model）节点准备模型。
@@ -92,6 +97,26 @@ output_schema 或 convert_format。不另提交工作流调试或正式工作流
 验证集选中的完整模型使用 `model_source.type="checkpoint"` 和 `kind="full"` 直接推理，
 参见已有预测评分契约。不接受已有外部 endpoint 或自定义节点类型。
 
+### 提交本次评测
+
+`validated_workflow_path` 是校验工具返回的实际图；Prepare Init 与 Eval 都选择
+当前 `evaluation` 关联值。Project 任务使用对应 task/attempt 提供的完整关联值。
+
+```python
+import json
+import os
+from pathlib import Path
+
+from pyromind_sdk import PyroMindAPIClient
+from pyromind_common.platform.workflows import submit_workflow
+
+workflow = json.loads(Path(validated_workflow_path).read_text())
+out_id = json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["evaluation"]
+with PyroMindAPIClient(max_retries=0) as client:
+    task = submit_workflow(client, workflow, out_id=out_id)
+print(json.dumps({"task_id": task.task_id, "status": task.status}))
+```
+
 ## 结果与恢复
 
 平台 SDK 回执提供 task_id；调用方预先确定 run_id 和 staging.storage，并分别保存。
@@ -100,6 +125,29 @@ output_schema 或 convert_format。不另提交工作流调试或正式工作流
 本机没有挂载时，只使用当前清单仍列出的进度入口。
 用户要求停止整个工作流时，用 `client.studio.stop(task_id)`。
 成功回调后还需核对本次运行的实际产物。
+
+### 读取一次进度
+
+`output_dir` 使用提交时保存的真实挂载目录，按需读取一次，不循环等待。
+
+```python
+from pyromind_common.platform.progress import read_progress
+
+snapshot = read_progress(output_dir, tail_lines=5)
+print(snapshot.model_dump_json())
+```
+
+### 停止本次任务
+
+仅在用户要求停止时，用已记录的 `task_id` 调用；返回状态是停止请求回执。
+
+```python
+from pyromind_sdk import PyroMindAPIClient
+
+with PyroMindAPIClient(max_retries=0) as client:
+    task = client.studio.stop(task_id)
+print(task.task_id, task.status)
+```
 
 回调后直读 output_dir 下的 report.json 和 metrics.json，核对样本数、
 成功 prediction 数、完成评分数、通过率及执行错误。平台成功且计划要求的执行产物可读时，

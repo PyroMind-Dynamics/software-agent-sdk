@@ -1,0 +1,289 @@
+from __future__ import annotations
+
+import ast
+import hashlib
+import importlib
+import inspect
+import json
+import re
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock
+
+import httpx
+import pytest
+import requests
+from pydantic import ValidationError
+from pyromind_sdk import PyroMindAPIClient
+from pyromind_sdk.client.studio import StudioClient
+from requests.adapters import HTTPAdapter
+
+from pyromind_common.platform import evaluation, preparation, progress, workflows
+from pyromind_common.platform.evaluation_core import EvaluationConfig, EvaluationOptions
+
+
+ROOT = Path(__file__).resolve().parents[2]
+MANUAL = "knowledge/sdk/agent-operations.mdx"
+EVALUATION = ".agents/skills/inference-evaluation/SKILL.md"
+
+
+def _example(path: str, heading: str, block_index: int | None = None) -> str:
+    text = (ROOT / path).read_text()
+    start = re.search(rf"(?m)^#+ {re.escape(heading)}\n", text)
+    assert start is not None
+    section = re.split(r"(?m)^#+ ", text[start.end() :], maxsplit=1)[0]
+    blocks = re.findall(r"```python\n(.*?)```", section, re.DOTALL)
+    if block_index is None:
+        assert len(blocks) == 1
+        return blocks[0]
+    return blocks[block_index]
+
+
+@pytest.mark.parametrize(
+    ("path", "heading", "method", "kind"),
+    [
+        (MANUAL, "提交工作流", "submit_workflow", "workflow_run"),
+        (MANUAL, "批量提交", "submit_workflow_batch", "workflow_run"),
+        (MANUAL, "调试工作流", "submit_debug_workflow", "workflow_debug"),
+        (
+            ".agents/skills/workflow-execution/SKILL.md",
+            "Submit the validated workflow",
+            "submit_workflow",
+            "workflow_run",
+        ),
+        (
+            ".agents/skills/inference-evaluation/references/command-node-pipeline.md",
+            "提交已校验评测",
+            "submit_workflow",
+            "evaluation",
+        ),
+        (EVALUATION, "提交本次评测", "submit_workflow", "evaluation"),
+        (EVALUATION, "读取一次进度", "read_progress", None),
+        (EVALUATION, "停止本次任务", "stop", None),
+    ],
+)
+def test_sdk_documentation_examples_use_real_clients_and_supplied_context(
+    path, heading, method, kind, tmp_path, monkeypatch, capsys
+):
+    contexts = {
+        name: f"supplied-association/{name}:unchanged"
+        for name in ("workflow_run", "workflow_debug", "evaluation")
+    }
+    monkeypatch.setenv("PYROMIND_TASK_CONTEXTS", json.dumps(contexts))
+    monkeypatch.setenv("PYROMIND_API_KEY", "documentation-example-test-key")
+    monkeypatch.setenv("PYROMIND_BASE_URL", "https://platform.example/api/v1")
+    monkeypatch.setenv("PYROMIND_DEBUG_STATE_PATH", str(tmp_path / "budget.json"))
+    network = Mock(side_effect=AssertionError("Documentation must not send requests"))
+    monkeypatch.setattr(requests.Session, "request", network)
+    workflow = {"name": "validated-example", "nodes": [], "edges": []}
+    workflow_path = tmp_path / "workflow.json"
+    workflow_path.write_text(json.dumps(workflow))
+    namespace = {
+        "validated_workflow_path": str(workflow_path),
+        "validated_workflow_paths": [str(workflow_path)],
+        "task_id": "existing-task",
+        "output_dir": "/workspace/agent-runs/example/output",
+    }
+    module = (
+        StudioClient if method == "stop" else progress if kind is None else workflows
+    )
+    signature = inspect.signature(getattr(module, method))
+    calls = []
+
+    def invoke(*args, **kwargs):
+        bound = signature.bind(*args, **kwargs).arguments
+        calls.append(bound)
+        if method == "read_progress":
+            return progress.ProgressSnapshot(output_dir=bound["output_dir"])
+        result = SimpleNamespace(task_id="created-task", status="pending")
+        return [result] if method == "submit_workflow_batch" else result
+
+    monkeypatch.setattr(module, method, invoke)
+    exec(compile(_example(path, heading), path, "exec"), namespace)
+    output = capsys.readouterr().out
+    assert len(calls) == 1
+    call = calls[0]
+    if method == "read_progress":
+        assert call["output_dir"] == namespace["output_dir"]
+        assert call["tail_lines"] == 5
+    else:
+        assert "created-task" in output
+        assert "pending" in output
+        client = namespace["client"]
+        assert isinstance(client, PyroMindAPIClient)
+        adapter = client.studio.session.get_adapter(client.studio.base_url)
+        assert isinstance(adapter, HTTPAdapter)
+        assert adapter.max_retries.total == 0
+        if method == "stop":
+            assert call["self"] is client.studio
+            assert call["task_id"] == namespace["task_id"]
+        else:
+            assert kind is not None
+            assert call["client"] is client
+            assert call["out_id"] == contexts[kind]
+            key = "workflows" if method == "submit_workflow_batch" else "workflow"
+            assert call[key] == ([workflow] if key == "workflows" else workflow)
+            if method == "submit_debug_workflow":
+                assert call["validated"] is True
+                assert call["budget"].state_path == tmp_path / "budget.json"
+    network.assert_not_called()
+
+
+def test_prediction_only_init_template_stages_separate_inputs_once_locally(
+    tmp_path, monkeypatch, capsys
+):
+    source = tmp_path / "representative.jsonl"
+    source.write_text('{"id":"one","user_prompt":"Inspect","images":[]}\n')
+    (tmp_path / ".agents").symlink_to(ROOT / ".agents", target_is_directory=True)
+    monkeypatch.chdir(tmp_path)
+    network = Mock(side_effect=AssertionError("Init preparation must remain local"))
+    monkeypatch.setattr(requests.Session, "request", network)
+    monkeypatch.setattr(httpx.Client, "send", network)
+    monkeypatch.setattr(StudioClient, "create", network)
+
+    def mounted(cls, path):
+        local = Path(path)
+        relative = local.relative_to(tmp_path).as_posix()
+        return preparation.StagingDirectory(local, f"/workspace/example/{relative}")
+
+    monkeypatch.setattr(preparation.StagingDirectory, "mounted", classmethod(mounted))
+    stage = Mock(wraps=evaluation.stage_evaluation)
+    monkeypatch.setattr(evaluation, "stage_evaluation", stage)
+    namespace: dict[str, Any] = {
+        "source_path": str(source),
+        "model_path": "/workspace/models/confirmed-base",
+        "model_source": {"type": "storage"},
+        "task_prompt": "Inspect the supplied sample.",
+        "gpu_product": "NVIDIA-L40S",
+        "gpu_count": 1,
+    }
+    path = ".agents/skills/model-evaluation-preparation/SKILL.md"
+    exec(compile(_example(path, "训练前 Init", 0), path, "exec"), namespace)
+    stage.assert_called_once()
+    options = namespace["options"]
+    assert isinstance(options, EvaluationOptions)
+    assert options.input_path == str(source)
+    assert options.gpu_product == namespace["gpu_product"]
+    assert options.gpu_count == namespace["gpu_count"]
+    assert (
+        not {"mode", "task_prompt", "generation", "model_source"}
+        & options.model_fields_set
+    )
+    inputs = namespace["inputs"]
+    staging = namespace["staging"]
+    assert isinstance(inputs, Path)
+    assert isinstance(staging, preparation.StagingDirectory)
+    assert inputs.parent.name == "inputs"
+    assert staging.local.parent.name == "runs"
+    assert inputs.name == staging.local.name == str(namespace["run_id"])
+    assert inputs != staging.local
+    dataset_path = tmp_path / options.dataset_config_path
+    config_path = tmp_path / options.evaluation_config_path
+    assert dataset_path.parent == config_path.parent == inputs
+    assert json.loads(dataset_path.read_text())["media_field"] == "images"
+    config = EvaluationConfig.model_validate_json(config_path.read_text())
+    assert config.mode == "baseline_predictions"
+    assert config.task_prompt == namespace["task_prompt"]
+    assert (
+        config.baseline_dataset_sha256
+        == hashlib.sha256(source.read_bytes()).hexdigest()
+    )
+    assert (staging.local / "workflow.py").is_file()
+    assert (staging.local / "evaluation_config.json").is_file()
+    assert str(namespace["run_id"]) in capsys.readouterr().out
+    with pytest.raises(ValidationError) as misplaced:
+        EvaluationOptions.model_validate({**options.model_dump(), "mode": config.mode})
+    assert misplaced.value.errors()[0]["loc"] == ("mode",)
+    with pytest.raises(ValidationError) as misplaced:
+        EvaluationConfig.model_validate(
+            {**config.model_dump(), "operation": "inference"}
+        )
+    assert misplaced.value.errors()[0]["loc"] == ("operation",)
+    network.assert_not_called()
+
+
+def _reference(node: ast.expr, names: dict[str, Any]) -> Any:
+    if isinstance(node, ast.Name):
+        return names.get(node.id)
+    if isinstance(node, ast.Attribute):
+        owner = _reference(node.value, names)
+        return getattr(owner, node.attr) if owner is not None else None
+    if isinstance(node, ast.Call):
+        constructor = _reference(node.func, names)
+        return constructor if inspect.isclass(constructor) else None
+    return None
+
+
+@pytest.mark.parametrize(
+    "skill",
+    [
+        "data-processing",
+        "sandbox",
+        "generate-workflow-dsl",
+        "model-evaluation-preparation",
+        "frozen-reward-evaluation",
+        "rubric-elicitation",
+        "debug-workflow",
+        "workflow-execution",
+        "inference-evaluation",
+    ],
+)
+def test_skill_sdk_examples_import_real_modules_and_bind_call_signatures(
+    skill, monkeypatch
+):
+    network = Mock(side_effect=AssertionError("Documentation must not send requests"))
+    monkeypatch.setattr(requests.Session, "request", network)
+    path = ROOT / ".agents/skills" / skill / "SKILL.md"
+    blocks = re.findall(r"```python\n(.*?)```", path.read_text(), re.DOTALL)
+    assert blocks
+    with PyroMindAPIClient(
+        api_key="documentation-example-test-key",
+        base_url="https://platform.example/api/v1",
+        max_retries=0,
+    ) as client:
+        for block in blocks:
+            tree = ast.parse(block)
+            names: dict[str, Any] = {"client": client}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    assert node.module is not None
+                    module = importlib.import_module(node.module)
+                    for alias in node.names:
+                        names[alias.asname or alias.name] = getattr(module, alias.name)
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        name = alias.asname or alias.name.split(".")[0]
+                        names[name] = importlib.import_module(
+                            alias.name if alias.asname else name
+                        )
+            checked = 0
+            for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+                target = _reference(call.func, names)
+                if target is None or not target.__module__.startswith(
+                    ("pyromind_sdk", "pyromind_common")
+                ):
+                    continue
+                signature = inspect.signature(target)
+                args = [object() for _ in call.args]
+                if (
+                    isinstance(call.func, ast.Attribute)
+                    and isinstance(call.func.value, ast.Call)
+                    and "self" in signature.parameters
+                ):
+                    args.insert(0, object())
+                kwargs = {
+                    keyword.arg: object()
+                    for keyword in call.keywords
+                    if keyword.arg is not None
+                }
+                assert len(kwargs) == len(call.keywords)
+                signature.bind(*args, **kwargs)
+                if target is PyroMindAPIClient:
+                    retries = next(
+                        kw.value for kw in call.keywords if kw.arg == "max_retries"
+                    )
+                    assert isinstance(retries, ast.Constant) and retries.value == 0
+                checked += 1
+            assert checked, f"No SDK calls checked in {path}"
+    network.assert_not_called()

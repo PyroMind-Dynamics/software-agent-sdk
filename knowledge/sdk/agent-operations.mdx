@@ -99,6 +99,7 @@ with PyroMindAPIClient(max_retries=0) as client:
     except WorkflowBatchSubmissionError as error:
         print([task.task_id for task in error.accepted])
         raise
+print([(task.task_id, task.status) for task in tasks])
 ```
 
 `submit_workflow_batch(client, workflows, *, out_id)` 按输入顺序逐项创建，返回响应列表；
@@ -122,6 +123,7 @@ with PyroMindAPIClient(max_retries=0) as client:
     task = submit_debug_workflow(
         client, workflow, out_id=out_id, budget=budget, validated=True
     )
+print(task.task_id, task.status)
 ```
 
 `workflow` 必须是 `validate_workflow_dsl(test_mode=True)` 返回路径中的实际测试图。

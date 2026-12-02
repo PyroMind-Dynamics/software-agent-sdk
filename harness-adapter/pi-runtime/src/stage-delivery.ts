@@ -3,12 +3,14 @@ import { Type } from "typebox";
 import { isRecord, type JsonObject } from "./protocol.js";
 import type { JsonlRpcPeer } from "./rpc-peer.js";
 import { stageModel } from "./stage-analysis.js";
+import type { StageObservation } from "./observability/stage-observation.js";
 
 const MAX_REJECTED_SUBMISSIONS = 5;
 const MAX_REPEATED_REJECTIONS = 3;
 
-export async function deliverStage(request: JsonObject, peer: JsonlRpcPeer): Promise<JsonObject> {
+export async function deliverStage(request: JsonObject, peer: JsonlRpcPeer, observation?: StageObservation): Promise<JsonObject> {
   const { model, modelRuntime, instruction } = await stageModel(request);
+  observation?.wrapModel(modelRuntime);
   let outcome: "accepted" | "stopped" | undefined;
   let rejectedSubmissions = 0;
   let repeatedRejections = 0;
@@ -22,7 +24,8 @@ export async function deliverStage(request: JsonObject, peer: JsonlRpcPeer): Pro
       parameters: Type.Object({ report: Type.Record(Type.String(), Type.Unknown()), outputs: Type.Optional(Type.Record(Type.String(), Type.String())) }) },
   ].map(tool => ({ ...tool, execute: async (_id: string, args: unknown) => {
     if (!isRecord(args)) throw new Error("Invalid report tool arguments");
-    const result = await peer.request(tool.name, args as JsonObject);
+    const execute = () => peer.request(tool.name, args as JsonObject);
+    const result = await (observation ? observation.tool(tool.name, args as JsonObject, execute) : execute());
     if (isRecord(result) && result.error === "delivery_superseded") {
       outcome = "stopped";
     } else if (tool.name === "submit_report") {

@@ -34,4 +34,32 @@ description: 在确认计划前，为需要人工定义质量标准的 RL 任务
 - `calibration_review.json`，数组元素 `{"case_id":"…","score":0.8,"summary":"结果与用户反馈"}`。有 Prepare 基线时，每条还须带 predictions_sha256，case_id 必须来自这批真实预测。task_prompt.md 字节与生成指令保持一致。
 - LLM 或混合判分需要 `calibration.json`，保存经确认的判分示例，特别是用户纠正过的边界例和理由。模型与密钥通过环境配置，按固定 schema 验证响应，失败应明确报错。
 
-候选随逐例复核卡一起提交。有纠正或待补证据时，读取本轮反馈并修订；全部认可时，用户可在卡片末尾查看规则、权重并确认冻结。拿到 `approval_id` 后沿用 inference-evaluation 的 operation="score"，用 `pyromind_common.platform.workflows.submit_workflow` 提交，在 CPU 上以已批准的冻结包重评原预测。使用基线目录的 source_manifest.json（已有评分的普通 Init 按 saved-predictions 契约用原预测及验证集摘要生成），评分输出目录取本次 `staging.storage`。把 `score: {run_id, task_id, output_dir}` 加入原 prepare-init.json。核对版本和逐项分差。结合评分依据区分合理波动与规则实现错误，把对训练的影响写入路线依据；实现错误需要修订候选并复用原预测验证。评分口径可用时，再用 `set_preparation_plan` 提交 `training_method="rubric_rl"` 、`reward_approval_id`、`baseline_run_id` 和 `route_evidence`。Project 绑定同一冻结版本，计划文件无需复制包引用。
+候选随逐例复核卡一起提交。有纠正或待补证据时，读取本轮反馈并修订。全部认可后，用户可在卡片末尾查看规则、权重并确认冻结。
+拿到 `approval_id` 后，`frozen_reward` 取批准的快照。`options` 用已有预测契约构造（`operation="score"`），绑定基线 source_manifest.json 和原预测。已有评分的普通 Init 可用原预测和验证集摘要生成清单。`root` 为当前会话终端的起始目录（`Path.cwd()`），`staging`、`run_id` 为本次 CPU 评分的运行目录和 UUID。
+
+```python
+from pyromind_common.platform.evaluation import stage_evaluation
+from pyromind_common.platform.preparation import LocalFiles
+staged = stage_evaluation(
+    options, files=LocalFiles(root), staging=staging, run_id=run_id,
+    runtime_dir=root / ".agents/skills/inference-evaluation/scripts",
+    frozen_reward=frozen_reward,
+)
+print(staged.name, staged.workflow_path.relative_to(root), run_id, staging.storage)
+```
+
+将 `staged.workflow_path.relative_to(root)` 和 `staged.name` 传给 `validate_workflow_dsl`。仅在取得有效的 `validated_workflow_path` 后提交，`workflow_name` 为 `staged.name`，`out_id` 来自 `PYROMIND_TASK_CONTEXTS` 映射的 `evaluation`。
+
+```python
+import json
+from pathlib import Path
+from pyromind_sdk import PyroMindAPIClient
+from pyromind_common.platform.workflows import submit_workflow
+workflow = json.loads(Path(validated_workflow_path).read_text(encoding="utf-8"))
+with PyroMindAPIClient(max_retries=0) as client:
+    task = submit_workflow(client, workflow, out_id=out_id, name=workflow_name)
+print(task.task_id, task.status)
+```
+
+将 `score: {run_id, task_id, output_dir}` 加入原 prepare-init.json，产物目录为 `staging.storage`。等待回调后核对版本和逐项分差，将对训练的影响记录到路线依据。规则实现有误时修订候选，用原预测验证。
+评分口径可用后用 `set_preparation_plan` 提交 `training_method="rubric_rl"`、`reward_approval_id`、`baseline_run_id` 和 `route_evidence`。Project 绑定同一冻结版本，计划文件无需复制包引用。

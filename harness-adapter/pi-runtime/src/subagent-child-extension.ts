@@ -1,12 +1,14 @@
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { callSubagentHost } from "./subagent-ipc.js";
+import langfusePlugin from "./observability/langfuse-plugin.js";
 
 /** Loaded by pi-subagents in both its foreground and detached child sessions. */
 export async function installChildHost(pi: ExtensionAPI, role: string) {
   const socket = process.env.PYROMIND_SUBAGENT_SOCKET;
   if (!socket) throw new Error("Missing conversation subagent host");
   const config = await callSubagentHost(socket, { method: "config", role });
+  langfusePlugin(pi, undefined, { role, conversationId: config.conversationId });
   const terminalTools = new Set<string>(config.terminalTools);
   let attachment: {
     controller: AbortController;

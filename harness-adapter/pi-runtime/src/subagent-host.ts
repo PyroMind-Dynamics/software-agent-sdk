@@ -141,6 +141,7 @@ export class SubagentHost {
       const allowed = this.roleTools[request.role];
       const roleTools = this.roleToolSets?.[request.role] ?? this.tools;
       if (request.method === "config") return {
+        conversationId: this.sessionId,
         model: publicModel(this.session?.model ?? this.model), instructions: this.instructions,
         skillPathAliases: this.skillPathAliases,
         workspacePathAlias: this.skillPathAliases.length ? {host: this.workspace, alias: "."} : undefined,

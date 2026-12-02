@@ -39,6 +39,31 @@ description: >-
 - 内置 Metric/Reward 不满足目标时才读取 `custom-python-assets.md`；脚本校验并上传成功后，使用真实返回的 Storage 路径填写入口，上传失败停止，不伪造路径。
 - 节点契约以 `validate_workflow_dsl` 的实时结果为准。缺少契约时先查下列 reference，再从 `knowledge/index.md` 定向读取节点原文；已有信息足够时直接落图。
 
+缺少目标节点定义时，在当前会话 terminal 用 `"$PYROMIND_SDK_PYTHON"` 只读查询。
+`names` 仅填本次需要的节点，不为生成 DSL 扫描全部定义：
+
+```python
+import json
+from pyromind_sdk import PyroMindAPIClient
+
+with PyroMindAPIClient(max_retries=0) as client:
+    nodes = client.studio.get_node_info(names="ModelTrainSFTNode")
+    print(json.dumps(nodes["ModelTrainSFTNode"], ensure_ascii=False))
+```
+
+已有实际图 `graph` 时，用单独的准备脚本转换并写入 DSL，再调用校验工具。
+此脚本在当前会话目录执行，生成的 DSL 文件仍只含节点声明，不执行或提交工作流：
+
+```python
+from pathlib import Path
+from pyromind_sdk.client.workflow import DslConverter
+
+target = Path("public_data/workflow_canvas/workflow.py")
+target.parent.mkdir(parents=True, exist_ok=True)
+target.write_text(DslConverter().to_python(graph), encoding="utf-8")
+print(target)
+```
+
 ## 资料索引
 
 | reference                            | 用途                              |

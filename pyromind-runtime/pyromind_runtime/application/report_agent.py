@@ -8,6 +8,7 @@ from pathlib import PurePosixPath
 
 from pyromind_runtime.application.plan_artifact_delivery import (
     InvalidPlanDelivery,
+    delivery_key,
     is_superseded_output,
     validate_plan_report,
 )
@@ -246,6 +247,11 @@ async def prepare_report_outputs(
 
     role = ROLES[str((run.stage_snapshot or {}).get("kind"))]
     evidence = {
+        "project_id": run.project_id,
+        "plan_sequence": run.plan_sequence,
+        "stage_id": run.stage_id,
+        "run_id": run.run_id,
+        "job_id": delivery_key(run, "report"),
         "task": task.model_dump(mode="json"),
         "platform_task_ids": ids,
         "output_directories": sorted(map(str, roots)),

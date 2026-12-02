@@ -48,6 +48,19 @@ def test_mounted_staging_uses_one_directory_for_local_and_platform_paths():
             StagingDirectory.mounted(invalid)
 
 
+def test_staging_preserves_frozen_configuration_and_explains_input_collision(
+    sdk_staging,
+):
+    config = {"user_prompt_field": "prompt", "messages_field": None}
+    source = json.dumps(config, indent=1).encode()
+    normalized = json.dumps(config, sort_keys=True).encode()
+    frozen = sdk_staging.write("dataset_config.json", source)
+    assert sdk_staging.write("dataset_config.json", source) == frozen
+    with pytest.raises(ValueError, match="source configurations outside"):
+        sdk_staging.write("dataset_config.json", normalized)
+    assert frozen.read_bytes() == source
+
+
 def test_new_pipeline_run_needs_a_new_local_freeze_directory(
     sdk_files, sdk_staging, sdk_run_id, processing_scripts
 ):

@@ -27,6 +27,11 @@ PLATFORM_SDK_INSTRUCTIONS = """\
 Platform SDK access is enabled for this main terminal. Run SDK Python scripts
 with "$PYROMIND_SDK_PYTHON"; authentication, base URL and cluster are supplied
 automatically. SDK requests use the current signed-in platform account permissions.
+The SDK client and platform helpers use these imports:
+```python
+from pyromind_sdk import PyroMindAPIClient
+from pyromind_common.platform.workflows import submit_workflow
+```
 For Studio submissions, use PyroMindAPIClient(max_retries=0) and an unchanged out_id
 supplied for the current task. Do not automatically repeat create after an
 uncertain result; retain any returned task_id and reconcile before resubmission.
