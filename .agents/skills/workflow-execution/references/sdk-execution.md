@@ -240,9 +240,10 @@ os.environ["PYROMIND_DATAFLOW_PROFILES"] = json.dumps(profiles)
 
 ## 选择当前关联上下文
 
-`PYROMIND_TASK_CONTEXTS` 是 JSON 对象，按 `workflow_run`、`workflow_debug`、
-`data_preparation` 等任务类型提供服务端生成的 `out_id`。按实际场景取值；没有所需类型时
-报告上下文缺口，不自行拼造会话、用户或关联签名。
+按 [Agent 任务关联上下文](../../../../knowledge/sdk/training-workflow.mdx#agent-任务关联上下文)
+读取当前会话或 Project 的关联值。`PYROMIND_TASK_CONTEXTS` 的任务类型值，
+以及 Project 记录 `out_ids` 中的任务类型值，均已是完整的 `out_id` 字符串，原样提交。
+缺少所需上下文时报告缺口，不自行拼造会话、用户或关联签名。
 
 Project 任务读取 `PYROMIND_PROJECT_EXECUTIONS`：它是包含
 `project_id`、`task_id`、`attempt`、`out_ids` 的 JSON 列表。选择已获授权的 Project

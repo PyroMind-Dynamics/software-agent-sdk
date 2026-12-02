@@ -577,6 +577,11 @@ async def test_prompt_refresh_uses_the_saved_model_after_release(
         route_prefix="/v42",
         configuration_version=42,
         model_prompts=None,
+        skill_allowlist=tuple(
+            skill
+            for skill in profile.skill_allowlist or ()
+            if skill != "training-resource-config"
+        ),
         tool_allowlist=tuple(
             tool for tool in profile.tool_allowlist or () if tool not in search_tools
         ),
@@ -645,6 +650,21 @@ async def test_prompt_refresh_uses_the_saved_model_after_release(
                 )
                 saved = FileProductStore(root / conversation_id)
                 assert saved.configuration_version() == profile.configuration_version
+                assert (
+                    "training-resource-config"
+                    in (files.load_session()["skill_allowlist"])
+                )
+                assert (
+                    "training-resource-config"
+                    in (saved.access_policy()["skill_allowlist"])
+                )
+                assert "training-resource-config" in (
+                    saved.development_policy().skill_allowlist or ()
+                )
+                assert (
+                    "generate-workflow-dsl"
+                    not in (saved.access_policy()["skill_allowlist"])
+                )
                 assert search_tools <= set(files.load_session()["tool_allowlist"])
                 assert search_tools <= set(
                     saved.development_policy().tool_allowlist or ()
