@@ -98,7 +98,7 @@ reused_predictions 是复用的 prediction 数。业务不通过与请求/评分
 
 ## 验证集选模后的独立测试
 
-使用 `operation="inference"`、原选模批次 `selection_run_id` 和准确的 checkpoint-n。
+使用 `operation="inference"`、原选模批次 `selection_run_id` 和选定模型的实际路径。
 从已有 Project 版本、训练产物和选模报告取得已授权证据，构造
 `pyromind_common.platform.evaluation_core.ValidationSelection`，传给
 `stage_evaluation(..., selection=selection)`：
@@ -107,7 +107,7 @@ reused_predictions 是复用的 prediction 数。业务不通过与请求/评分
 |---|---|
 | `selection_run_id` | 验证集选模批次 ID，与 EvaluationOptions 中相同 |
 | `train`、`validation`、`test` | `FrozenDataset(path=..., sha256=...)`；真实 Storage 路径及原始字节 SHA256 |
-| `model` | `ValidationCheckpoint(path=..., kind="full" 或 "lora", base_model=...)`；准确 checkpoint-n，LoRA 必须有被冻结的 Storage 基模路径 |
+| `model` | `ValidationCheckpoint(path=..., kind="full" 或 "lora", base_model=...)`；路径与选模记录一致，LoRA 必须有被冻结的 Storage 基模路径 |
 | `frozen_reward` | 采用冻结 Reward 时填验证集使用的同一快照，并与准备函数的 `frozen_reward` 参数一致 |
 | `scoring_script`、`scoring_spec` | 不使用冻结 Reward 时提供原验证批次的评分代码正文和规格对象，不是新脚本路径 |
 

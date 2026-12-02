@@ -87,30 +87,50 @@ def test_legacy_model_eval_and_local_analysis_have_distinct_completion_evidence(
             validate_evaluation_inputs(project, task, rows, model, data)
     with pytest.raises(ValueError, match="Verify train.merged_model"):
         validate_evaluation_inputs(project, task, [], "/models/merged", dataset)
+    custom = task.model_copy(
+        update={
+            "inputs": tuple(
+                item.model_copy(
+                    update={
+                        "name": "weights" if item.task_id else "records",
+                        "evaluation_role": "model" if item.task_id else "dataset",
+                    }
+                )
+                for item in task.inputs
+            )
+        }
+    )
+    validate_evaluation_inputs(
+        project, custom, rows, "/models/merged", dataset, require_bindings=True
+    )
+    with pytest.raises(ValueError, match="records"):
+        validate_evaluation_inputs(
+            project, custom, rows, "/models/merged", "/other", require_bindings=True
+        )
     selected_task = task.model_copy(
         update={
             "inputs": tuple(
-                item.model_copy(update={"output_name": "model_output"})
+                item.model_copy(update={"output_name": "policy"})
                 if item.task_id
                 else item
                 for item in task.inputs
             )
         }
     )
-    selected = "/workspace/models/sft/checkpoint-6"
+    selected = "/workspace/models/run/actor/best"
     training = {
         **rows[0],
         "verified_outputs": {
-            "model_output": "/workspace/models/sft",
+            "policy": "/workspace/models/run",
             "selected_checkpoint": selected,
         },
     }
     validate_evaluation_inputs(project, selected_task, [training], selected, dataset)
     validate_evaluation_inputs(
-        project, selected_task, [training], "/models/sft", dataset
+        project, selected_task, [training], "/models/run", dataset
     )
     for wrong in (
-        "/workspace/models/sft/checkpoint-5",
+        "/workspace/models/run/actor/other",
         "/workspace/models/other/checkpoint-6",
     ):
         with pytest.raises(ValueError, match="requires"):

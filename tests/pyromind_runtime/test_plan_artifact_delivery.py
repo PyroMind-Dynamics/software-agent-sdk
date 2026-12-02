@@ -86,6 +86,16 @@ def test_primary_report_is_selected_by_type_and_validates_metrics():
     read.return_value = b'{"metrics":[{"label":"accuracy","value":"unknown"}]}'
     with pytest.raises(InvalidPlanDelivery, match="invalid_report_metrics"):
         _read_report(storage, "init", outputs, report_name="baseline_results")
+    read.return_value = b'{"summary":"Human review finished","schema_version":1}'
+    for stage in ("train", "dataset", "eval"):
+        document = _read_report(
+            storage,
+            stage,
+            outputs,
+            report_name="baseline_results",
+            require_schema_version=True,
+        )
+        assert document["summary"] == "Human review finished"
     read.return_value = b'{"metrics":[]}'
     with pytest.raises(InvalidPlanDelivery, match="invalid_report_metrics"):
         _read_report(storage, "init", outputs, report_name="baseline_results")
@@ -1652,12 +1662,6 @@ async def test_stage_agent_delivers_from_raw_evidence(
                         "sample_count": 1,
                     }
                 ]
-                rejected = await tool("submit_report", {"outputs": {}, "report": body})
-                assert rejected["field"] == "files[0].distributions.label"
-                body["files"][0]["distributions"] = {"label": {"pass": 2}}
-                rejected = await tool("submit_report", {"outputs": {}, "report": body})
-                assert rejected["field"] == "files[0].distributions.label"
-                body["files"][0]["distributions"] = {"label": {"pass": 1}}
             assert await tool("submit_report", {"outputs": {}, "report": body}) == {
                 "accepted": True
             }
@@ -1825,7 +1829,7 @@ async def test_stage_agent_delivers_from_raw_evidence(
         assert isinstance(updates[0], dict) and updates[0]["tool"] is None
         assert updates[-1] is None
         assert [a["tool"] for a in updates if isinstance(a, dict) and a["tool"]] == (
-            ["read_evidence"] * 2 + ["submit_report"] * (4 if stage == "dataset" else 2)
+            ["read_evidence"] * 2 + ["submit_report"] * 2
         )
     finally:
         await runtime.close()

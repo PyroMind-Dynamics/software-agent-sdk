@@ -277,11 +277,18 @@ PREPARATION_TOOLS = {"set_preparation_plan": SetPreparationPlan}
 
 
 class ReviewRewardCases(ContractModel):
-    """Collect a verdict for each scored baseline prediction."""
+    """Show each scored prediction with its HTML evidence and collect per-case feedback.
+
+    Send batch_path and batch_sha256 for calibration. Include candidate_directory
+    only when the complete freeze candidate is ready. If the card cannot open,
+    repair the evidence and retry this tool before asking for a verdict.
+    """
+
+    requirements: str = Field(default="Python", min_length=1, max_length=2000)
 
     candidate_directory: str | None = Field(
         default=None,
-        description="For final review, bind the files in this candidate directory.",
+        description="Final candidate directory relative to public_data/rubric_work.",
     )
     judge_kind: Literal["code", "llm", "hybrid"] = "code"
     batch_path: str = Field(pattern=r"^public_data/rubric_work/[a-zA-Z0-9_/-]+[.]json$")

@@ -64,6 +64,9 @@ class UserInputQuestion(ContractModel):
     overall_score: float | None = Field(
         default=None, ge=0, le=1, allow_inf_nan=False, exclude_if=lambda v: v is None
     )
+    submit_if_all: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     review_revision: str | None = Field(default=None, exclude_if=lambda v: v is None)
     # An empty option list means free text; labels do not identify options.
     options: tuple[UserInputOption, ...] = ()
@@ -107,11 +110,23 @@ class UserInputRequest(ContractModel):
     checkpoint: CheckpointRef | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    questions: tuple[UserInputQuestion, ...] = Field(min_length=1, max_length=12)
+    questions: tuple[UserInputQuestion, ...] = Field(min_length=1, max_length=13)
 
     @model_validator(mode="after")
     def _validate_batch(self) -> UserInputRequest:
-        if len(self.questions) > 3 and not all(q.review_fields for q in self.questions):
+        rows = (
+            self.questions[:-1] if self.questions[-1].submit_if_all else self.questions
+        )
+        action = self.questions[-1]
+        if action.submit_if_all and (
+            not rows
+            or len(action.options) != 2
+            or not all(q.review_fields for q in rows)
+        ):
+            raise ValueError("A review submit action requires cases and two choices")
+        if len(rows) > 12 or any(q.submit_if_all for q in rows):
+            raise ValueError("Invalid review submit action")
+        if len(rows) > 3 and not all(q.review_fields for q in rows):
             raise ValueError("Ordinary questions are limited to three")
         ids = [question.id for question in self.questions]
         if len(ids) != len(set(ids)):
@@ -127,6 +142,7 @@ class UserInputRequest(ContractModel):
         schema["properties"]["questions"]["maxItems"] = 3
         for key in (
             "review_fields",
+            "submit_if_all",
             "evidence",
             "review_revision",
             "previous_score",
@@ -200,7 +216,7 @@ class PendingUserInput(ContractModel):
     checkpoint: CheckpointRef | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    questions: tuple[UserInputQuestion, ...] = Field(min_length=1, max_length=12)
+    questions: tuple[UserInputQuestion, ...] = Field(min_length=1, max_length=13)
 
 
 class UserInputResolution(ContractModel):

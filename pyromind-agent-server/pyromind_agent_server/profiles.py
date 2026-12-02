@@ -11,9 +11,6 @@ from pyromind_agent_server.agent_profiles.echomind_manager import (
 from pyromind_agent_server.agent_profiles.spec import ModelPrompts
 from pyromind_runtime.application.product_instructions import DATA_FLYWHEEL_INSTRUCTIONS
 from pyromind_runtime.domain.preparation import PreparationPolicy
-from pyromind_runtime.domain.reward_bundle import (
-    START_REWARD_REVIEW,
-)
 from pyromind_runtime.ports.harness import DelegatedRole
 
 
@@ -90,7 +87,6 @@ _PREPARATION_TOOLS = (
     "validate_workflow_dsl",
     "get_storage_url",
     "review_reward_cases",
-    START_REWARD_REVIEW,
 )
 
 
@@ -117,7 +113,7 @@ _PREPARATION_POLICY = _load_preparation_policy()
 
 
 ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
-    configuration_version=53,
+    configuration_version=55,
     model_prompts=DEEPSEEK_PROMPTS,
     route_prefix="/api/v2/echomind/conversations",
     execution_only=True,
@@ -141,13 +137,8 @@ that plan for review. Put optional extensions in its notes. Additional data, hum
 labor or training beyond the requested budget belongs to a separate decision after
 this plan. Ask for clarification only when every in-scope plan is blocked. Once ready,
 submit a compact review plan with set_preparation_plan(plan, entry_task_id).
-Record confirmed inputs, outputs and acceptance conditions in the plan. For a
-Dataset/Train/Eval project use source_batch for the original Dataset input,
-base_model for the training base, training_validation for an independently
-fixed training validation file (when agreed), and eval_data for the independent
-evaluation set. Reference intermediate manifests as separate resources. Capture
-the agreed label source and split policy in the Dataset task. Use upstream
-task_id/output_name references for training rows and the candidate model.
+Record confirmed inputs, outputs and acceptance conditions in the plan. Bind
+external inputs by resource_id and upstream artifacts by task_id/output_name.
 When the required evidence and decisions are ready, submit the reviewed plan. On a
 pending platform job, acknowledge its task ID and wait for completion.
 Include confirmed inputs and constraints in the plan, not a separate Checklist.
@@ -161,8 +152,8 @@ Use the conversation file tools to update public_data/workflowPLAN.json,
 then execute the accepted entry task directly.
 Record execution outcomes in workflowPLAN and verified outputs.
 Hand off raw results and verified non-report artifacts by recording evidence_paths
-and verified_outputs for the current attempt. The stage report agent owns the
-primary report, validation and artifact delivery after execution. Continue the approved
+and verified_outputs for the current attempt. For tasks with a declared primary report,
+the stage report agent owns report validation and delivery. Continue the approved
 main sequence independently when its actual input files are ready. Runtime schedules
 analysis-only tasks.
 Before finishing an execution round, give a concise public result in the user's

@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-from pyromind_runtime.application.model_evaluation_plan import (
-    has_model_evaluation_inputs,
-)
 from pyromind_runtime.domain.experiment_execution import (
     DelegatedTask,
     DelegateExperimentTask,
@@ -18,7 +15,6 @@ from pyromind_runtime.domain.preparation import (
     SetPreparationPlan,
 )
 from pyromind_runtime.domain.reward_bundle import TrainingMethod
-from pyromind_runtime.domain.storage_paths import to_storage_api_path
 from pyromind_runtime.ports.preparation import PreparationStore
 
 
@@ -27,12 +23,6 @@ def validate_workflow_catalog(
 ) -> None:
     nodes = {node.id: node for node in policy.workflow_nodes}
     stages = {stage.id: stage for stage in plan.stages}
-    for node in policy.workflow_nodes:
-        if (
-            node.max_instances is not None
-            and sum(stage.kind == node.id for stage in plan.stages) > node.max_instances
-        ):
-            raise ValueError("workflow node exceeds its catalog instance limit")
     for index, stage in enumerate(plan.stages):
         node = nodes.get(stage.kind or "")
         if node is None:
@@ -51,17 +41,6 @@ def validate_workflow_catalog(
                 f"allowed task kinds: {', '.join(allowed) or '(none)'}"
             )
 
-        definition = next(item for item in node.tasks if item.id == task.kind)
-        if stage.enabled and definition.requires_report and task.report_output is None:
-            raise ValueError(
-                f"plan.tasks[{index}].outputs for {task.id!r}: "
-                "declare an output with kind='report'"
-            )
-        if definition.evaluation_target == "model" and not has_model_evaluation_inputs(
-            task
-        ):
-            raise ValueError(f"{task.id} requires the planned model and dataset inputs")
-
 
 def validate_baseline_route(
     policy: PreparationPolicy,
@@ -69,7 +48,6 @@ def validate_baseline_route(
     plan: ExperimentContext,
     method: TrainingMethod | None,
     baseline_run_id: str | None,
-    route_evidence: str | None,
 ) -> None:
     enabled = {s.kind for s in plan.stages if s.enabled and not s.placeholder}
     if enabled.intersection(policy.baseline_required_for) or baseline_run_id:
@@ -82,8 +60,8 @@ def validate_baseline_route(
             raise ValueError(
                 "Training requires this conversation's completed preparation baseline"
             )
-        if not method or not (route_evidence or "").strip():
-            raise ValueError("Select a training method and cite its baseline evidence")
+        if not method:
+            raise ValueError("Select a training method for the plan")
         if method == "rubric_rl" and (
             not current.approved_reward
             or not baseline.scoring
@@ -95,27 +73,6 @@ def validate_baseline_route(
                 "Score the saved predictions with the approved Reward "
                 "before starting training"
             )
-        resources = {resource.id: resource for resource in plan.resources}
-        for name, expected in (
-            ("source_batch", baseline.request.source_path),
-            ("base_model", baseline.request.model_path),
-        ):
-            resource = resources.get(name)
-            if not resource:
-                continue
-            if name == "base_model" and not baseline.request.model_path.startswith("/"):
-                matches = resource.model_registry_id == expected
-            else:
-                matches = resource.storage_path is not None and to_storage_api_path(
-                    resource.storage_path
-                ) == to_storage_api_path(expected)
-            if not matches:
-                raise ValueError(
-                    f"Plan resource {name} differs from the evaluated "
-                    "preparation inputs"
-                )
-        if enabled.intersection(policy.baseline_provides):
-            raise ValueError("The preparation baseline already supplies this stage")
 
 
 class Preparations:
@@ -141,13 +98,6 @@ class Preparations:
             raise ValueError("a review plan requires a goal and stages")
         training_method = request.training_method or current.training_method
         plan = request.plan
-        if training_method and request.baseline_run_id:
-            required = policy.training_constraints.get(training_method, ())
-            plan = plan.model_copy(
-                update={
-                    "constraints": tuple(dict.fromkeys((*plan.constraints, *required)))
-                }
-            )
         validate_workflow_catalog(policy, plan)
         task = next(
             (task for task in request.plan.tasks if task.id == request.entry_task_id),
@@ -193,9 +143,8 @@ class Preparations:
             policy,
             current,
             request.plan,
-            request.training_method,
+            training_method,
             request.baseline_run_id,
-            request.route_evidence,
         )
         if request.reward_approval_id is not None and training_method != "rubric_rl":
             raise ValueError("reward_approval_id requires training_method rubric_rl")

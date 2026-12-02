@@ -2364,7 +2364,7 @@ def test_frozen_reward_scores_match_studio_init_and_saved_eval(
     frozen_reward = importlib.import_module("frozen_reward")
 
     inputs = ["alpha", "beta"]
-    predictions = ["supports alpha", "unrelated"]
+    predictions = ["supports alpha", '{"items": [']
     script = """
 def parse_record(row):
     return {"id": row["id"], "input": row["input"]}

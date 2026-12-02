@@ -235,8 +235,6 @@ class ValidationCheckpoint(BaseModel):
 
     @model_validator(mode="after")
     def checkpoint_reference(self) -> ValidationCheckpoint:
-        if not re.fullmatch(r"checkpoint-\d+", PurePosixPath(self.path).name):
-            raise ValueError("Validation selection requires an exact checkpoint-n")
         if self.kind == "lora" and self.base_model is None:
             raise ValueError("Validation-selected LoRA requires its frozen base model")
         return self
@@ -315,13 +313,10 @@ def storage_path(value: str, field: str = "Storage path") -> str:
 
 
 def model_reference(value: str, source: ModelSource) -> str:
-    if source.type == "checkpoint":
-        reference = storage_path(value, "inference.model_path")
-        if not re.fullmatch(r"checkpoint-\d+", PurePosixPath(reference).name):
-            raise ValueError("selected model must reference an exact checkpoint-n")
-        return reference
-    if source.type == "storage":
-        return storage_path(value, "inference.model_path (model_source.type=storage)")
+    if source.type in {"checkpoint", "storage"}:
+        return storage_path(
+            value, f"inference.model_path (model_source.type={source.type})"
+        )
     path = PurePosixPath(value)
     if (
         value != value.strip()
@@ -618,10 +613,13 @@ def prepare_definition(
             raise ValueError("unknown evaluation dataset role")
         if re.fullmatch(r"[0-9a-f]{64}", entry.get("sha256", "")) is None:
             raise ValueError("each source requires its SHA-256 fingerprint")
+    checkpoint_steps = set()
     for checkpoint in manifest.get("checkpoints", []):
+        step = checkpoint.get("step")
+        if type(step) is not int or step < 0 or step in checkpoint_steps:
+            raise ValueError("checkpoint steps must be unique nonnegative integers")
+        checkpoint_steps.add(step)
         checkpoint["path"] = storage_path(checkpoint["path"])
-        if Path(checkpoint["path"]).name != f"checkpoint-{checkpoint['step']}":
-            raise ValueError("checkpoint directory must match its step")
     for entry in manifest.get("datasets", {}).values():
         entry["path"] = storage_path(entry["path"])
         if re.fullmatch(r"[0-9a-f]{64}", entry.get("sha256", "")) is None:

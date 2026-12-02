@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.reward_bundle import RewardBundle
 
@@ -14,68 +16,54 @@ def training_workflow(workflow: JsonObject) -> bool:
 def validate_reward_workflow(workflow: JsonObject, bundle: RewardBundle) -> None:
     nodes = _nodes(workflow)
     edges = workflow.get("edges")
-    grpo = [
+    trainers = [
         key
         for key, node in nodes.items()
-        if node.get("nodeType") == "ModelTrainGRPONode"
+        if str(node.get("nodeType", "")).startswith("ModelTrain")
     ]
-    if not grpo or not isinstance(edges, list):
-        raise ValueError(
-            "rubric_rl training requires GRPO with the Project's frozen Reward bundle"
+    if not trainers or not isinstance(edges, list):
+        raise ValueError("Training must consume the project's frozen Reward")
+
+    def sources(target: str, port: str, input_pattern: str):
+        for edge in edges:
+            if not isinstance(edge, dict) or edge.get("target") != target:
+                continue
+            source, handle = edge.get("source"), edge.get("targetHandle")
+            if (
+                isinstance(source, str)
+                and isinstance(handle, str)
+                and edge.get("sourceHandle") == port
+                and re.fullmatch(input_pattern, handle)
+            ):
+                yield source
+
+    for trainer in trainers:
+        configs = sources(trainer, "reward_config", "reward_config")
+        items = (
+            nodes.get(item, {})
+            for config in configs
+            if nodes.get(config, {}).get("nodeType") == "RewardConfigBuilderNode"
+            for item in sources(config, "reward_item", r"reward_item_[1-9][0-9]*")
         )
-
-    def incoming(node: str) -> list[JsonObject]:
-        return [
-            edge
-            for edge in edges
-            if isinstance(edge, dict) and edge.get("target") == node
-        ]
-
-    for identity in grpo:
-        config_edges = [
-            edge
-            for edge in incoming(identity)
-            if edge.get("targetHandle") == "reward_config"
-        ]
-        config_id = _linked_node(config_edges, "reward_config")
-        config = _config(nodes, config_id, "RewardConfigBuilderNode")
-        if config.get("normalize", False) is not False or any(
-            config.get(f"reward_item_{index}") not in (None, "")
-            for index in range(1, 6)
-        ):
+        for item in items:
+            config = item.get("config")
+            if item.get("nodeType") != "RewardItemBuilderCustomNode" or not isinstance(
+                config, dict
+            ):
+                continue
+            if config.get("entry") == bundle.studio_entry:
+                weight = config.get("weight", 1)
+                if (
+                    isinstance(weight, (int, float))
+                    and not isinstance(weight, bool)
+                    and weight > 0
+                ):
+                    break
+        else:
             raise ValueError(
-                "use the frozen Reward score without additional items or normalization"
+                f"Reward Custom Entry must be {bundle.studio_entry} "
+                "with positive weight on the training reward input"
             )
-
-        item_edges = incoming(config_id)
-        item_id = _linked_node(item_edges, "reward_item")
-        if item_edges[0].get("targetHandle") not in {
-            f"reward_item_{index}" for index in range(1, 6)
-        }:
-            raise ValueError("connect the frozen reward_item to a reward_item input")
-        item = _config(nodes, item_id, "RewardItemBuilderCustomNode")
-        if incoming(item_id) or item.get("entry") != bundle.studio_entry:
-            raise ValueError(f"Reward Custom Entry must be {bundle.studio_entry}")
-        weight = item.get("weight", 1)
-        if (
-            type(weight) not in (int, float)
-            or weight != 1
-            or item.get("kwargs", "") != ""
-        ):
-            raise ValueError(
-                "use weight 1 and empty kwargs for the frozen Reward entry"
-            )
-
-
-def _linked_node(edges: list[JsonObject], source_handle: str) -> str:
-    if len(edges) != 1 or edges[0].get("sourceHandle") != source_handle:
-        raise ValueError(
-            f"expected one {source_handle} connection for the frozen Reward"
-        )
-    node = edges[0].get("source")
-    if not isinstance(node, str):
-        raise ValueError("invalid Reward source node")
-    return node
 
 
 def _nodes(workflow: JsonObject) -> dict[str, JsonObject]:
@@ -89,11 +77,3 @@ def _nodes(workflow: JsonObject) -> dict[str, JsonObject]:
             if isinstance(identity, str) and isinstance(data, dict):
                 result[identity] = data
     return result
-
-
-def _config(nodes: dict[str, JsonObject], identity: str, node_type: str) -> JsonObject:
-    node = nodes.get(identity, {})
-    config = node.get("config", {})
-    if node.get("nodeType") != node_type or not isinstance(config, dict):
-        raise ValueError(f"frozen Reward connection requires {node_type}")
-    return config

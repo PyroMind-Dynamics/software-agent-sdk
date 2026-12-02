@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+from pathlib import PurePosixPath
 
 from pyromind_runtime.application.versions import Versions
 from pyromind_runtime.domain.content import JsonObject
@@ -42,22 +43,29 @@ def register_training_artifacts(
     ]
     for node in nodes:
         node_id = node["training_node_id"]
-        if not node.get("output_path"):
+        output_path = node.get("output_path")
+        if not isinstance(output_path, str) or not output_path:
             continue
-        root = to_storage_api_path(node["output_path"])
-        for item in node.get("checkpoints", []):
+        root = to_storage_api_path(output_path)
+        checkpoints = node.get("checkpoints", [])
+        evaluations = node.get("evaluations", [])
+        if not isinstance(checkpoints, list) or not isinstance(evaluations, list):
+            raise ValueError("Training artifact records must be lists")
+        for item in checkpoints:
             checkpoint = CheckpointArtifact.model_validate(item)
             if not checkpoint.complete or checkpoint.kind == "unknown":
                 continue
             step = checkpoint.step
             path = to_storage_api_path(checkpoint.path)
-            if path != f"{root}/checkpoint-{step}":
+            if not PurePosixPath(path).is_relative_to(root):
                 raise ValueError("checkpoint path does not match the training output")
             prediction = next(
                 (
                     row
-                    for row in node.get("evaluations", [])
-                    if row["step"] == step and not row.get("errors")
+                    for row in evaluations
+                    if isinstance(row, dict)
+                    and row.get("step") == step
+                    and not row.get("errors")
                 ),
                 None,
             )
@@ -67,8 +75,15 @@ def register_training_artifacts(
                 "kind": checkpoint.kind,
                 "base_model": checkpoint.base_model,
             }
-            if prediction and prediction.get("rows", 0) > 0:
-                prediction_path = to_storage_api_path(prediction["path"])
+            if (
+                prediction
+                and isinstance(rows := prediction.get("rows"), int)
+                and rows > 0
+            ):
+                source_path = prediction.get("path")
+                if not isinstance(source_path, str):
+                    raise ValueError("Prediction requires a Storage path")
+                prediction_path = to_storage_api_path(source_path)
                 if prediction_path != f"{root}/eval_step_{step}.jsonl":
                     raise ValueError(
                         "prediction path does not match the training output"

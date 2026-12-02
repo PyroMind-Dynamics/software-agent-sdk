@@ -2036,7 +2036,9 @@ def evaluate_inference(
                 "media": row.get("media", []),
                 "sample": row.get("sample", {}),
             }
-            result = score(case, business_module, scoring_spec)
+            result = score(
+                case, business_module, scoring_spec, frozen=frozen_reward is not None
+            )
             rescored.append(
                 {
                     **row,

@@ -261,27 +261,39 @@ def discover(
     checkpoints = []
     evaluations = []
     for path in root.iterdir():
-        checkpoint = re.fullmatch(r"checkpoint-(\d+)", path.name)
-        evaluation = re.fullmatch(r"eval_step_(\d+)\.jsonl", path.name)
-        if checkpoint and path.is_dir():
-            step = int(checkpoint[1])
+        if path.is_dir():
+            checkpoint = re.fullmatch(r"checkpoint-(\d+)", path.name)
+            if checkpoint:
+                step = int(checkpoint[1])
+            else:
+                state_file = path / "trainer_state.json"
+                if not state_file.is_file():
+                    continue
+                try:
+                    state = json.loads(state_file.read_text())
+                except (OSError, ValueError):
+                    continue
+                step = state.get("global_step") if isinstance(state, dict) else None
+                if type(step) is not int or step < 0:
+                    continue
+            model_path = str(PurePosixPath(reference) / path.relative_to(root))
             try:
                 checkpoints.append(
-                    inspect_checkpoint(
-                        path, step, reference + "/" + path.name, base_model
-                    )
+                    inspect_checkpoint(path, step, model_path, base_model)
                 )
             except (OSError, ValueError, TypeError) as exc:
                 checkpoints.append(
                     {
                         "step": step,
-                        "path": reference + "/" + path.name,
+                        "path": model_path,
                         "kind": "unknown",
                         "complete": False,
                         "issues": [str(exc)],
                     }
                 )
-        elif evaluation and path.is_file():
+        elif path.is_file() and (
+            evaluation := re.fullmatch(r"eval_step_(\d+)\.jsonl", path.name)
+        ):
             samples, fields, errors, count = [], set(), [], 0
             with path.open() as stream:
                 for line_no, line in enumerate(stream, 1):

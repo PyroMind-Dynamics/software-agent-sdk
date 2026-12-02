@@ -95,3 +95,25 @@ def test_lists_and_file_reads_are_bounded(recorded_outputs, monkeypatch):
     monkeypatch.setattr(actor_replay, "_MAX_LIST_BYTES", 8)
     with pytest.raises(EvaluationStorageUnavailableError):
         reader.list(prefix)
+
+
+def test_read_mounted_file_uses_current_bytes_across_pages(
+    recorded_outputs, monkeypatch
+):
+    reader, prefix, output = recorded_outputs
+    raw = "图".encode()
+    (output / "card").write_bytes(raw)
+    monkeypatch.setattr(actor_replay, "_PAGE_BYTES", 2)
+
+    def stale_endpoint(*args, **kwargs):
+        pytest.fail("The file endpoint may serve the previous version")
+
+    monkeypatch.setattr(ActorTransport, "read_file", stale_endpoint)
+    assert reader.read_mounted_file(prefix + "/card") == raw
+    (output / "card").write_bytes(raw + b"x")
+    with pytest.raises(EvaluationStorageUnavailableError):
+        reader.read_mounted_file(prefix + "/card")
+    with pytest.raises(EvaluationStorageMissingError):
+        reader.read_mounted_file(prefix + "/missing")
+    with pytest.raises(ValueError):
+        reader.read_mounted_file("/.pyromind-agent/other/card")

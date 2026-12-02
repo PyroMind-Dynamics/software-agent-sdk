@@ -87,10 +87,7 @@ from pyromind_runtime.application.plan_execution import (
     with_plan_report,
     with_platform_states,
 )
-from pyromind_runtime.application.preparation import (
-    Preparations,
-    validate_baseline_route,
-)
+from pyromind_runtime.application.preparation import Preparations
 from pyromind_runtime.application.preparation_baseline import (
     import_init_receipt,
     matches_validated_init,
@@ -113,6 +110,7 @@ from pyromind_runtime.application.reusable_workflows import (
 )
 from pyromind_runtime.application.reward_reviews import (
     case_review_card,
+    combined_reward_review,
     load_reward_candidate,
     new_approval_id,
     prepare_reward_snapshot,
@@ -165,7 +163,7 @@ from pyromind_runtime.domain.commands import (
     RollbackWorkflowCommand,
     UserMessageCommand,
 )
-from pyromind_runtime.domain.content import JsonObject, JsonValue
+from pyromind_runtime.domain.content import JsonObject, JsonValue, TextContent
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.echomind_chat import (
     CHAT_PREFIX,
@@ -267,6 +265,7 @@ from pyromind_runtime.domain.training_evaluation import CheckpointArtifact
 from pyromind_runtime.domain.user_input import (
     PendingUserInput,
     PreparedUserInput,
+    UserInputPresentation,
     UserInputRequest,
     UserInputResolution,
 )
@@ -1019,15 +1018,34 @@ class ConversationRuntime:
             card = case_review_card(raw, batch.batch_sha256, baseline, prior)
             assert card.request
             candidate_digest = None
+            request = None
+            candidate_files = {}
             if batch.candidate_directory:
-                candidate_files = await load_reward_candidate(
-                    StartRewardReview(
-                        candidate_directory=batch.candidate_directory,
-                        judge_kind=batch.judge_kind,
-                        requirements="case review",
-                    ),
-                    read,
+                request = StartRewardReview(
+                    candidate_directory=batch.candidate_directory,
+                    judge_kind=batch.judge_kind,
+                    requirements=batch.requirements,
                 )
+                candidate_files = await load_reward_candidate(
+                    request, read, allow_incomplete=True
+                )
+                if not candidate_files:
+                    request = None
+                    card = PreparedUserInput(
+                        request=UserInputRequest(
+                            questions=card.request.questions,
+                            presentation=UserInputPresentation(
+                                title="逐条复核样本评分",
+                                content=(
+                                    TextContent(
+                                        text="冻结材料尚未齐全，本轮仅收集逐条反馈。"
+                                    ),
+                                ),
+                            ),
+                        )
+                    )
+            assert card.request
+            if candidate_files:
                 calibration = json.loads(candidate_files["calibration_review.json"])
                 scores = {q.id: q.overall_score for q in card.request.questions}
                 if (
@@ -1056,7 +1074,6 @@ class ConversationRuntime:
                     html,
                     artifact,
                     question.id,
-                    bool(baseline.request.dataset_mapping.get("media_field")),
                 )
             if previous and previous.request_id == request_id:
                 if (
@@ -1066,7 +1083,8 @@ class ConversationRuntime:
                     raise ValueError(
                         "Review request already used for a different scored batch"
                     )
-                return card
+                if not request:
+                    return card
             case_ids = tuple(q.id for q in card.request.questions)
             if (
                 previous
@@ -1076,18 +1094,22 @@ class ConversationRuntime:
                 raise ValueError(
                     "Rescore all previously reviewed predictions in this baseline"
                 )
-            receipt = CaseReviewReceipt(
-                previous_request_ids=(
-                    *previous.previous_request_ids,
-                    previous.request_id,
+            receipt = (
+                previous
+                if previous and previous.request_id == request_id
+                else CaseReviewReceipt(
+                    previous_request_ids=(
+                        *previous.previous_request_ids,
+                        previous.request_id,
+                    )
+                    if previous and previous.baseline_run_id == baseline.run_id
+                    else (),
+                    request_id=request_id,
+                    baseline_run_id=baseline.run_id,
+                    batch_digest=batch.batch_sha256,
+                    candidate_digest=candidate_digest,
+                    case_ids=case_ids,
                 )
-                if previous and previous.baseline_run_id == baseline.run_id
-                else (),
-                request_id=request_id,
-                baseline_run_id=baseline.run_id,
-                batch_digest=batch.batch_sha256,
-                candidate_digest=candidate_digest,
-                case_ids=case_ids,
             )
             updated = current.model_copy(
                 update={
@@ -1101,6 +1123,27 @@ class ConversationRuntime:
                     "baseline": baseline.model_copy(update={"scoring": None}),
                 }
             )
+            if request:
+                if candidate_files["task_prompt.md"] != baseline.request.task_prompt:
+                    raise ValueError(
+                        "Candidate task prompt differs from the reviewed baseline"
+                    )
+                # The resolved input event under this receipt holds the actual verdicts.
+                candidate_files["case_review.json"] = json.dumps(
+                    {"review": receipt.model_dump()}, ensure_ascii=False
+                )
+                return await self._stage_reward_review(
+                    conversation_id,
+                    owner,
+                    current,
+                    context,
+                    cluster,
+                    request_id,
+                    request,
+                    candidate_files,
+                    case_card=card.request,
+                    updated=updated,
+                )
             await self._plan_io(
                 self._preparations.store.save, owner, updated, current.revision
             )
@@ -1184,6 +1227,32 @@ class ConversationRuntime:
                     },
                     ensure_ascii=False,
                 )
+        return await self._stage_reward_review(
+            conversation_id,
+            owner,
+            current,
+            context,
+            cluster,
+            request_id,
+            request,
+            files,
+        )
+
+    async def _stage_reward_review(
+        self,
+        conversation_id: str,
+        owner: PlanOwner,
+        current: PreparationState,
+        context: RequestContext,
+        cluster: str,
+        request_id: str,
+        request: StartRewardReview,
+        files: dict[str, str],
+        *,
+        case_card: UserInputRequest | None = None,
+        updated: PreparationState | None = None,
+    ) -> PreparedUserInput:
+        assert self.versions and self._preparations
         for text in (*files.values(), request.requirements):
             for credential in (context.cookie, context.authorization):
                 if credential and credential in text:
@@ -1191,6 +1260,8 @@ class ConversationRuntime:
                         "request credentials cannot be included in a Reward bundle"
                     )
         source, digest, card = prepare_reward_snapshot(request, files)
+        if case_card:
+            card = combined_reward_review(case_card, card)
         if same_reward(current.approved_reward, cluster, digest):
             assert current.approved_reward is not None
             await asyncio.to_thread(
@@ -1232,13 +1303,14 @@ class ConversationRuntime:
             cluster=cluster,
             verified_studio_entry=True,
         )
-        updated = current.model_copy(
+        pending_state = updated or current
+        updated = pending_state.model_copy(
             update={
                 "training_method": "rubric_rl",
                 "reward_review": RewardReview(request_id=request_id, bundle=bundle),
                 "approved_reward": None,
                 "reward_approval_id": None,
-                "phase": "planning" if current.plan else "collecting",
+                "phase": "planning" if pending_state.plan else "collecting",
                 "review_pending": True,
             }
         )
@@ -1259,17 +1331,32 @@ class ConversationRuntime:
         pending: PendingUserInput,
         context: RequestContext,
     ) -> None:
-        if not any(
-            answer.question_id == REWARD_QUESTION_ID
-            and answer.option_id == APPROVE_REWARD
-            for answer in command.answers
-        ) or not self._store(conversation_id).permits_tool(START_REWARD_REVIEW):
+        action = next((q for q in pending.questions if q.submit_if_all), None)
+        approval_question = action.id if action else REWARD_QUESTION_ID
+        store = self._store(conversation_id)
+        enabled = store.permits_tool("review_reward_cases") or (
+            action is None and store.permits_tool(START_REWARD_REVIEW)
+        )
+        if not enabled or not any(
+            a.question_id == approval_question and a.option_id == APPROVE_REWARD
+            for a in command.answers
+        ):
             return
+        if action and any(
+            a.option_id != action.submit_if_all
+            for a in command.answers
+            if a.question_id != action.id
+        ):
+            raise UserInputValidationError(
+                "Resolve each case before freezing the Reward."
+            )
         owner = self._preparation_owner(conversation_id, context)
         assert self._preparations is not None
         state = await self._plan_io(self._preparations.store.get, owner)
         review = state.reward_review
         if review is None or review.request_id != pending.request_id:
+            if action:
+                raise UserInputValidationError("This review has been replaced.")
             return
         if review.bundle.cluster != context.x_cluster:
             raise UserInputValidationError("Reward review belongs to another cluster.")
@@ -1701,17 +1788,6 @@ class ConversationRuntime:
                     "wait for queued requirements, preparation and pending questions "
                     "to finish"
                 )
-            if project is None and (policy := store.preparation_policy()):
-                prepared = await self._plan_io(self._preparations.store.get, owner)
-                if prepared.plan and prepared.phase == "ready":
-                    validate_baseline_route(
-                        policy,
-                        prepared,
-                        prepared.plan,
-                        prepared.training_method,
-                        prepared.baseline.run_id if prepared.baseline else None,
-                        prepared.route_evidence,
-                    )
             receipt, _ = store.claim_command(command)
             if receipt.status == "completed":
                 return receipt
@@ -2936,7 +3012,7 @@ class ConversationRuntime:
                                     for o in task.outputs
                                     if o != task.report_output
                                 }
-                                if "model_output" in names:
+                                if (run.stage_snapshot or {}).get("kind") == "train":
                                     names.add("selected_checkpoint")
                                 confirmed = {
                                     k: v

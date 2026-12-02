@@ -209,6 +209,8 @@ def test_train_only_plan_compiles_without_training_validation(
 ) -> None:
     context = context.model_copy(update={"train_uses_validation": False})
     train_runtime = dict(proposal.train_runtime)
+    train_runtime.pop("artifact_selection")
+    train_runtime["output_uri"] = "/workspace/runs/{graph_run_id}/actor/policy"
     train_runtime["command_template"] = (
         "train {base_model} {train_dataset} {output_uri}"
     )
@@ -623,7 +625,10 @@ def test_rejects_stale_review(
 def test_plan_selects_explicit_source_and_external_training_validation(
     tmp_path: Path, project: ProjectInfo, context: ConsolidationContext
 ):
-    dataset, train, _ = project.graph.nodes
+    dataset, train, evaluator = project.graph.nodes
+    evaluator.config["tasks"][0]["inputs"][0].update(
+        name="records", evaluation_role="dataset"
+    )
     for name, uri in (
         ("dataset", "/workspace/other"),
         ("source_batch", "/workspace/approved"),
@@ -641,11 +646,11 @@ def test_plan_selects_explicit_source_and_external_training_validation(
     assert reviewed.source_batch == "/workspace/approved"
     assert reviewed.training_validation is None
     train.config["resources"].append(
-        {"id": "fixed", "uri": "/workspace/fixed-train.jsonl"}
+        {"id": "fixed", "uri": "/workspace/fixed-train.parquet"}
     )
     train.config["tasks"][0]["inputs"].append(
         {"name": "fixed_train_validation", "resource_id": "fixed"}
     )
     reviewed = consolidation_context(project, tmp_path)
-    assert reviewed.training_validation == "/workspace/fixed-train.jsonl"
+    assert reviewed.training_validation == "/workspace/fixed-train.parquet"
     assert reviewed.validation_dataset != reviewed.training_validation

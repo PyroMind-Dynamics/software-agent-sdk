@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import shlex
@@ -26,10 +27,12 @@ from pyromind_runtime.ports.storage import (
 
 
 _MAX_READ_BYTES = 8 * 1024 * 1024
+# The Actor retains 256 KiB of command output. Each encoded page fits in it.
+_PAGE_BYTES = 128 * 1024
 _MAX_ENTRIES = 10_000
 _MAX_LIST_BYTES = 60 * 1024
 _INSPECT_PATH = """
-import hashlib, json, os, stat, sys
+import base64, hashlib, json, os, stat, sys
 action, path = sys.argv[1:3]
 fd = os.open("/", os.O_DIRECTORY)
 try:
@@ -58,6 +61,10 @@ try:
         limit = int(sys.argv[3])
         if not stat.S_ISREG(attrs.st_mode) or attrs.st_size > limit:
             sys.exit(2)
+        if action == "page":
+            offset, length = map(int, sys.argv[4:6])
+            print(base64.b64encode(os.pread(fd, length, offset)).decode("ascii"))
+            sys.exit(0)
         digest, size = hashlib.sha256(), 0
         with os.fdopen(fd, "rb", closefd=False) as file:
             while chunk := file.read(min(1024 * 1024, limit + 1 - size)):
@@ -79,6 +86,7 @@ finally:
 class RecordedActorReplayReader:
     workspace: ActorWorkspace
     max_read_bytes: int = _MAX_READ_BYTES
+    timeout: float = 30
 
     def _mounted(self, path: str) -> PurePosixPath:
         mounted = PurePosixPath(self.workspace.storage_path + to_storage_api_path(path))
@@ -100,7 +108,8 @@ class RecordedActorReplayReader:
                 shlex.join(
                     ["python3", "-I", "-c", _INSPECT_PATH, action, str(mounted)]
                     + [str(limit) for limit in limits]
-                )
+                ),
+                timeout=self.timeout,
             )
         except (httpx.HTTPError, TimeoutError) as exc:
             raise EvaluationStorageUnavailableError(
@@ -137,6 +146,30 @@ class RecordedActorReplayReader:
                 "Invalid Actor directory listing"
             ) from exc
         return set(names)
+
+    def read_mounted_file(self, path: str) -> bytes:
+        """Read from the writer's mount, where file bytes and sizes agree."""
+        mounted = self._artifact_path(path)
+        data = bytearray()
+        while True:
+            encoded = self._inspect(
+                "page", mounted, self.max_read_bytes, len(data), _PAGE_BYTES
+            )
+            part = base64.b64decode(encoded, validate=True)
+            if len(part) > _PAGE_BYTES or len(data) + len(part) > self.max_read_bytes:
+                raise EvaluationStorageUnavailableError(
+                    "Workspace file exceeds the read limit"
+                )
+            data.extend(part)
+            if len(part) < _PAGE_BYTES:
+                break
+        if len(data) >= _PAGE_BYTES:
+            digest = self._inspect("read", mounted, self.max_read_bytes)
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise EvaluationStorageUnavailableError(
+                    "Workspace file changed while reading"
+                )
+        return bytes(data)
 
     def read(self, path: str) -> bytes:
         mounted = self._artifact_path(path)

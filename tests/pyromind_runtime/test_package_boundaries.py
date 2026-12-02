@@ -551,7 +551,8 @@ def test_preparation_policy_is_trusted_profile_configuration():
     assert eval_tasks["analysis"] is None
     assert DEFAULT_PRODUCT_PROFILE.preparation_policy is None
     tools = set(ECHOMIND_PRODUCT_PROFILE.tool_allowlist or ())
-    review_tool = "request_reward_bundle_review"
+    review_tool = "review_reward_cases"
+    assert "request_reward_bundle_review" not in tools
     assert review_tool in tools
     model_id = "openrouter/deepseek/deepseek-v4-flash-0731"
     assert DEFAULT_PRODUCT_PROFILE.for_model(model_id) is DEFAULT_PRODUCT_PROFILE
@@ -770,7 +771,7 @@ def test_preparation_exposes_only_review_state_and_catalog():
         "baseline_provides",
         "training_constraints",
     }
-    assert set(policy.training_constraints) == {"sft"}
+    assert not policy.training_constraints
     legacy = type(policy).model_validate(
         policy.model_dump(exclude={"training_constraints"})
     )

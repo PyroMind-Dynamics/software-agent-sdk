@@ -21,7 +21,7 @@ SDK Key 不能被假定为校验 Cookie 的
 - 独立测试用 `operation="inference"`，传 `selection_run_id`。从已授权 Project 的版本、
   训练产物和选模报告取得证据，构造 `evaluation_core.ValidationSelection` 作为准备函数的
   `selection`；其 train/validation/test 为 `FrozenDataset(path=..., sha256=...)`，
-  model 为准确 checkpoint-n 的 `ValidationCheckpoint(path=..., kind=..., base_model=...)`，
+  model 取选模记录中的实际产物路径，使用 `ValidationCheckpoint(path=..., kind=..., base_model=...)`，
   LoRA 必须保留验证时的基模。selection 的 `frozen_reward` 与准备函数传入的 Reward 快照一致。
 - 准备函数校验选定模型、测试来源、与 train/validation 的路径及摘要差异，最终 test 不设
   `generation.limit`。证据冻结为 validation-selection.json，resume 读取原文件，不重新选模。

@@ -30,9 +30,14 @@ MODEL_EVALUATION_DATA_INPUTS = {
 }
 
 
-def has_model_evaluation_inputs(task: ExperimentTask) -> bool:
-    names = {item.name for item in task.inputs}
-    return "model" in names and bool(names & MODEL_EVALUATION_DATA_INPUTS)
+def evaluation_role(item: PlanInput) -> str | None:
+    if item.evaluation_role:
+        return item.evaluation_role
+    if item.name in _MODEL_INPUTS:
+        return "model"
+    if item.name in MODEL_EVALUATION_DATA_INPUTS:
+        return "dataset"
+    return None
 
 
 def model_evaluation_tasks(
@@ -52,7 +57,7 @@ def model_evaluation_tasks(
         target = targets.get((stages[task.stage_id] or "", task.kind or ""))
         if target == "model" or (
             target == "model_or_predictions"
-            and any(item.name in _MODEL_INPUTS for item in task.inputs)
+            and any(evaluation_role(item) == "model" for item in task.inputs)
         ):
             result.add(task.id)
     return result
@@ -73,7 +78,7 @@ def verified_input_path(item: PlanInput, outputs: dict) -> str | None:
     value = outputs.get(item.output_name)
     if not isinstance(value, str) or not value:
         return None
-    if item.name in _MODEL_INPUTS and item.output_name == "model_output":
+    if evaluation_role(item) == "model":
         selected = outputs.get("selected_checkpoint")
         if isinstance(selected, str) and selected:
             try:
@@ -96,19 +101,19 @@ def validate_evaluation_inputs(
     require_bindings: bool = False,
 ) -> None:
     if require_bindings:
-        names = {item.name for item in task.inputs}
-        if not names & _MODEL_INPUTS or not names & MODEL_EVALUATION_DATA_INPUTS:
+        roles = {evaluation_role(item) for item in task.inputs}
+        if not {"model", "dataset"}.issubset(roles):
             raise ValueError("Model evaluation requires both model and dataset inputs")
-    resources = {item.id: item.storage_path for item in project.plan.resources}
+    resources = {item.id: item.reference for item in project.plan.resources}
     outputs = {
         row.get("id"): row.get("verified_outputs")
         for row in rows
         if isinstance(row, dict)
     }
     for item in task.inputs:
-        if item.name in _MODEL_INPUTS:
+        if evaluation_role(item) == "model":
             actual = model
-        elif item.name in MODEL_EVALUATION_DATA_INPUTS:
+        elif evaluation_role(item) == "dataset":
             actual = dataset
         else:
             continue
@@ -125,7 +130,7 @@ def validate_evaluation_inputs(
             )
             if (
                 isinstance(declared, str)
-                and declared
+                and declared.startswith("/")
                 and actual.startswith("/")
                 and (to_storage_api_path(actual) == to_storage_api_path(declared))
             ):
@@ -137,9 +142,14 @@ def validate_evaluation_inputs(
                 )
         if require_bindings and not expected:
             raise ValueError(f"{task.id} has no verified binding for {item.name}")
-        if expected and (
-            not actual.startswith("/")
-            or to_storage_api_path(actual) != to_storage_api_path(expected)
+        if (
+            expected
+            and actual != expected
+            and (
+                not actual.startswith("/")
+                or not expected.startswith("/")
+                or to_storage_api_path(actual) != to_storage_api_path(expected)
+            )
         ):
             raise ValueError(f"{task.id} requires {item.name} at {expected}")
 

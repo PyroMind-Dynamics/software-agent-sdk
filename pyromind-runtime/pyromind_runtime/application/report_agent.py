@@ -177,33 +177,6 @@ async def prepare_report_outputs(
             draft_report=body,
             failed_output_dirs=failed_output_dirs,
         )
-        if (run.stage_snapshot or {}).get("kind") == "dataset":
-            if not isinstance(files, list):
-                raise InvalidPlanDelivery("invalid_report", "files")
-            for index, file in enumerate(files):
-                if not isinstance(file, dict):
-                    raise InvalidPlanDelivery("invalid_report", f"files[{index}]")
-                groups = file.get("distributions")
-                labels = groups.get("label") if isinstance(groups, dict) else None
-                if (
-                    not labels
-                    and file.get("label_status") in ("unlabeled", "unavailable")
-                    and not body.get("distribution")
-                ):
-                    continue
-                field = f"files[{index}].distributions.label"
-                if not isinstance(labels, dict) or not labels:
-                    raise InvalidPlanDelivery("invalid_report", field)
-                total = 0
-                for label, count in labels.items():
-                    if not label or type(count) is not int or count < 0:
-                        raise InvalidPlanDelivery("invalid_report", field)
-                    total += count
-                sample_count = file.get("sample_count")
-                if type(sample_count) is not int or (
-                    file.get("label_mode") != "multilabel" and total != sample_count
-                ):
-                    raise InvalidPlanDelivery("invalid_report", field)
         if (run.stage_snapshot or {}).get("kind") == "init" and task.kind == "analysis":
             if not body.get("findings"):
                 raise InvalidPlanDelivery("invalid_report", "findings")

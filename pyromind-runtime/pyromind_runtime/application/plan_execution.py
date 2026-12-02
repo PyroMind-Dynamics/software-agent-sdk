@@ -839,7 +839,7 @@ def independent_plan_steps(
         previous = current.get(run.task_id)
         if previous is None or (run.plan_attempt or 1) > (previous.plan_attempt or 1):
             current[run.task_id] = run
-    resources = {item.id: item.storage_path for item in project.plan.resources}
+    resources = {item.id: item.reference for item in project.plan.resources}
     enabled = {s.id for s in project.plan.stages if s.enabled and not s.placeholder}
     tasks = {task.id: task for task in project.plan.tasks if task.stage_id in enabled}
     external = {t.task_id: t for t in snapshot.external_tasks}
@@ -976,7 +976,9 @@ def independent_plan_steps(
             if not path:
                 break
             try:
-                inputs[item.name] = normalize_workspace_path(path)
+                inputs[item.name] = (
+                    path if item.resource_id else normalize_workspace_path(path)
+                )
             except StoragePathError:
                 break
         else:
@@ -1024,7 +1026,7 @@ def next_approved_task(
         for stage in project.plan.stages
         if stage.enabled and not stage.placeholder
     }
-    resources = {item.id: item.storage_path for item in project.plan.resources}
+    resources = {item.id: item.reference for item in project.plan.resources}
     for task in project.plan.tasks:
         if task.stage_id not in enabled:
             continue
@@ -1064,8 +1066,8 @@ def next_approved_task(
             if not isinstance(path, str) or not path.strip():
                 return None
             try:
-                inputs[item.name] = normalize_workspace_path(
-                    path, field=f"{task.id}.{item.name}"
+                inputs[item.name] = (
+                    path if item.resource_id else normalize_workspace_path(path)
                 )
             except StoragePathError:
                 return None

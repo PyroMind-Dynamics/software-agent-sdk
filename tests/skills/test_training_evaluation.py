@@ -129,6 +129,21 @@ def saved_batch(tmp_path, prediction_runtime):
     return prediction_runtime, manifest, spec, script, run_id, mount, output, output_ref
 
 
+def test_discovery_uses_saved_step_for_arbitrary_model_paths(saved_batch):
+    discover = importlib.import_module("training_artifacts").discover
+    *_, mount, _, _ = saved_batch
+    root = mount / "training"
+    actor = root / "actor"
+    (root / "checkpoint-20").rename(actor)
+    (actor / "trainer_state.json").write_text('{"global_step":20}')
+    artifacts = discover("/training", str(mount))
+    assert [(item["step"], item["path"]) for item in artifacts["checkpoints"]] == [
+        (20, "/workspace/training/actor"),
+        (100, "/workspace/training/checkpoint-100"),
+    ]
+    assert all(item["complete"] for item in artifacts["checkpoints"])
+
+
 class DiskStorage:
     def __init__(self, root):
         self.root = root

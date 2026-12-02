@@ -886,7 +886,7 @@ def test_sdk_only_evaluation_staging_uses_no_http_or_create(
     assert prepared.workflow_path == sdk_staging.local / "workflow.py"
     assert prepared.workflow_path.read_text() == prepared.dsl
     assert prepared.name == "agent-evaluation-11111111"
-    assert "checkpoint-100" in prepared.dsl
+    assert "/workspace/models/actor/policy" in prepared.dsl
     assert prepared.frozen_files and all(
         path.is_file() for path in prepared.frozen_files
     )

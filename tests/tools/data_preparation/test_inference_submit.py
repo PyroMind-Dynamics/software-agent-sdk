@@ -1143,7 +1143,7 @@ def test_saved_prediction_submission_is_cpu_only_and_freezes_scoring(
         "evaluations": [
             {"step": 100, "path": "/train/eval_step_100.jsonl", "sha256": "a" * 64}
         ],
-        "checkpoints": [{"step": 100, "path": "/train/checkpoint-100"}],
+        "checkpoints": [{"step": 100, "path": "/train/actor/policy"}],
     }
     manifest["generation"] = {"max_tokens": 128, "temperature": 0}
     spec = {

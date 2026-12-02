@@ -50,7 +50,7 @@ from .test_product_api import _app
 @pytest.mark.parametrize(
     ("stage", "kind"), [("init", "bench"), ("dataset", "clean_label")]
 )
-def test_report_required_tasks_validate_typed_primary_outputs(stage, kind):
+def test_primary_report_is_optional_and_unique(stage, kind):
     policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
     assert policy is not None
     body = {
@@ -67,8 +67,7 @@ def test_report_required_tasks_validate_typed_primary_outputs(stage, kind):
     }
     legacy = ExperimentContext.model_validate(body)
     assert "kind" not in legacy.tasks[0].model_dump(mode="json")["outputs"][0]
-    with pytest.raises(ValueError, match="declare an output with kind='report'"):
-        validate_workflow_catalog(policy, legacy)
+    validate_workflow_catalog(policy, legacy)
     body["tasks"][0]["outputs"][0]["kind"] = "report"
     declared = ExperimentContext.model_validate(body)
     validate_workflow_catalog(policy, declared)

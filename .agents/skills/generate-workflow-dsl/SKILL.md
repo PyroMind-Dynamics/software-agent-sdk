@@ -20,7 +20,7 @@ description: >-
 
 数据形态和 Builder 映射见 `references/workflow-contracts.md`，来源及挂载路径见 `references/data-routing.md`。训练节点支持的原始数据直接映射字段；合并文件或转换格式应有实际输入约束或用户需求作为依据。缺少数据源、必要监督信号或节点契约时指出具体缺口，不用占位数据或猜测补齐。
 
-阶段优先遵从用户指定或已有工作流。未指定时，偏好对选择 DPO，示范答案选择 SFT，仅有 prompt 加 ground truth/reward 时考虑 GRPO；同时支持 SFT/GRPO 时默认 SFT。自动选择 GRPO 需要指令/SFT checkpoint 或上游 SFT 产物；用户明确要求基模 GRPO 时遵从并说明冷启动风险。
+阶段优先遵从用户指定或已有工作流。未指定时，偏好对选择 DPO，示范答案选择 SFT，仅有 prompt 加 ground truth/reward 时考虑 GRPO。训练模型按当前工作流的输入绑定。
 
 参数优先级：**用户明确要求 > 当前工作流有效值 > 用户提供的同任务已用配置 > 数据、模型和资源推理 > 平台默认值**。只调整本次要求或有证据不兼容的部分，区分估算与实测，不为生成工作流强求精确长度或容量结论。需要分析已有训练效果时使用 `training-analysis`。
 

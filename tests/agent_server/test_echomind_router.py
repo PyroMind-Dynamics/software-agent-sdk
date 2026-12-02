@@ -123,7 +123,6 @@ def test_echomind_manager_planning_and_development_capabilities_are_explicit():
         "validate_workflow_dsl",
         "get_storage_url",
         "review_reward_cases",
-        "request_reward_bundle_review",
     }
     assert ECHOMIND_PRODUCT_PROFILE.skill_allowlist == (
         "model-evaluation-preparation",

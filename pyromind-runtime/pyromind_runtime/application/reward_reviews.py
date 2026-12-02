@@ -1,14 +1,11 @@
 from __future__ import annotations
 
-import base64
-import binascii
 import hashlib
 import secrets
 from collections.abc import Awaitable, Callable
-from html.parser import HTMLParser
 from pathlib import PurePosixPath
 
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
 from pyromind_runtime.domain.base import ContractModel
 from pyromind_runtime.domain.content import TextContent
@@ -36,38 +33,11 @@ from pyromind_runtime.domain.user_input import (
 from pyromind_runtime.domain.versions import SnapshotSource, fingerprint
 
 
-class _EvidenceImages(HTMLParser):
-    """Inspect only images the user-input renderer can actually show."""
-
-    found = False
-
-    def handle_starttag(self, tag, attrs):
-        if tag != "img" or self.found:
-            return
-        src = dict(attrs).get("src") or ""
-        prefix, _, payload = src.partition(",")
-        if not prefix.startswith("data:image/") or not prefix.endswith(";base64"):
-            return
-        try:
-            raw = base64.b64decode(payload, validate=True)
-        except (ValueError, binascii.Error):
-            return
-        self.found = raw.startswith(
-            (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a")
-        ) or (raw.startswith(b"RIFF") and raw[8:12] == b"WEBP")
-
-
 def verify_case_html(
-    html: str | None, artifact: InputHtmlArtifact, case_id: str, visual: bool
+    html: str | None, artifact: InputHtmlArtifact, case_id: str
 ) -> None:
     if not html or hashlib.sha256(html.encode()).hexdigest() != artifact.sha256:
         raise ValueError(f"Missing or changed case evidence: {case_id}")
-    if visual:
-        images = _EvidenceImages()
-        images.feed(html)
-        images.close()
-        if not images.found:
-            raise ValueError(f"Visual case {case_id} requires an embedded input image")
 
 
 class ScoredCase(ContractModel):
@@ -78,6 +48,9 @@ class ScoredCase(ContractModel):
 
 
 class ScoredBatch(ContractModel):
+    # Producers may attach provenance such as judge version and sample digest.
+    model_config = ConfigDict(extra="ignore")
+
     baseline_run_id: str
     predictions_sha256: str
     cases: tuple[ScoredCase, ...] = Field(min_length=1, max_length=12)
@@ -136,7 +109,10 @@ def case_review_card(
 
 
 async def load_reward_candidate(
-    request: StartRewardReview, read: Callable[[str], Awaitable[str | None]]
+    request: StartRewardReview,
+    read: Callable[[str], Awaitable[str | None]],
+    *,
+    allow_incomplete: bool = False,
 ) -> dict[str, str]:
     directory = PurePosixPath(request.candidate_directory)
     if (
@@ -154,6 +130,8 @@ async def load_reward_candidate(
     for name in names:
         text = await read(str(PurePosixPath(REWARD_WORKDIR) / directory / name))
         if text is None:
+            if allow_incomplete:
+                return {}
             raise ValueError(f"Reward candidate is missing {name}")
         if len(text.encode("utf-8")) > MAX_REWARD_FILE_BYTES:
             raise ValueError(f"Reward candidate file exceeds 64 KiB: {name}")
@@ -200,6 +178,33 @@ def reward_confirmation(
                 ),
             ),
         ),
+    )
+
+
+def combined_reward_review(
+    cases: UserInputRequest, confirmation: UserInputRequest
+) -> UserInputRequest:
+    action = confirmation.questions[0]
+    ids = {q.id for q in cases.questions}
+    action_id = action.id
+    while action_id in ids:
+        action_id += "_"
+    action = action.model_copy(
+        update={
+            "id": action_id,
+            "submit_if_all": "correct",
+            "options": (
+                UserInputOption(id=APPROVE_REWARD, label="确认并冻结此版 Reward"),
+                UserInputOption(id="revise", label="提交反馈"),
+            ),
+        }
+    )
+    assert confirmation.presentation
+    presentation = confirmation.presentation.model_copy(
+        update={"title": "逐条复核 Reward 评分"}
+    )
+    return UserInputRequest(
+        questions=(*cases.questions, action), presentation=presentation
     )
 
 

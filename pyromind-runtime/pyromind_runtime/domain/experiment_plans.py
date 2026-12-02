@@ -91,6 +91,11 @@ class ExperimentStage(ContractModel):
 
 
 class PlanInput(ContractModel):
+    evaluation_role: Literal["model", "dataset"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Inference binding for a custom input name.",
+    )
     name: str = Field(min_length=1)
     resource_id: str | None = Field(
         default=None,

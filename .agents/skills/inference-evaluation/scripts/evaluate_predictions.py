@@ -59,7 +59,7 @@ def stable_case(
     return case
 
 
-def score(case: dict, module, spec: dict) -> dict:
+def score(case: dict, module, spec: dict, *, frozen: bool = False) -> dict:
     scored = module.score_case(case, spec)
     if not isinstance(scored, dict) or not isinstance(scored.get("passed"), bool):
         raise ValueError("score_case requires a boolean passed")
@@ -85,7 +85,7 @@ def score(case: dict, module, spec: dict) -> dict:
     # Reject non-JSON/nonfinite script output before producing any reports.
     json.dumps(evaluation, allow_nan=False)
     prediction = case.get("prediction")
-    if prediction is None or prediction == "":
+    if prediction is None or (prediction == "" and not frozen):
         evaluation.update(passed=False, overall_score=0.0)
         for item in evaluation["rubric_results"]:
             item.update(passed=False, score=0.0, failure_reason="Missing prediction")
@@ -288,10 +288,7 @@ def evaluate_batch(
                         {"source": "evaluation", "step": step},
                     )
                     if baseline_prediction:
-                        if (
-                            raw.get("error")
-                            or not str(raw.get("prediction") or "").strip()
-                        ):
+                        if raw.get("error") or raw.get("prediction") is None:
                             raise ValueError("baseline record has no usable prediction")
                         if case["id"] != raw["id"]:
                             raise ValueError(
@@ -309,7 +306,7 @@ def evaluate_batch(
                     )
                     continue
                 try:
-                    result = score(case, module, spec)
+                    result = score(case, module, spec, frozen=frozen_reward is not None)
                 except Exception as exc:
                     if frozen_reward is not None:
                         raise

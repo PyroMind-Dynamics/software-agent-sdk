@@ -1,3 +1,6 @@
+import base64
+import shlex
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import httpx
@@ -34,8 +37,12 @@ async def test_persisted_plan_reads_use_the_recorded_actor_disk(tmp_path, monkey
     handle = SessionHandle(
         session_id=cid, adapter_session_ref=cid, capabilities=HarnessCapabilities()
     )
-    read = Mock(return_value=b'{"source":"actor"}')
-    monkeypatch.setattr(ActorTransport, "read_file", read)
+    read = Mock(
+        return_value=SimpleNamespace(
+            exit_code=0, stdout=base64.b64encode(b'{"source":"actor"}').decode()
+        )
+    )
+    monkeypatch.setattr(ActorTransport, "execute", read)
     plan = "public_data/workflowPLAN.json"
     assert await adapter.read_persisted_workspace_text(handle, plan, context) is None
     assert await adapter.development_storage_proxy(cid) is None
@@ -56,14 +63,13 @@ async def test_persisted_plan_reads_use_the_recorded_actor_disk(tmp_path, monkey
         )
         == '{"source":"actor"}'
     )
-    read.assert_called_once_with(
-        f"/workspace/.pyromind-agent/{cid}/{plan}", max_bytes=128, timeout=3
-    )
-    req = httpx.Request("GET", "http://router.test/files")
-    read.side_effect = httpx.HTTPStatusError(
-        "missing", request=req, response=httpx.Response(404)
-    )
+    read.assert_called_once()
+    command, cwd, timeout = read.call_args.args
+    assert cwd == f"/workspace/.pyromind-agent/{cid}"
+    assert timeout == 3
+    assert shlex.split(command)[4:7] == ["page", f"{cwd}/{plan}", "128"]
+    read.return_value = SimpleNamespace(exit_code=44, stdout="")
     assert await adapter.read_persisted_workspace_text(handle, plan, context) is None
-    read.side_effect = httpx.ConnectError("gateway unavailable", request=req)
-    with pytest.raises(ProductRuntimeError, match="unreachable"):
+    read.side_effect = httpx.ConnectError("gateway unavailable")
+    with pytest.raises(ProductRuntimeError, match="workspace is unavailable"):
         await adapter.read_persisted_workspace_text(handle, plan, context)

@@ -124,7 +124,7 @@ LoRA 模型引用包含 adapter 与基模，后续推理合并该 step，不使�
 
 ## 所选 checkpoint 需要后续推理时
 
-使用评测 `operation="inference"`，`model_path` 填所选 checkpoint-n 的准确 Storage 路径，
+使用评测 `operation="inference"`，`model_path` 填选模记录中产物的实际 Storage 路径，
 其评测配置的 `model_source` 写 `{"type":"checkpoint","kind":"full"}`。
 LoRA 写 `{"type":"checkpoint","kind":"lora","base_model":"/models/实际基模"}`；
 基模必须已准备到 Storage，远端模型标识先通过已有 clone/download 能力解析到实际文件。

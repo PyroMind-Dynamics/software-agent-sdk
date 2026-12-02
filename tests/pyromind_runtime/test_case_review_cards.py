@@ -47,6 +47,8 @@ def test_four_independent_visual_judgments():
     data = dict(
         baseline_run_id="init",
         predictions_sha256="1" * 64,
+        judge_model="visual-judge",
+        sample_sha256="a" * 64,
         cases=[
             dict(
                 case_id=i,
@@ -129,7 +131,7 @@ async def test_only_reviewed_candidate_can_be_frozen(preparation_setup, tmp_path
                 preparation_policy=policy,
                 user_input_enabled=True,
                 delegated_roles=(DelegatedRole(name="eval"),),
-                tool_allowlist=("review_reward_cases", START_REWARD_REVIEW),
+                tool_allowlist=("review_reward_cases",),
             ),
             context,
         )
@@ -221,8 +223,17 @@ async def test_only_reviewed_candidate_can_be_frozen(preparation_setup, tmp_path
                 scope, tool, args, request_id, context
             )
 
-        with pytest.raises(ValueError, match="final scored cases"):
+        with pytest.raises(PermissionError, match="not enabled"):
             await review(START_REWARD_REVIEW, freeze, "freeze")
+        calibration_path = directory / "calibration_review.json"
+        calibration_path.unlink()
+        initial = await review("review_reward_cases", batch(), "initial")
+        assert initial.request and initial.request.presentation
+        assert [q.id for q in initial.request.questions] == ["a"]
+        assert initial.request.questions[0].evidence
+        assert not initial.accepted_result
+        assert store.get(owner).reward_review is None
+        calibration_path.write_text(files["calibration_review.json"])
         product = runtime._store(scope)
         for request_id, verdict in (("r1", "incorrect"), ("r2", "correct")):
             card = await review("review_reward_cases", batch(), request_id)
@@ -251,6 +262,35 @@ async def test_only_reviewed_candidate_can_be_frozen(preparation_setup, tmp_path
                 answers[0]["corrections"] = [
                     dict(field_id="value", expected_level="0", feedback="漏读 Ø")
                 ]
+            action = card.request.questions[-1]
+            assert action.submit_if_all == "correct"
+            answers.append(
+                dict(
+                    question_id=action.id,
+                    option_id="approve" if verdict == "correct" else "revise",
+                )
+            )
+            if verdict == "incorrect":
+                with pytest.raises(UserInputValidationError):
+                    await runtime.submit_command(
+                        scope,
+                        InputResponseCommand.model_validate(
+                            dict(
+                                request_id=request_id,
+                                command_id="mixed-approve",
+                                status="answered",
+                                answers=[
+                                    answers[0],
+                                    dict(question_id=action.id, option_id="approve"),
+                                ],
+                            )
+                        ),
+                        context,
+                    )
+            if verdict == "correct":
+                (directory / "reward.py").write_text(files["reward.py"] + "\n# revised")
+                with pytest.raises(ValueError, match="different scored batch"):
+                    await review("review_reward_cases", batch(), request_id)
             await runtime.submit_command(
                 scope,
                 InputResponseCommand.model_validate(
@@ -264,8 +304,7 @@ async def test_only_reviewed_candidate_can_be_frozen(preparation_setup, tmp_path
                 context,
             )
             if verdict == "incorrect":
-                with pytest.raises(ValueError, match="outstanding corrections"):
-                    await review(START_REWARD_REVIEW, freeze, "freeze")
+                assert store.get(owner).approved_reward is None
                 case["criteria"][0].update(machine_level="0", reason="漏读 Ø")
                 case["overall_score"] = 0
                 with pytest.raises(ValueError, match="reviewed scores"):
@@ -273,16 +312,15 @@ async def test_only_reviewed_candidate_can_be_frozen(preparation_setup, tmp_path
                 record = json.loads(files["calibration_review.json"])
                 record[0]["score"] = 0
                 (directory / "calibration_review.json").write_text(json.dumps(record))
-        assert store.get(owner).case_review.previous_request_ids == ("r1",)
-        assert (await review(START_REWARD_REVIEW, freeze, "freeze")).request
-        (directory / "reward.py").write_text(files["reward.py"] + "\n# revised")
-        with pytest.raises(ValueError, match="final scored cases"):
-            await review(START_REWARD_REVIEW, freeze, "changed")
+        assert store.get(owner).case_review.previous_request_ids == ("initial", "r1")
+        approved = store.get(owner).approved_reward
+        assert approved and approved.approval_result() == card.accepted_result
+        assert product.load_snapshot().pending_inputs == ()
     finally:
         await runtime.close()
 
 
-def test_visual_batch_rejects_text_only_or_changed_evidence():
+def test_review_evidence_accepts_task_specific_html_and_rejects_changed_content():
     from pyromind_runtime.application.reward_reviews import verify_case_html
     from pyromind_runtime.domain.user_input import InputHtmlArtifact
 
@@ -292,14 +330,13 @@ def test_visual_batch_rejects_text_only_or_changed_evidence():
             sha256=hashlib.sha256(html.encode()).hexdigest(),
         )
 
-    text = "<p>图见描述</p>"
-    with pytest.raises(ValueError, match="embedded input image"):
-        verify_case_html(text, artifact(text), "case", visual=True)
+    text = "<table><tr><td>输入文本</td><td>预测结果</td></tr></table>"
+    verify_case_html(text, artifact(text), "case")
     image = (
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lE"
         "QVR42mP8/x8AAwMCAO+jGQAAAABJRU5ErkJggg=="
     )
     html = f'<img src="data:image/png;base64,{image}">'
-    verify_case_html(html, artifact(html), "case", visual=True)
+    verify_case_html(html, artifact(html), "case")
     with pytest.raises(ValueError, match="changed"):
-        verify_case_html(html + " ", artifact(html), "case", visual=True)
+        verify_case_html(html + " ", artifact(html), "case")

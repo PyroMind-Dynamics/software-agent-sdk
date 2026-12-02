@@ -13,8 +13,8 @@ description: >-
 
 ## 训练产物
 
-训练完成后用 `operation="artifacts"` 读取实际任务的 output_path，发现所有
-checkpoint-n 与 eval_step_n.jsonl；不依赖 W&B。多个训练节点时用
+训练完成后用 `operation="artifacts"` 读取实际任务的 output_path，按 trainer_state.global_step 或 checkpoint-n 识别保存步数，关联
+eval_step_n.jsonl；不依赖 W&B。多个训练节点时用
 `training_node_id` 明确目标。返回文件指纹、样例、字段和模型完整性；不能将
 不同 step 的 eval 与 checkpoint 配对。路径未解析或文件不可访问时按缺口处理。
 

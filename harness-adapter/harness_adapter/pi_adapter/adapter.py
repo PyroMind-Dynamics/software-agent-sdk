@@ -20,7 +20,6 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 from uuid import uuid4
 
-import httpx
 from pydantic import SecretStr
 
 from harness_adapter.pi_adapter.actor_replay import RecordedActorReplayReader
@@ -115,7 +114,10 @@ from pyromind_runtime.domain.preparation import (
     PREPARATION_TOOLS,
 )
 from pyromind_runtime.domain.project_storage import StorageProxyConfig
-from pyromind_runtime.domain.reward_bundle import GET_PROJECT_REWARD
+from pyromind_runtime.domain.reward_bundle import (
+    GET_PROJECT_REWARD,
+    START_REWARD_REVIEW,
+)
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.domain.snapshot import (
     ConversationSnapshot,
@@ -137,7 +139,11 @@ from pyromind_runtime.ports.harness import (
     SessionHandle,
     SessionSpec,
 )
-from pyromind_runtime.ports.storage import WORKFLOW_ARTIFACT_MAX_BYTES
+from pyromind_runtime.ports.storage import (
+    WORKFLOW_ARTIFACT_MAX_BYTES,
+    EvaluationStorageMissingError,
+    EvaluationStorageUnavailableError,
+)
 from pyromind_runtime.ports.workflows import WorkflowCall, WorkflowEventSink
 
 
@@ -717,6 +723,9 @@ class PiAdapter:
                 if name in (session.config.get("tool_allowlist") or ())
             ]
         if self._preparation_review is not None and session.user_input_enabled:
+            enabled_reviews = set(session.config.get("tool_allowlist") or ())
+            if "review_reward_cases" in enabled_reviews:
+                enabled_reviews.discard(START_REWARD_REVIEW)
             specs += [
                 {
                     "name": name,
@@ -725,7 +734,7 @@ class PiAdapter:
                     "interactive": True,
                 }
                 for name, model in PREPARATION_REVIEW_TOOLS.items()
-                if name in (session.config.get("tool_allowlist") or ())
+                if name in enabled_reviews
             ]
         if self._preparation_call is not None:
             descriptions = {
@@ -1157,24 +1166,21 @@ class PiAdapter:
             workspace = self._sandbox.recorded_workspace(session_id, files)
             if workspace is None:
                 return None
+            reader = RecordedActorReplayReader(
+                workspace,
+                max_read_bytes=max_bytes if max_bytes is not None else 2 * 1024 * 1024,
+                timeout=timeout,
+            )
             try:
                 body = await asyncio.to_thread(
-                    workspace.transport.read_file,
+                    reader.read_mounted_file,
                     str(PurePosixPath(workspace.working_dir) / relative),
-                    max_bytes=max_bytes if max_bytes is not None else 2 * 1024 * 1024,
-                    timeout=timeout,
                 )
                 return body.decode("utf-8")
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code == 404:
-                    return None
-                raise ProductRuntimeError(
-                    "harness_operation_failed", "Actor workspace file is unavailable"
-                ) from exc
-            except httpx.RequestError as exc:
-                raise ProductRuntimeError(
-                    "harness_operation_failed", "Actor workspace is unreachable"
-                ) from exc
+            except EvaluationStorageMissingError:
+                return None
+            except EvaluationStorageUnavailableError as exc:
+                raise ProductRuntimeError("harness_operation_failed", str(exc)) from exc
         if not context.cookie and not context.authorization:
             return None
         base_url = (
@@ -1730,6 +1736,7 @@ class PiAdapter:
             or any(
                 q.review_fields
                 or q.evidence
+                or q.submit_if_all
                 or q.review_revision
                 or q.overall_score is not None
                 for q in request.questions

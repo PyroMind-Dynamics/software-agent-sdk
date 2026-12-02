@@ -998,7 +998,7 @@ async def test_successful_retry_delivers_checkpoint_and_local_scores_to_v1(
         await runtime.deliver_external_task_status(
             "c", task_id=task, status=status, auto_run=False
         )
-    checkpoint = "/models/retry/checkpoint-3"
+    checkpoint = "/models/retry/policy/export"
     runtime.versions.snapshots.path(checkpoint, context).mkdir(parents=True)
     nodes = [
         {
@@ -1022,6 +1022,9 @@ async def test_successful_retry_delivers_checkpoint_and_local_scores_to_v1(
         await runtime.record_training_artifacts(
             "c", "task-124", nodes, replace(context, profile_id="other")
         )
+    outside = {**nodes[0], "output_path": "/models/other"}
+    with pytest.raises(ValueError, match="training output"):
+        await runtime.record_training_artifacts("c", "task-124", [outside], context)
     for _ in range(2):
         assert (
             await runtime.record_training_artifacts("c", "task-124", nodes, context)

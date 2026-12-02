@@ -309,6 +309,7 @@ def consolidation_context(
         "validation_dataset": _approved_path(
             by_type["evaluator"],
             names=MODEL_EVALUATION_DATA_INPUTS,
+            evaluation_role="dataset",
         ),
     }
     fixed_train = _approved_path(
@@ -317,13 +318,9 @@ def consolidation_context(
         optional=True,
     )
     if fixed_train:
-        if not fixed_train.endswith(".jsonl"):
-            raise ValueError("The fixed train-time validation input must be JSONL.")
         data["training_validation"] = fixed_train
     elif approved_project and _confirmed_train_only(store, evidence, approved_project):
         data["train_uses_validation"] = False
-    if not str(data["validation_dataset"]).endswith(".jsonl"):
-        raise ValueError("The approved fixed evaluation input must be JSONL.")
     return ConsolidationContext.model_validate(
         {
             **data,
@@ -386,7 +383,11 @@ def _stages(project: ProjectInfo) -> dict[str, ProjectNode]:
 
 
 def _approved_path(
-    node: ProjectNode, *, names: set[str], optional: bool = False
+    node: ProjectNode,
+    *,
+    names: set[str],
+    optional: bool = False,
+    evaluation_role: str | None = None,
 ) -> str | None:
     resources = {
         resource["id"]: resource.get("uri")
@@ -399,7 +400,11 @@ def _approved_path(
         if isinstance(task, dict)
         for item in (task.get("inputs") or ())
         if isinstance(item, dict)
-        and item.get("name") in names
+        and (
+            item.get("evaluation_role") == evaluation_role
+            if evaluation_role and item.get("evaluation_role")
+            else item.get("name") in names
+        )
         and not item.get("task_id")
         and not item.get("output_name")
     ]
@@ -595,9 +600,13 @@ def _validate_workflow_render(
             f"Node {node.id} needs an inline frozen workflow with workflow.nodes "
             "and workflow.edges arrays."
         )
-    selection = "merged_model" if node.type == "train" else "evaluation_report"
-    if config.get("artifact_selection") != selection:
-        errors.append(f"Stage {node.id} must select {selection} in artifact_selection.")
+    selection = config.get("artifact_selection")
+    if node.type == "evaluator" and selection != "evaluation_report":
+        errors.append(
+            f"Stage {node.id} must select evaluation_report in artifact_selection."
+        )
+    if node.type == "train" and selection == "evaluation_report":
+        errors.append(f"Stage {node.id} must produce a model.")
 
     template = config.get("output_uri")
     output_uri = None
@@ -625,7 +634,7 @@ def _validate_workflow_render(
             errors.append(f"Stage {node.id} has an invalid artifact_uri template.")
 
     if output_uri is not None:
-        if selection == "evaluation_report" and not output_uri.endswith(".json"):
+        if node.type == "evaluator" and not output_uri.endswith(".json"):
             errors.append(
                 f"Stage {node.id} output_uri must be the evaluation JSON report."
             )

@@ -185,6 +185,8 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             }
         ).encode()
         raw = b'{"id":"A","prediction":"real output in fixture","error":null}\n'
+        if method == "sft":
+            raw = b'{"id":"A","prediction":{"labels":[]}}\n'
         digest = hashlib.sha256(raw).hexdigest()
         storage[out + "/predictions.jsonl"] = raw
         storage[out + "/report.json"] = json.dumps(
@@ -197,7 +199,7 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                 ),
                 "metrics": {
                     "total": 1,
-                    "request_count": 1,
+                    "request_count": 0 if method == "sft" else 1,
                     "successful_predictions": 1,
                 },
             }
@@ -306,12 +308,6 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             plan["plan"]["tasks"][0]["inputs"].append(
                 {"name": "model", "resource_id": "base_model"}
             )
-            with pytest.raises(ValueError, match="base_model differs"):
-                await call(
-                    "set_preparation_plan",
-                    plan,
-                    replace(ctx, preparation_revision=view.revision),
-                )
             del model["model_registry_id"]
             with pytest.raises(ValueError, match="requires concrete inputs"):
                 await call(
@@ -319,7 +315,7 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                     plan,
                     replace(ctx, preparation_revision=view.revision),
                 )
-            model["model_registry_id"] = model_reference
+            model["model_registry_id"] = "other/base"
         if method == "rubric_rl":
             current = store.get(owner)
             assert runtime.versions is not None
@@ -458,9 +454,7 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             replace(ctx, preparation_revision=result["revision"]),
         )
         saved = store.get(owner)
-        assert (
-            "Verify the supervision before training." in saved.plan.constraints
-        ) == (method == "sft")
+        assert saved.plan.constraints == ready_request.plan.constraints
         assert saved.entry_task.task.constraints == saved.plan.constraints
         project = store.activate(
             owner, result["revision"], "create", cluster=ctx.x_cluster

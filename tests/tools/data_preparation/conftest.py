@@ -83,7 +83,7 @@ def sdk_validation_selection() -> ValidationSelection:
             "validation": {"path": "/workspace/datasets/val.jsonl", "sha256": "b" * 64},
             "test": {"path": "/workspace/datasets/test.jsonl", "sha256": "c" * 64},
             "model": {
-                "path": "/workspace/models/checkpoint-100",
+                "path": "/workspace/models/actor/policy",
                 "kind": "lora",
                 "base_model": "/workspace/base",
             },
@@ -126,7 +126,7 @@ def sdk_held_out_options(
     return EvaluationOptions(
         operation="inference",
         input_path="/workspace/datasets/test.jsonl",
-        model_path="/workspace/models/checkpoint-100",
+        model_path="/workspace/models/actor/policy",
         selection_run_id=sdk_validation_selection.selection_run_id,
         dataset_config_path="dataset.json",
         evaluation_config_path="evaluation.json",

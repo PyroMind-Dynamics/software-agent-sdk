@@ -422,16 +422,20 @@ async def test_reward_review_freezes_the_approved_bytes_and_registers_once(
             assert await runtime.validate_training_reward(scope, workflow, context) == {
                 "reward_bundle": version.id
             }
+            weighted = convert_dsl_to_xyflow(dsl.replace("weight=1.0", "weight=0.5"))
+            assert await runtime.validate_training_reward(scope, weighted, context) == {
+                "reward_bundle": version.id
+            }
             wrong_weight = convert_dsl_to_xyflow(
-                dsl.replace("weight=1.0", "weight=0.5")
+                dsl.replace("weight=1.0", "weight=0.0")
             )
-            with pytest.raises(ValueError, match="weight 1"):
+            with pytest.raises(ValueError, match="positive weight"):
                 await runtime.submit_versioned_workflow(
                     scope, "bad-training", wrong_weight, None, context
                 )
             validation = await execute_validation_tool(
                 LocalWorkspace(working_dir=str(candidate)),
-                {"dsl": dsl.replace("weight=1.0", "weight=0.5")},
+                {"dsl": dsl.replace("weight=1.0", "weight=0.0")},
                 context,
                 project.reward_bundle,
             )

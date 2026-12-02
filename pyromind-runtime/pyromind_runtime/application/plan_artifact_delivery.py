@@ -473,9 +473,15 @@ def _read_report(
                 ).name
             return document
         if stage == "dataset":
-            if not document.get("files"):
+            if not (
+                document.get("files")
+                or document.get("summary")
+                or document.get("metrics")
+            ):
                 raise InvalidPlanDelivery("invalid_report", "files")
-        elif not document["metrics"]:
+        elif not document["metrics"] and (
+            document.get("issues") or not document.get("summary")
+        ):
             issues = document.get("issues")
             first = issues[0] if isinstance(issues, list) and issues else None
             field = first.get("field") if isinstance(first, dict) else None
@@ -612,8 +618,10 @@ def _report_document(
     if strict and "summary" in body and "summary" not in document:
         raise InvalidPlanDelivery("invalid_report", "summary")
     if stage == "dataset":
-        if strict and (
-            not isinstance(body.get("files"), list) or len(body["files"]) > 32
+        if (
+            strict
+            and "files" in body
+            and (not isinstance(body.get("files"), list) or len(body["files"]) > 32)
         ):
             raise InvalidPlanDelivery("invalid_report", "files")
         files = dataset_report_files(body, issues=issues, explicit_only=strict)

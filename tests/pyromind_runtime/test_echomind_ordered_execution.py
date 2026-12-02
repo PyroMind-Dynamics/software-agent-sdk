@@ -97,6 +97,10 @@ def test_independent_analysis_and_execution_use_declared_inputs(delivery, caplog
     definition = plan_request().plan.model_dump(mode="json")
     first, next_task = definition["tasks"]
     first["outputs"].append({"name": "report", "kind": "report"})
+    definition["resources"].append(
+        {"id": "base", "name": "Base model", "model_registry_id": "org/base"}
+    )
+    next_task["inputs"].append({"name": "initial_policy", "resource_id": "base"})
     analysis = {
         **next_task,
         "inputs": [dict(item) for item in next_task["inputs"]],
@@ -138,7 +142,10 @@ def test_independent_analysis_and_execution_use_declared_inputs(delivery, caplog
     }
     steps = list(independent_plan_steps(project, snapshot, [evidence_ready]))
     assert steps[0][0].id == "diagnosis"
-    assert steps[0][1] == {"dataset": "/workspace/prepared.jsonl"}
+    assert steps[0][1] == {
+        "dataset": "/workspace/prepared.jsonl",
+        "initial_policy": "org/base",
+    }
     assert eligible([evidence_ready, {**evidence_ready, "id": "baseline"}]) == [
         "diagnosis"
     ]
@@ -219,10 +226,21 @@ def test_approved_continuation_requires_proven_local_outputs():
         creation_command_id="create",
         plan=plan_request().plan,
     )
+    definition = project.plan.model_dump(mode="json")
+    definition["resources"].append(
+        {"id": "base", "name": "Base model", "model_registry_id": "org/base"}
+    )
+    definition["tasks"][1]["inputs"].append(
+        {"name": "initial_policy", "resource_id": "base"}
+    )
+    project = ProjectView.model_validate({**project.model_dump(), "plan": definition})
     done = local_completion()
     ready = next_approved_task(project, [done], "data")
     assert ready is not None and ready[0].id == "baseline"
-    assert ready[1] == {"dataset": "/workspace/prepared.jsonl"}
+    assert ready[1] == {
+        "dataset": "/workspace/prepared.jsonl",
+        "initial_policy": "org/base",
+    }
     assert (
         next_approved_task(
             project, [{**done, "verified_outputs": {"other": "x"}}], "data"
