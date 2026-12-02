@@ -124,11 +124,15 @@ debug-workflow。不要为搬运或组装 Pipeline 的 Storage 输入另起独�
    必须用 `sft_export_script_path` 接入导出（processed.jsonl、输出目录、可选固定训练中验证集）。
    按已确认的业务口径传 `batch_label_source`。原始采集由 Dataset 标注选 `dataset`，
    封批数据已经包含可训练标签选 `collection`。口径待定时先确认。
-   接入 `sft_export_script_path` 前，在沙箱用小样产物执行
-   `python3 <导出脚本> <小样目录>/processed.jsonl <小样目录> [固定验证集]`。
+   沙箱小样使用 `pyromind_common.platform.preparation.run_pipeline_locally`，传同一组
+   `PipelineOptions` 和独立小样路径，一次执行准备、处理、导出和验证。参数与调用示例见
+   [SDK 提交与回调](../workflow-execution/references/sdk-execution.md)。成功后复用同一组业务脚本，
+   由 `prepare_pipeline` 将原始全量路径绑定到正式工作流。
    平台的输入文件与输出目录也共用同一个目录，其中已有 DataFlow 的产物。导出只写自己的
    训练、验证和审计文件，保留上游文件。Studio 提交前按 Project Train 的实际字段和划分复核小样导出，
    核对 Train 使用的训练与验证 JSONL。
+   小样的字段、图片和样本划分由该入口核对。`probe_sft_train_reader.py` 是编译服务的专用检查，
+   研发沙箱不单独执行它，也不为此探测或安装 `datasets`。
    提交时使用通过这次小样的同一脚本。指定 `fixed_validation_path` 时原样保留该固定集。
    收到终态回调后，核对原始输入、实际输出和划分，按当前 Project 任务及尝试登记配方和实际用到的脚本。
    已有分步研发任务沿用已登记证据完成。若后续 Train 修复改变了输入文件、读取字段或划分，

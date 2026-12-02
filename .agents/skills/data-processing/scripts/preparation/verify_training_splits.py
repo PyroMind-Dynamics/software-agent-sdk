@@ -234,15 +234,17 @@ def read_message_row(
                 raise ValueError("Unsupported SFT content block")
     if not {"user", "assistant"} <= roles:
         raise ValueError("Missing user prompt or assistant supervision")
-    images = row.get("images", [])
-    if (
-        not isinstance(images, list)
-        or len(images) != len(expected_images) + placeholders
-    ):
-        raise ValueError("Message image placeholders do not match top-level images")
-    paths = [media_path(item, base, mount) for item in images]
-    if expected_images and expected_images != paths:
-        raise ValueError("Message images do not match training media order")
+    paths = expected_images
+    if "images" in row or placeholders:
+        images = row.get("images")
+        if (
+            not isinstance(images, list)
+            or len(images) != len(expected_images) + placeholders
+        ):
+            raise ValueError("Message image placeholders do not match top-level images")
+        paths = [media_path(item, base, mount) for item in images]
+        if expected_images and expected_images != paths:
+            raise ValueError("Message images do not match training media order")
     if paths:
         return {"media:" + digest(sorted(image_sha(path) for path in paths))}
     keys = strings(row, ("id", "source_id", "sample_id", "task_id"))
@@ -255,6 +257,8 @@ def verify(
     fixed_validation: Path | None,
     mount: Path | None = None,
     image_sha: Callable[[Path], str] = decoded_image_sha,
+    *,
+    decode_fixed_media: bool = True,
 ) -> dict:
     source = source.resolve(strict=True)
     output = output.resolve(strict=True)
@@ -267,12 +271,15 @@ def verify(
     for split in assigned:
         path = output / f"{split}_messages.jsonl"
         fingerprints[split] = file_sha(path)
+        split_image_sha = image_sha
         if split == "val" and fixed_validation:
             if fingerprints[split] != file_sha(fixed_validation):
                 raise ValueError("Fixed train-time validation has changed")
+            if not decode_fixed_media:
+                split_image_sha = file_sha
         for number, row in enumerate(rows(path), 1):
             try:
-                aliases = read_message_row(row, path.parent, mount, image_sha)
+                aliases = read_message_row(row, path.parent, mount, split_image_sha)
                 matches = {expected[a] for a in aliases if expected.get(a)}
                 if split == "val" and fixed_validation:
                     if matches:
@@ -477,6 +484,7 @@ def main() -> None:
         args.fixed_validation,
         args.mount_root,
         deferred.collect if deferred else decoded_image_sha,
+        decode_fixed_media=not args.defer_image_decode,
     )
     if args.read_only:
         receipt["approved_source_member"] = approved_members(

@@ -61,6 +61,7 @@ SDK Main 的校验 Tool 在成功后保存实际图，模型可见的 content �
 |---|---|
 | `prepare_cleaning(options, files=..., staging=..., runtime_dir=..., run_id=...)` | 冻结清洗脚本、运行时和输入约定；不提交或登记任务 |
 | `prepare_pipeline(options, files=..., staging=..., runtime_dir=..., run_id=...)` | 支持 none/text/vision，冻结输入和执行修订；严格续跑复用冻结资产，兼容续跑要求 reuse_assessment；保留 Dataset Recipe |
+| `run_pipeline_locally(options, files=..., staging=..., runtime_dir=..., run_id=..., train_uses_validation=..., train_fields=...)` | 沙箱一次运行完整 Dataset 小样，返回产物路径和可移植图；复用已就绪的 CPU 环境，无需 Studio 或 `datasets` |
 | `prepare_edp_render(options, files=..., staging=..., runtime_dir=..., run_id=..., source_schema=...)` | 冻结模板，保留列引用预检；不执行分片任务 |
 | `prepare_edp_aggregate(options, staging=..., runtime_dir=..., run_id=...)` | 冻结聚合脚本；调用方先确认各分片终态 |
 | `pyromind_common.platform.environment.prepare_edp_shard(options, manifest=..., staging=..., runtime_dir=..., run_id=..., platform_env=..., cluster=...)` | 冻结分片 runner/profile/runtime/wheels，返回工作流及 manifest、run ID、输出目录；不创建任务 |
@@ -110,6 +111,10 @@ EchoMind 研发可在沙箱分步探索。新 Project Dataset 研发主任务提
 传计划确认的原始目录或文件。原始输入与 Pipeline 所需格式不同时，必须传 `--prepare-script`。
 用 `--sft-export` 接入已用小样核对 Train 字段和划分的导出脚本。Train 绑定固定训练验证集时传
 `--fixed-validation`。按计划确认的标签来源传 `--batch-label-source`。
+传 `--sample-source` 时，下方入口先在沙箱执行完整小样，再使用相同业务脚本准备全量图。
+小样最多 5 条；批内训练/验证切分至少两条。固定验证集原样复用，不参与本批预标注。
+`--train-fields` 使用已确认的 Train 字段映射，例如消息读取器传 `{"messages_field":"messages"}`。
+只训练、无训练中验证集时传 `--train-only`。
 通用 DataFlow 任务可直接调用 `prepare_pipeline`，其导出参数仍为可选。
 
 下面是图片预标注加 SFT 导出的研发主任务示例。保存为 `public_data/data-preparation/prepare_pipeline.py`。
@@ -126,6 +131,7 @@ from pyromind_common.platform.preparation import (
     LocalFiles,
     StagingDirectory,
     prepare_pipeline,
+    run_pipeline_locally,
 )
 from pyromind_common.platform.scene_options import PipelineOptions
 
@@ -137,26 +143,45 @@ parser.add_argument("--sft-export", required=True)
 parser.add_argument("--prepare-script")
 parser.add_argument("--fixed-validation")
 parser.add_argument("--batch-label-source", choices=["dataset", "collection"], required=True)
+parser.add_argument("--sample-source")
+parser.add_argument("--train-fields", type=json.loads)
+parser.add_argument("--train-only", action="store_true")
 args = parser.parse_args()
 
 workspace = Path.cwd()
+files = LocalFiles(workspace)
+runtime_dir = workspace / ".agents/skills/data-processing/scripts/preparation"
+options = PipelineOptions(
+    script_path=args.pipeline,
+    input_path=args.source,
+    prepare_script_path=args.prepare_script,
+    sft_export_script_path=args.sft_export,
+    fixed_validation_path=args.fixed_validation,
+    batch_label_source=args.batch_label_source,
+    model_profile="vision",
+    output_schema="structured",
+    mode="full",
+)
+if args.sample_source:
+    sample_id = uuid4()
+    result = run_pipeline_locally(
+        options.model_copy(update={"input_path": args.sample_source}),
+        files=files,
+        staging=StagingDirectory.mounted(args.staging_parent / str(sample_id)),
+        runtime_dir=runtime_dir,
+        run_id=sample_id,
+        train_uses_validation=not args.train_only,
+        train_fields=args.train_fields,
+    )
+    print(json.dumps({"sample_output_dir": result["output_dir"]}))
+
 run_id = uuid4()
 staging = StagingDirectory.mounted(args.staging_parent / str(run_id))
 graph = prepare_pipeline(
-    PipelineOptions(
-        script_path=args.pipeline,
-        input_path=args.source,
-        prepare_script_path=args.prepare_script,
-        sft_export_script_path=args.sft_export,
-        fixed_validation_path=args.fixed_validation,
-        batch_label_source=args.batch_label_source,
-        model_profile="vision",
-        output_schema="structured",
-        mode="full",
-    ),
-    files=LocalFiles(workspace),
+    options,
+    files=files,
     staging=staging,
-    runtime_dir=workspace / ".agents/skills/data-processing/scripts/preparation",
+    runtime_dir=runtime_dir,
     run_id=run_id,
 )
 dsl_path = Path("public_data/data-preparation") / f"pipeline-{run_id}.py"

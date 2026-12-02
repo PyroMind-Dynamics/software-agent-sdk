@@ -105,8 +105,10 @@ Label Studio 与训练格式转换在后续按需进行。
 ## EchoMind Dataset 节点的三图输入
 
 已核实为「每个样本目录一组图」，且 `defect.jpg`、`diff.jpg`、`gt.jpg` 分别代表待检实拍图、
-差分图、同位置参考图时，可使用下列确定性转换。先在图片根目录上层生成清单，再把清单提交给
-已有的 PCB 预打标 Pipeline。应保存经确认的业务规则和训练提示词，供同一版本的执行图复用。
+差分图、同位置参考图时，可使用下列确定性转换。沙箱探索时可先生成清单再验证 PCB
+预打标 Pipeline。EchoMind 提交 Studio 时，以原始三图目录为输入，用配方的
+`prepare_script_path` 调用该转换，再接处理与导出脚本。应保存经确认的业务规则和训练提示词，
+供同一版本的执行图复用。
 
 ```sh
 python3 .agents/skills/data-processing/scripts/preparation/pcb_dataset_inputs.py manifest \

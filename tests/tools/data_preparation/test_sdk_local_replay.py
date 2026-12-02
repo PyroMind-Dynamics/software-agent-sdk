@@ -10,6 +10,7 @@ from pyromind_sdk.client.studio import StudioClient
 from pyromind_common.platform.preparation import (
     LocalFiles,
     StagingDirectory,
+    run_pipeline_locally,
     verify_pipeline_locally,
 )
 from pyromind_common.platform.recipe import read_prepared_dataset_recipe
@@ -17,13 +18,15 @@ from pyromind_common.platform.scene_options import PipelineOptions
 
 
 @pytest.mark.parametrize(
-    ("sample_count", "uses_validation", "field", "error"),
+    ("sample_count", "uses_validation", "field", "original_task", "error"),
     [
-        (2, True, "messages", None),
-        (1, False, "messages", None),
-        (1, True, "messages", "at least 2 rows"),
-        (6, True, "messages", "1-5 manifest rows"),
-        (2, True, "training_messages", "cannot read training_messages"),
+        (2, True, "messages", "1547", None),
+        (1, False, "messages", "1547", None),
+        (1, True, "messages", "1547", "at least 2 rows"),
+        (6, True, "messages", "1547", "1-5 manifest rows"),
+        (2, True, "training_messages", "1547", "cannot read training_messages"),
+        (2, True, "messages", None, None),
+        (6, True, "messages", None, "1-5 manifest rows"),
     ],
 )
 def test_local_replay_executes_frozen_recipe_and_only_marks_success(
@@ -35,6 +38,7 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
     sample_count,
     uses_validation,
     field,
+    original_task,
     error,
 ):
     mount = tmp_path.resolve()
@@ -108,11 +112,12 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
         input_path="/workspace/input.jsonl",
         model_profile="text",
         batch_label_source="dataset",
-        replay_of_task_id="1547",
+        replay_of_task_id=original_task,
     )
 
-    def verify():
-        return verify_pipeline_locally(
+    def execute(replay: bool = bool(original_task)):
+        run = verify_pipeline_locally if replay else run_pipeline_locally
+        return run(
             options,
             files=LocalFiles(root),
             staging=staging,
@@ -123,25 +128,43 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
         )
 
     marker = staging.local / "local-replay.json"
+    if original_task is None:
+        with pytest.raises(ValueError, match="requires an original task"):
+            execute(replay=True)
+        assert not staging.local.exists()
     if error:
         with pytest.raises(ValueError, match=error):
-            verify()
+            execute()
         assert not marker.exists()
         if error.endswith("rows"):
             assert not (staging.local / "processed.jsonl").exists()
         return
-    assert Path(verify()) == marker
-    persisted = marker.read_text()
+    outcome = execute()
+    if original_task is None:
+        assert isinstance(outcome, dict)
+        assert not marker.exists()
+        assert Path(outcome["output_dir"]) == staging.local
+        assert Path(outcome["train_path"]).is_file()
+        assert outcome["validation_path"] and Path(outcome["validation_path"]).is_file()
+        persisted = json.dumps(outcome)
+    else:
+        assert isinstance(outcome, str) and Path(outcome) == marker
+        persisted = marker.read_text()
     assert sdk_model_profiles["text"]["DF_API_KEY"] not in persisted
     result = json.loads(persisted)
-    assert result["schema_version"] == 1
-    assert result["run_id"] == str(sdk_run_id)
     config = result["workflow"]["nodes"][0]["data"]["config"]
-    assert config["param"] == "DF_API_KEY"
+    if original_task:
+        assert result["schema_version"] == 1
+        assert result["run_id"] == str(sdk_run_id)
+        assert config["param"] == "DF_API_KEY"
+    else:
+        assert config["param"].startswith("{{pyromind.dataset-key:")
+        assert "Replay requires 1-5 manifest rows" not in config["command"]
     assert "/target-workspace" in config["command"]
     recipe = read_prepared_dataset_recipe(config["command"])
     assert recipe is not None and result["recipe"] == recipe.model_dump(mode="json")
+    assert recipe.replay_of_task_id == original_task
     proof = json.loads((staging.local / "verification.json").read_text())
     assert proof["train_rows"] == 1 and proof["val_rows"] == sample_count - 1
     with pytest.raises(FileExistsError):
-        verify()
+        execute()

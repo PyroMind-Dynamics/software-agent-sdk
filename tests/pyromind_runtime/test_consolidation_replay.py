@@ -99,6 +99,46 @@ def test_image_contract_decodes_media_and_links_to_approved_source(tmp_path: Pat
     assert "symlinks" in _run(source, output, *options).stderr
 
 
+def test_inline_message_images_keep_source_traceability_and_media_order(tmp_path: Path):
+    source = tmp_path / "batch"
+    sample = source / "sample"
+    sample.mkdir(parents=True)
+    output = tmp_path / "run"
+    output.mkdir()
+    images = [sample / "first.png", sample / "second.png"]
+    for path, color in zip(images, ("red", "blue"), strict=True):
+        Image.new("RGB", (2, 2), color).save(path)
+    row = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    *({"type": "image_url", "value": str(path)} for path in images),
+                    {"type": "text", "value": "describe"},
+                ],
+            },
+            {"role": "assistant", "content": "yes"},
+        ]
+    }
+    train_path = output / "train_messages.jsonl"
+    val_path = output / "val_messages.jsonl"
+    _jsonl(train_path, [row])
+    _jsonl(val_path, [])
+    result = _run(source, output, "--read-only", "--approved-source", str(source))
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["train_rows"] == 1
+
+    _jsonl(train_path, [{**row, "images": [str(path) for path in reversed(images)]}])
+    assert "training media order" in _run(source, output).stderr
+
+    _jsonl(train_path, [row])
+    _jsonl(val_path, [row])
+    fixed_validation = tmp_path / "fixed.jsonl"
+    fixed_validation.write_bytes(val_path.read_bytes())
+    result = _run(source, output, "--fixed-validation", str(fixed_validation))
+    assert "Fixed validation overlaps with this batch" in result.stderr
+
+
 def test_read_only_replay_decodes_bounded_media_without_remote_pillow(
     tmp_path: Path, train_reader_probe
 ):
@@ -156,6 +196,69 @@ def test_read_only_replay_decodes_bounded_media_without_remote_pillow(
         command[:-2] + ["8", "4096"], capture_output=True, text=True
     )
     assert limited.returncode != 0 and "file limit" in limited.stderr
+
+
+def test_read_only_fixed_validation_does_not_use_batch_media_budget(tmp_path: Path):
+    source = tmp_path / "batch"
+    source.mkdir()
+    output = tmp_path / "run"
+    output.mkdir()
+    holdout = tmp_path / "holdout"
+    holdout.mkdir()
+    image = source / "sample.png"
+    Image.new("RGB", (2, 2), "red").save(image)
+    _jsonl(output / "train_messages.jsonl", [_message("sample", [image])])
+    fixed_rows = []
+    for index in range(65):
+        fixed_image = holdout / f"sample-{index}.png"
+        Image.new("RGB", (2, 2), (index, 1, 2)).save(fixed_image)
+        fixed_rows.append(_message(f"fixed {index}", [fixed_image]))
+    fixed_path = holdout / "fixed.jsonl"
+    val_path = output / "val_messages.jsonl"
+    _jsonl(fixed_path, fixed_rows)
+    val_path.write_bytes(fixed_path.read_bytes())
+    options = (
+        "--mount-root",
+        str(tmp_path),
+        "--read-only",
+        "--approved-source",
+        str(source),
+        "--fixed-validation",
+        str(fixed_path),
+    )
+    local = _run(source, output, *options)
+    assert local.returncode == 0, local.stderr
+    command = [
+        sys.executable,
+        "-I",
+        "-S",
+        str(_VERIFIER),
+        "--source-batch",
+        str(source),
+        "--output-dir",
+        str(output),
+        *options,
+        "--defer-image-decode",
+        "1",
+        "2048",
+        "4096",
+    ]
+    remote = subprocess.run(command, capture_output=True, text=True, check=True)
+    proof = json.loads(remote.stdout)
+    assert set(proof.pop("deferred_media")) == {
+        hashlib.sha256(image.read_bytes()).hexdigest()
+    }
+    assert proof == json.loads(local.stdout)
+    assert proof["val_rows"] == 65
+
+    val_path.write_bytes(val_path.read_bytes() + b"\n")
+    changed = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert "Fixed train-time validation has changed" in changed.stderr
+
+    _jsonl(fixed_path, [*fixed_rows, _message("overlap", [image])])
+    val_path.write_bytes(fixed_path.read_bytes())
+    overlap = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert "Fixed validation overlaps with this batch" in overlap.stderr
 
 
 @pytest.mark.parametrize(

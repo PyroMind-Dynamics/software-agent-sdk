@@ -11,7 +11,7 @@ import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, Self
+from typing import Any, Literal, Self, TypedDict
 from uuid import UUID
 
 from pydantic import BaseModel
@@ -510,7 +510,15 @@ def _verify_local_train_splits(
                     raise ValueError(f"{path.name} line {number} cannot read {name}")
 
 
-def verify_pipeline_locally(
+class LocalDatasetRun(TypedDict):
+    output_dir: str
+    train_path: str
+    validation_path: str | None
+    recipe: dict[str, Any]
+    workflow: dict[str, Any]
+
+
+def run_pipeline_locally(
     options: PipelineOptions,
     *,
     files: LocalFiles,
@@ -519,16 +527,10 @@ def verify_pipeline_locally(
     run_id: UUID,
     train_uses_validation: bool = True,
     train_fields: Mapping[str, str] | None = None,
-) -> str:
-    """Run one bounded Dataset recipe in the current mounted conversation sandbox."""
-    if (
-        options.mode != "full"
-        or not options.replay_of_task_id
-        or not options.sft_export_script_path
-    ):
-        raise ValueError(
-            "Local Dataset verification requires an original task and exporter"
-        )
+) -> LocalDatasetRun:
+    """Execute a bounded, frozen Dataset sample in the mounted sandbox."""
+    if options.mode != "full" or not options.sft_export_script_path:
+        raise ValueError("Local Dataset execution requires full mode and an exporter")
     if options.fixed_validation_path and not train_uses_validation:
         raise ValueError(
             "A Train run without validation must export the batch for training"
@@ -539,7 +541,7 @@ def verify_pipeline_locally(
         or staging.local.resolve() != staging.local
         or not staging.local.is_relative_to(files.root.resolve(strict=True))
     ):
-        raise ValueError("Local Dataset replay requires a fresh mounted run directory")
+        raise ValueError("Local Dataset execution needs a fresh mounted run directory")
     staging.local.mkdir(parents=True)
     graph = prepare_pipeline(
         options, files=files, staging=staging, runtime_dir=runtime_dir, run_id=run_id
@@ -612,21 +614,61 @@ def verify_pipeline_locally(
             if diagnostic in execution.stderr:
                 raise ValueError(diagnostic)
         raise ValueError(
-            f"Local Dataset replay failed with exit {execution.returncode}. "
+            f"Local Dataset execution failed with exit {execution.returncode}. "
             f"Check the artifacts and logs under {staging.local}."
         )
     _verify_local_train_splits(
         staging.local, uses_validation=train_uses_validation, fields=train_fields or {}
     )
-    if recipe.uses_labeling_gateway:
-        config["param"] = "DF_API_KEY"
+    return {
+        "output_dir": str(staging.local),
+        "train_path": str(staging.local / "train_messages.jsonl"),
+        "validation_path": (
+            str(staging.local / "val_messages.jsonl") if train_uses_validation else None
+        ),
+        "recipe": recipe.model_dump(mode="json"),
+        "workflow": graph,
+    }
+
+
+def verify_pipeline_locally(
+    options: PipelineOptions,
+    *,
+    files: LocalFiles,
+    staging: StagingDirectory,
+    runtime_dir: Path,
+    run_id: UUID,
+    train_uses_validation: bool = True,
+    train_fields: Mapping[str, str] | None = None,
+) -> str:
+    """Execute a Dataset replay and publish its proof for consolidation."""
+    if (
+        options.mode != "full"
+        or not options.replay_of_task_id
+        or not options.sft_export_script_path
+    ):
+        raise ValueError(
+            "Local Dataset verification requires an original task and exporter"
+        )
+    result = run_pipeline_locally(
+        options,
+        files=files,
+        staging=staging,
+        runtime_dir=runtime_dir,
+        run_id=run_id,
+        train_uses_validation=train_uses_validation,
+        train_fields=train_fields,
+    )
+    recipe, graph = result["recipe"], result["workflow"]
+    if recipe["uses_labeling_gateway"]:
+        graph["nodes"][0]["data"]["config"]["param"] = "DF_API_KEY"
     temporary = staging.write(
         ".local-replay.json.tmp",
         json.dumps(
             {
                 "schema_version": 1,
                 "run_id": str(run_id),
-                "recipe": recipe.model_dump(mode="json"),
+                "recipe": recipe,
                 "workflow": graph,
             },
             ensure_ascii=False,

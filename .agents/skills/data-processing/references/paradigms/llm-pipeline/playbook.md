@@ -29,6 +29,8 @@ SDK Main 不再注入 `df_submit_pipeline`。含 runtime 环境声明的图不�
 - 平台全量输入必须已经存在于 Storage：`input_path` 不接受工作区路径。
   工作区写好的 Manifest 直接写到图片所在的 Storage 目录 `/workspace/<dir>/`
   （见[平台全量输入](#平台全量输入)）。
+  EchoMind 完整 Dataset 配方使用计划的原始输入作为 `input_path`，由配方内的
+  `prepare_script_path` 在运行目录生成 Manifest。
 - Sample 结果不符合预期时自行修正并重跑，迭代过程不向用户展示；只展示符合预期的结果。
 - 新链路直接生成规范 JSONL，不以 Parquet 作为正式产物。
 - 新链路优先复用 DataFlow Storage 和 Operator 编排；生成、打分、过滤、去重等已有
@@ -62,6 +64,9 @@ SDK Main 不再注入 `df_submit_pipeline`。含 runtime 环境声明的图不�
 `/workspace/<图片所在的 Storage 目录>/<name>`，并把同一路径直接作为
 `input_path`。源数据本来就在 Storage
 时，只需要落一个 Manifest 小文件；不要为此创建 sandbox。
+EchoMind 完整 Dataset 配方在同一个执行命令内生成 Manifest，正式 `input_path`
+保持计划确认的原始目录或文件。沙箱小样使用 SDK 的 `run_pipeline_locally` 执行同一组
+准备、处理和导出脚本，参数见 [SDK 提交与回调](../../../../workflow-execution/references/sdk-execution.md)。
 
 ## 执行流程
 

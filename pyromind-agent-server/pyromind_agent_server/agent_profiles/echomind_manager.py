@@ -50,8 +50,13 @@ or a missing or conflicting callback flagged by the Runtime. Check once and
 report the result. Do not use sleep, repeated status queries or repeated reads
 of unfinished outputs to wait for the task."""
 
-_DATASET_RESEARCH_EVIDENCE = """Explore and verify input preparation, processing
-and export in separate steps in the conversation sandbox as needed. For each
+_DATASET_RESEARCH_EVIDENCE = """Explore business logic in the conversation sandbox
+as needed. Verify the assembled Dataset recipe with run_pipeline_locally from
+pyromind_common.platform.preparation. It runs input preparation, processing,
+export and verification in one call using the existing sandbox environment.
+Use its public arguments documented in workflow-execution/references/sdk-execution.md.
+The sandbox sample needs no datasets installation or separate Train reader probe.
+For each
 new Project Dataset research task, submit one Studio workflow that starts with
 the approved source and ends with verified SFT exports. Use prepare_pipeline
 with that source as input_path. If the pipeline needs a different input format,

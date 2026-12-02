@@ -77,7 +77,10 @@ def dataset_gateway_exports(public_profile: Mapping[str, str]) -> list[str]:
 
 
 def _development_command(
-    receipt: RecipeReceipt, *, require_batch_split: bool = False
+    receipt: RecipeReceipt,
+    *,
+    local_sample: bool = False,
+    require_batch_split: bool = False,
 ) -> str:
     fields = []
     for _, field, spec, conversion in Formatter().parse(receipt.command_template):
@@ -92,7 +95,7 @@ def _development_command(
         source_batch=shlex.quote(receipt.source_path),
         output_uri=shlex.quote(receipt.output_directory),
     )
-    if receipt.replay_of_task_id:
+    if local_sample or receipt.replay_of_task_id:
         # A development replay checks up to five rows before DataFlow calls the model.
         before, pipeline_start, rest = command.partition("\n(\n")
         if not pipeline_start:
@@ -247,7 +250,11 @@ def compose_recipe(
         uses_labeling_gateway=gateway,
         replay_of_task_id=replay_of_task_id,
     )
-    development = _development_command(receipt, require_batch_split=require_batch_split)
+    development = _development_command(
+        receipt,
+        local_sample=local_python is not None,
+        require_batch_split=require_batch_split,
+    )
     if prepared_gateway is not None:
         return receipt, _RECIPE_COMMENT + receipt.model_dump_json() + "\n" + development
     if key:
