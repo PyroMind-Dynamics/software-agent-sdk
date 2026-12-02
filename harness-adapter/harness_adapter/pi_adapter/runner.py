@@ -364,6 +364,7 @@ def _runner_environment() -> dict[str, str]:
         "PI_LANGFUSE_DEBUG",
         "PYROMIND_OBSERVABILITY_API_BASE",
         "PYROMIND_OBSERVABILITY_RUN_KIND",
+        "PYROMIND_OBSERVABILITY_USER_NAME",
         "PYROMIND_PI_MODEL_IDLE_TIMEOUT_MS",
         "PYROMIND_PI_MAX_OUTPUT_TOKENS",
     )

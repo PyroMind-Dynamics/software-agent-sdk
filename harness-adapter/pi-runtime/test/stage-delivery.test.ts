@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import type { ServerResponse } from "node:http";
+import { spawn } from "node:child_process";
+import { createServer, type ServerResponse } from "node:http";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
 import test from "node:test";
 import { deliverStage } from "../src/stage-delivery.js";
 import { fixture, frame, text } from "./fixtures/no-spin.js";
@@ -76,4 +79,119 @@ test("stage child stops before another tool when the host supersedes delivery", 
   );
   assert.deepEqual(calls, ["read_evidence"]);
   assert.equal(requests.length, 1);
+});
+
+test("stage runners share one report and keep retries inside their phase", async t => {
+  const batches: string[] = [];
+  const collector = createServer(async (request, response) => {
+    assert.equal(request.url, "/api/public/otel/v1/traces");
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    batches.push(body);
+    response.writeHead(200, { "content-type": "application/json" }).end("{}");
+  });
+  await new Promise<void>(resolve => collector.listen(0, "127.0.0.1", resolve));
+  t.after(() => { collector.closeAllConnections(); collector.close(); });
+  const address = collector.address() as { port: number };
+  const modelSecret = "CREDENTIAL_stage_report_test";
+  const { config, root } = await fixture(t, (body, response) => {
+    if (!body.tools?.length) return text(response, '{"summary":"Ready","findings":[]}');
+    const priorTools = body.messages.filter((message: { role: string }) => message.role === "tool").length;
+    const call = priorTools === 0
+      ? { name: "read_evidence", arguments: '{"path":"/workspace/metrics.json","offset":24}' }
+      : { name: "submit_report", arguments: '{"report":{"schema_version":1,"summary":"Verified metrics"},"outputs":{}}' };
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    frame(response, { role: "assistant", tool_calls: [{ index: 0, id: `delivery-${priorTools}`, type: "function",
+      function: call }] });
+    frame(response, {}, "tool_calls");
+    response.end("data: [DONE]\n\n");
+  });
+  async function runStage(mode: "stage_delivery" | "stage_analysis") {
+    const runner = spawn(process.execPath, ["dist/index.js"], { env: { ...process.env,
+      LANGFUSE_PUBLIC_KEY: "pk-lf-stage-test", LANGFUSE_SECRET_KEY: "sk-lf-stage-test",
+      LANGFUSE_BASE_URL: `http://127.0.0.1:${address.port}`, LANGFUSE_TRACING_ENABLED: "true",
+    } });
+    t.after(() => runner.kill());
+    const lines = createInterface({ input: runner.stdout });
+    let submissions = 0;
+    runner.stdin.write(JSON.stringify({ protocolVersion: 2, type: "request", method: "start", requestId: "stage",
+      params: { mode, role: "dataset_analysis", conversation_id: "stage-observation-test", model: { ...config.model, api_key: modelSecret },
+        stage_observation_directory: join(root, "stage-observations"),
+        evidence: { project_id: "stage-project", plan_sequence: 1, stage_id: "data", job_id: "stage-job",
+          text: `bound stage evidence ${modelSecret}`, authorization: "separate-test-authorization" } },
+    }) + "\n");
+    for await (const line of lines) {
+      const frame = JSON.parse(line);
+      if (frame.type === "request") {
+        assert.ok(["read_evidence", "submit_report"].includes(frame.method));
+        const result = frame.method === "read_evidence"
+          ? { text: `verified source rows ${modelSecret}`, next_offset: null }
+          : ++submissions === 1
+            ? { error: "invalid_report", field: "files" }
+            : { accepted: true };
+        runner.stdin.write(JSON.stringify({ protocolVersion: 2, type: "response", requestId: frame.requestId,
+          result,
+        }) + "\n");
+      } else {
+        assert.equal(frame.error, undefined);
+        assert.deepEqual(frame.result, mode === "stage_delivery" ? { accepted: true } : { summary: "Ready", findings: [] });
+        break;
+      }
+    }
+    runner.stdin.end();
+  }
+  await Promise.all([runStage("stage_delivery"), runStage("stage_analysis"), runStage("stage_delivery")]);
+  const spans = batches.flatMap(body => JSON.parse(body).resourceSpans.flatMap((resource: any) =>
+    resource.scopeSpans.flatMap((scope: any) => scope.spans)));
+  const reportRoots = spans.filter(span => !span.parentSpanId);
+  assert.deepEqual(reportRoots.map(span => span.name), ["Stage Report"]);
+  const [report] = reportRoots;
+  const io = (span: any, key: "input" | "output") => {
+    const attr = span.attributes.find((entry: any) => entry.key === `langfuse.observation.${key}`);
+    assert.ok(attr?.value?.stringValue, `${span.name} ${key}`);
+    return JSON.parse(attr.value.stringValue);
+  };
+  assert.deepEqual(io(report, "output"), { phase_observation_types: ["Analysis", "Delivery"] });
+  const phases = spans.filter(span => span.parentSpanId === report.spanId);
+  assert.deepEqual(phases.map(span => span.name).sort(), ["Analysis", "Delivery"]);
+  for (const phase of phases) {
+    assert.equal(io(phase, "input").role, "dataset_analysis");
+    assert.equal(io(phase, "output").attempt_observation, `${phase.name} attempt`);
+    const attempts = spans.filter(span => span.parentSpanId === phase.spanId);
+    assert.equal(attempts.length, phase.name === "Delivery" ? 2 : 1);
+    for (const attempt of attempts) {
+      assert.equal(attempt.name, `${phase.name} attempt`);
+      const children = spans.filter(span => span.parentSpanId === attempt.spanId);
+      const generations = children.filter(span => span.name === "LLM Call");
+      const tools = children.filter(span => span.name.startsWith("Tool: "));
+      assert.equal(generations.length, phase.name === "Delivery" ? 3 : 1);
+      assert.equal(tools.length, phase.name === "Delivery" ? 3 : 0);
+      for (const generation of generations) assert.ok(io(generation, "input").messages.length);
+      assert.equal(io(attempt, "input").evidence.project_id, "stage-project");
+      if (phase.name === "Delivery") {
+        const read = tools.find(span => span.name === "Tool: read_evidence");
+        assert.equal(io(read, "input").offset, 24);
+        assert.match(io(read, "output").text, /verified source rows/);
+        const submissions = tools.filter(span => span.name === "Tool: submit_report");
+        assert.ok(submissions.every(span => io(span, "input").report.summary === "Verified metrics"));
+        assert.ok(submissions.some(span => io(span, "output").field === "files"));
+        assert.ok(submissions.some(span => io(span, "output").accepted === true));
+        assert.ok(generations.some(span => io(span, "output").content.some(
+          (part: any) => part.name === "read_evidence" && part.arguments.offset === 24,
+        )));
+        assert.equal(io(attempt, "output").accepted, true);
+      } else {
+        assert.match(io(generations[0], "output").content[0].text, /Ready/);
+        assert.equal(io(attempt, "output").summary, "Ready");
+      }
+    }
+  }
+  assert.ok(spans.every(span => span.traceId === report.traceId));
+  const exported = batches.join("\n");
+  for (const expected of ["stage-observation-test", "stage-project", "stage-job", "dataset_analysis"]) {
+    assert.ok(exported.includes(expected), expected);
+  }
+  assert.match(exported, /bound stage evidence/);
+  assert.ok(!exported.includes(modelSecret));
+  assert.ok(!exported.includes("separate-test-authorization"));
 });

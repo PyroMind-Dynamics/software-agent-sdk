@@ -2,7 +2,7 @@
 // Upstream: https://github.com/langfuse/pi-observability-plugin
 // License is preserved in ./LICENSE.
 import type { ObservationRecorder } from "./recorder.js";
-import { observationRunKind } from "./recorder.js";
+import { observationRunKind, redact } from "./recorder.js";
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -409,7 +409,7 @@ function isLangfuseSpan(span: { attributes: Record<string, unknown> }): boolean 
   return typeof observationType === "string";
 }
 
-function createRuntime(
+export function createRuntime(
   config: LangfuseConfig,
   resolveTraceAttributes: () => TraceAttributes,
   recorder?: ObservationRecorder,
@@ -421,7 +421,7 @@ function createRuntime(
     baseUrl: config.baseUrl,
     environment: config.environment,
     release: config.release,
-    mask: ({ data }) => recorder ? recorder.safe(redactSecrets(data)) : redactSecrets(data),
+    mask: ({ data }) => recorder ? recorder.safe(redactSecrets(data)) : redact(redactSecrets(data)),
     shouldExportSpan: ({ otelSpan }) => isLangfuseSpan(otelSpan),
   });
   // Trace fields are stamped here rather than on the root span: Langfuse reads

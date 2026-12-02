@@ -237,6 +237,9 @@ def stage_analysis_evidence(
     if sum(len(report["text"].encode()) for report in reports) > 64 * 1024:
         raise ValueError("Stage report evidence exceeds 64 KiB")
     return {
+        "project_id": job.project_id,
+        "plan_sequence": job.plan_sequence,
+        "job_id": job.job_id,
         "stage_id": job.stage_id,
         "run_ids": list(job.run_ids),
         "artifacts": artifacts,
