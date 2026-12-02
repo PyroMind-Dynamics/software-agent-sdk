@@ -10,12 +10,19 @@ permissions: {}
 jobs:
     notify:
         if: ${{ !github.event.deleted }}
+        name: Notify ${{ matrix.destination }}
+        strategy:
+            fail-fast: false
+            matrix:
+                destination: [private, group]
         runs-on: ubuntu-latest
         timeout-minutes: 3
         steps:
-            - name: Send a private Feishu card
+            - name: Send a Feishu push card
               shell: python
               env:
+                  DESTINATION: ${{ matrix.destination }}
+                  FEISHU_GROUP_CHAT_ID: ${{ vars.ECHOMIND_FEISHU_GROUP_CHAT_ID }}
                   FEISHU_APP_ID: cli_ab87872156b85ce3
                   FEISHU_APP_SECRET: ${{ secrets.ECHOMIND_FEISHU_APP_SECRET }}
                   FEISHU_RECIPIENT_UNION_ID: ${{ secrets.ECHOMIND_FEISHU_RECIPIENT_UNION_ID }}
@@ -49,9 +56,14 @@ jobs:
 
                   app_id = os.environ["FEISHU_APP_ID"]
                   secret = os.environ["FEISHU_APP_SECRET"]
-                  recipient = os.environ["FEISHU_RECIPIENT_UNION_ID"]
-                  if not all((app_id, secret, recipient)):
-                      raise SystemExit("Configure ECHOMIND_FEISHU_APP_SECRET and ECHOMIND_FEISHU_RECIPIENT_UNION_ID.")
+                  if os.environ["DESTINATION"] == "group":
+                      id_type = "chat_id"
+                      recipient = os.environ["FEISHU_GROUP_CHAT_ID"]
+                  else:
+                      id_type = "union_id"
+                      recipient = os.environ["FEISHU_RECIPIENT_UNION_ID"]
+                  if not recipient:
+                      raise SystemExit(f"Missing Feishu recipient for {id_type}")
 
                   event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
                   branch = event["ref"].removeprefix("refs/heads/")
@@ -66,7 +78,7 @@ jobs:
                       lines.append("分支已更新，详情见 GitHub。")
                   title = f"{event['sender']['login']} 向 {branch} 推送了代码"
                   card = {
-                      "header": {"title": {"tag": "plain_text", "content": title}},
+                      "header": {"template": "green", "title": {"tag": "plain_text", "content": title}},
                       "elements": [
                           {"tag": "div", "text": {"tag": "plain_text", "content": "\n".join(lines)}},
                           {"tag": "action", "actions": [{
@@ -79,8 +91,8 @@ jobs:
                       "app_id": app_id, "app_secret": secret,
                   })["tenant_access_token"]
                   run = f"{event['repository']['full_name']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-                  post("im/v1/messages?receive_id_type=union_id", {
+                  post(f"im/v1/messages?receive_id_type={id_type}", {
                       "receive_id": recipient, "msg_type": "interactive",
                       "content": json.dumps(card, ensure_ascii=False),
-                      "uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, run)),
+                      "uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, f"{run}/{id_type}")),
                   }, token)
