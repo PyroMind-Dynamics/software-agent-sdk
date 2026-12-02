@@ -50,6 +50,12 @@ _REPLAY_LIMIT = (
     '"$recipe_input"'
     ' || { echo "Replay requires 1-5 manifest rows" >&2; exit 1; }'
 )
+_REPLAY_SPLIT_MINIMUM = (
+    "awk 'NF { ++n } END { if (n < 2) exit 1 }' "
+    '"$recipe_input"'
+    ' || { echo "Replay needs at least 2 rows for the train/validation split"'
+    " >&2; exit 1; }"
+)
 
 
 def dataset_public_profile(values: Mapping[str, str]) -> dict[str, str]:
@@ -70,7 +76,9 @@ def dataset_gateway_exports(public_profile: Mapping[str, str]) -> list[str]:
     ]
 
 
-def _development_command(receipt: RecipeReceipt) -> str:
+def _development_command(
+    receipt: RecipeReceipt, *, require_batch_split: bool = False
+) -> str:
     fields = []
     for _, field, spec, conversion in Formatter().parse(receipt.command_template):
         if field is None:
@@ -89,7 +97,10 @@ def _development_command(receipt: RecipeReceipt) -> str:
         before, pipeline_start, rest = command.partition("\n(\n")
         if not pipeline_start:
             raise ValueError("Replay recipe has no pipeline step")
-        return before + "\n" + _REPLAY_LIMIT + pipeline_start + rest
+        checks = [_REPLAY_LIMIT]
+        if require_batch_split:
+            checks.append(_REPLAY_SPLIT_MINIMUM)
+        return before + "\n" + "\n".join(checks) + pipeline_start + rest
     return command
 
 
@@ -140,6 +151,8 @@ def compose_recipe(
     batch_label_source: BatchLabelSource | None = None,
     development_environment: str | None = None,
     prepared_gateway: bool | None = None,
+    local_python: str | None = None,
+    require_batch_split: bool = False,
 ) -> tuple[RecipeReceipt, str]:
     source_path = to_agent_storage_path(input_path)
     output_directory = to_agent_storage_path(output_dir)
@@ -168,13 +181,16 @@ def compose_recipe(
 
     paths = {}
     checks = {}
+    storage_mount = "/workspace" if local_python is not None else "/target-workspace"
+    runtime_python = shlex.quote(local_python or "/tmp/df-venv/bin/python")
+    prepare_python = runtime_python if local_python is not None else "python3"
     body = [
-        'recipe_source="/target-workspace${source_path#/workspace}"',
-        'recipe_output="/target-workspace${output_path#/workspace}"',
+        f'recipe_source="{storage_mount}${{source_path#/workspace}}"',
+        f'recipe_output="{storage_mount}${{output_path#/workspace}}"',
         'mkdir -p "$recipe_output"',
     ]
     for asset in assets:
-        mounted = "/target-workspace" + asset.path.removeprefix("/workspace")
+        mounted = storage_mount + asset.path.removeprefix("/workspace")
         path = shlex.quote(mounted)
         paths[asset.role] = path
         checks[asset.role] = f'test "$(sha256sum {path} | cut -c1-64)" = {asset.sha256}'
@@ -185,28 +201,28 @@ def compose_recipe(
     if "prepare" in paths:
         body += [
             'recipe_input="$recipe_output/manifest.jsonl"',
-            f'python3 {paths["prepare"]} "$recipe_source" "$recipe_input"',
+            f'{prepare_python} {paths["prepare"]} "$recipe_source" "$recipe_input"',
         ]
     else:
         body.append('recipe_input="$recipe_source"')
     pipeline = dataflow_command.replace(
-        f"/target-workspace{RECIPE_OUTPUT}", '"$recipe_output"'
-    ).replace(f"/target-workspace{RECIPE_INPUT}", '"$recipe_input"')
+        f"{storage_mount}{RECIPE_OUTPUT}", '"$recipe_output"'
+    ).replace(f"{storage_mount}{RECIPE_INPUT}", '"$recipe_input"')
     pipeline_step = f"(\n{pipeline}\n)"
     body.append(pipeline_step)
     fixed = ""
     if fixed_validation_path:
         fixed = shlex.quote(
-            "/target-workspace" + fixed_validation_path.removeprefix("/workspace")
+            storage_mount + fixed_validation_path.removeprefix("/workspace")
         )
     body.append(
-        f"/tmp/df-venv/bin/python {paths['export']} "
+        f"{runtime_python} {paths['export']} "
         '"$recipe_output/processed.jsonl" "$recipe_output"'
         + (f" {fixed}" if fixed else "")
     )
     body.append(checks["verifier"])
     body.append(
-        f"/tmp/df-venv/bin/python {paths['verifier']} "
+        f"{runtime_python} {paths['verifier']} "
         '--source-batch "$recipe_source" '
         '--output-dir "$recipe_output"'
         + (f" --fixed-validation {fixed}" if fixed else "")
@@ -231,7 +247,7 @@ def compose_recipe(
         uses_labeling_gateway=gateway,
         replay_of_task_id=replay_of_task_id,
     )
-    development = _development_command(receipt)
+    development = _development_command(receipt, require_batch_split=require_batch_split)
     if prepared_gateway is not None:
         return receipt, _RECIPE_COMMENT + receipt.model_dump_json() + "\n" + development
     if key:

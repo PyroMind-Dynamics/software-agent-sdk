@@ -12,6 +12,9 @@ import {
 
 const PAGE_BYTES = 64 * 1024;
 const MAX_EXEC_REQUEST_BYTES = 64 * 1024;
+const RECOVERY_TIMEOUT_MS = 30_000;
+const OBSERVATION_TIMEOUT_MS = 5_000;
+const MAX_RETRY_DELAY_MS = 2_000;
 
 function actorUrl(endpoint: ActorEndpoint, path: string): URL {
   return new URL(endpoint.baseUrl.replace(/\/+$/, "") + path);
@@ -64,18 +67,29 @@ async function state(response: Response, id: string) {
 }
 
 function transient(error: unknown): boolean {
-  return error instanceof TypeError || error instanceof ActorRequestError && error.status >= 500;
+  return error instanceof TypeError ||
+    error instanceof Error && error.name === "TimeoutError" ||
+    error instanceof ActorRequestError && (error.status === 408 || error.status === 429 || error.status >= 500);
+}
+
+async function retryObservation<T>(observe: (signal: AbortSignal) => Promise<T>, signal: AbortSignal): Promise<T> {
+  const recovery = AbortSignal.timeout(RECOVERY_TIMEOUT_MS);
+  const waiting = AbortSignal.any([signal, recovery]);
+  let backoff = 250;
+  for (;;) {
+    waiting.throwIfAborted();
+    try {
+      return await observe(AbortSignal.any([waiting, AbortSignal.timeout(OBSERVATION_TIMEOUT_MS)]));
+    } catch (error) {
+      if (waiting.aborted || !transient(error)) throw error;
+      await delay(backoff, undefined, { signal: waiting });
+      backoff = Math.min(backoff * 2, MAX_RETRY_DELAY_MS);
+    }
+  }
 }
 
 async function pollRun(endpoint: ActorEndpoint, url: URL, id: string, signal: AbortSignal) {
-  const observe = async () => state(await actorRequest(endpoint, url, { signal }), id);
-  try {
-    return await observe();
-  } catch (error) {
-    if (signal.aborted || !transient(error)) throw error;
-    await delay(100, undefined, { signal });
-    return await observe();
-  }
+  return retryObservation(async (attempt) => state(await actorRequest(endpoint, url, { signal: attempt }), id), signal);
 }
 
 async function cancelRun(endpoint: ActorEndpoint, url: URL, id: string): Promise<boolean> {
@@ -113,17 +127,28 @@ export async function runActorCommand(
   if (Buffer.byteLength(body) > MAX_EXEC_REQUEST_BYTES) {
     throw new Error("Actor command exceeds the 64 KiB request limit. Write the script to a workspace file and execute it by path.");
   }
-  const deadline = AbortSignal.timeout((timeout + 5) * 1000);
-  const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+  let deadline: AbortSignal | undefined;
+  let signal = options.signal ?? new AbortController().signal;
   const url = actorUrl(endpoint, "/exec/" + id);
   const execution: TerminalExecutionEvidence = {
-    execution_id: id, remote_run_dir: "", phase: "starting", started: false, stopped: false,
+    execution_id: id, remote_run_dir: "", phase: "connecting", started: false, stopped: false,
   };
+  let launchAttempted = false;
   try {
+    await retryObservation(async (attempt) => {
+      const response = await actorRequest(endpoint, actorUrl(endpoint, "/readyz"), { signal: attempt });
+      await response.body?.cancel();
+    }, signal);
+    signal.throwIfAborted();
+    deadline = AbortSignal.timeout((timeout + 5) * 1000);
+    signal = AbortSignal.any([signal, deadline]);
+    execution.phase = "starting";
+    launchAttempted = true;
     let view;
     try {
       const response = await actorRequest(endpoint, actorUrl(endpoint, "/exec"), {
-        method: "POST", headers: { "Content-Type": "application/json" }, body, signal,
+        method: "POST", headers: { "Content-Type": "application/json" }, body,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(OBSERVATION_TIMEOUT_MS)]),
       });
       view = await state(response, id);
     } catch (error) {
@@ -163,12 +188,13 @@ export async function runActorCommand(
       view = await pollRun(endpoint, poll, id, signal);
     }
   } catch (error) {
-    const rejected = !execution.started && error instanceof ActorRequestError && error.status < 500;
+    const rejected = !launchAttempted ||
+      !execution.started && error instanceof ActorRequestError && error.status < 500 && !transient(error);
     if (!execution.stopped) execution.stopped = rejected || await cancelRun(endpoint, url, id);
     if (!rejected) execution.started = true; // An accepted launch may have lost its response.
-    const message = options.signal?.aborted ? "aborted" : deadline.aborted ? `timeout:${timeout}`
+    const message = options.signal?.aborted ? "aborted" : deadline?.aborted ? `timeout:${timeout}`
       : error instanceof Error ? error.message : "Actor execution failed";
-    execution.error_code ??= options.signal?.aborted ? "aborted" : deadline.aborted ? "execution_timeout" : "actor_execution_failed";
+    execution.error_code ??= options.signal?.aborted ? "aborted" : deadline?.aborted ? "execution_timeout" : "actor_execution_failed";
     throw new SandboxTerminalExecutionError(message, execution);
   }
 }

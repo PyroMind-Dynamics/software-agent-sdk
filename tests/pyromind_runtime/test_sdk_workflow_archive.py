@@ -2,16 +2,22 @@ import asyncio
 import json
 from copy import deepcopy
 from dataclasses import replace
+from unittest.mock import AsyncMock
 
 import pytest
 
+from pyromind_common.platform.credentials import (
+    materialize_runtime_environment,
+    runtime_environment_prefix,
+)
 from pyromind_runtime.application.sdk_execution_metadata import (
     bind_sdk_execution_metadata,
     portable_sdk_workflow,
 )
 from pyromind_runtime.application.sdk_workflow_archive import SdkWorkflowArchive
+from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.task_correlation import TaskCorrelation
-from pyromind_runtime.domain.versions import VersionToolRequest
+from pyromind_runtime.domain.versions import VersionToolRequest, canonical, fingerprint
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 
 from .test_preparation import (
@@ -56,13 +62,14 @@ def platform_graph():
     }
 
 
-@pytest.mark.parametrize("mode", ["callback", "restore", "renew"])
+@pytest.mark.parametrize("mode", ["callback", "restore", "renew", "notify_retry"])
 async def test_scoped_sdk_submission_archives_platform_graph_without_agent_binding(
     sdk_project_runtime, version_runtime, platform_graph, mode
 ):
     runtime, context, project = sdk_project_runtime
     runtime.versions = version_runtime[0].versions
     calls = []
+    notifications = []
 
     async def read(task_id, owner):
         assert owner.user_id == context.user_id
@@ -72,10 +79,26 @@ async def test_scoped_sdk_submission_archives_platform_graph_without_agent_bindi
             raise PermissionError("expired")
         return platform_graph
 
-    archive = SdkWorkflowArchive(read, runtime.versions, runtime.register_external_task)
+    async def on_archived(store, owner, task):
+        receipt = store.load_workflow_execution_requests()[f"sdk:{task.task_id}"]
+        assert receipt.correlation == task.correlation
+        assert owner.user_id == context.user_id
+        assert owner.x_cluster == project.cluster
+        notifications.append(task.task_id)
+        if mode == "notify_retry" and len(notifications) == 1:
+            raise RuntimeError("continuation unavailable")
+
+    archive = SdkWorkflowArchive(
+        read,
+        runtime.versions,
+        runtime.register_external_task,
+        on_archived=on_archived,
+    )
     runtime._sdk_workflow_archive = archive
     scope = project.conversation_id
-    context = replace(context, cookie="session=first")
+    context = replace(
+        context, cookie='auth_token="synthetic-owner"; browser/session=on'
+    )
     env = await runtime.platform_sdk_context(scope, context)
     token = json.loads(env["PYROMIND_PROJECT_EXECUTIONS"])[0]["out_ids"]["workflow_run"]
     correlation = TaskCorrelation.model_validate_json(token)
@@ -93,15 +116,24 @@ async def test_scoped_sdk_submission_archives_platform_graph_without_agent_bindi
     await asyncio.gather(*archive._workers.values())
     store = runtime._store(scope)
     assert store.load_snapshot().external_tasks[0].status == "succeeded"
-    if mode != "callback":
+    if mode in {"restore", "renew"}:
         assert "sdk:21" not in store.load_workflow_execution_requests()
         if mode == "renew":
             # A refresh with unchanged credentials is throttled.
             await runtime.get_snapshot(scope, context)
             assert calls == ["21"]
             context = replace(context, cookie="session=renewed")
-        await runtime.get_snapshot(scope, context)
+        if mode == "restore":
+            assert await runtime.recover_consolidation_workflow(scope, "21", context)
+        else:
+            await runtime.get_snapshot(scope, context)
+            await asyncio.gather(*archive._workers.values())
+    if mode == "notify_retry":
+        assert "sdk:21" in store.load_workflow_execution_requests()
+        await runtime.get_snapshot(scope, replace(context, cookie="session=renewed"))
         await asyncio.gather(*archive._workers.values())
+    expected_notifications = 2 if mode == "notify_retry" else 1
+    assert notifications == ["21"] * expected_notifications
     receipt = store.load_workflow_execution_requests()["sdk:21"]
     assert receipt.correlation == correlation
     assert receipt.workflow == portable_sdk_workflow(platform_graph)
@@ -117,6 +149,7 @@ async def test_scoped_sdk_submission_archives_platform_graph_without_agent_bindi
     await runtime.get_snapshot(scope, context)
     assert not archive._workers
     assert len(calls) == (2 if mode == "renew" else 1)
+    assert notifications == ["21"] * expected_notifications
     source = deepcopy(receipt.workflow)
     enriched = VersionToolRequest(
         action="bind_execution_metadata",
@@ -133,11 +166,12 @@ async def test_scoped_sdk_submission_archives_platform_graph_without_agent_bindi
     assert "version://" + version_run.spec.inputs["config"] == receipt.workflow_path
     assert final.workflow_path == "version://" + version_run.id
     restored_archive = SdkWorkflowArchive(
-        read, runtime.versions, runtime.register_external_task
+        read, runtime.versions, runtime.register_external_task, on_archived=on_archived
     )
     restored_archive.schedule(store, context, store.load_snapshot().external_tasks)
     await asyncio.gather(*restored_archive._workers.values())
     assert len(calls) == (2 if mode == "renew" else 1)
+    assert notifications == ["21"] * (expected_notifications + 1)
     assert store.load_workflow_execution_requests()["sdk:21"] == final
     assert len(version_runtime[1].submissions) == 0
     source["nodes"][1]["data"]["config"]["epochs"] = 200
@@ -159,6 +193,9 @@ async def test_concurrent_platform_archive_rejects_unsafe_graph_and_reuses_confi
     runtime, context, project = sdk_project_runtime
     versions = version_runtime[0].versions
     scope = project.conversation_id
+    context = replace(
+        context, cookie='auth_token="synthetic-owner"; browser/session=on'
+    )
     env = await runtime.platform_sdk_context(scope, context)
     entry = json.loads(env["PYROMIND_PROJECT_EXECUTIONS"])[0]
     await runtime.deliver_external_task_status(
@@ -192,6 +229,10 @@ async def test_concurrent_platform_archive_rejects_unsafe_graph_and_reuses_confi
     )
     with pytest.raises(ValueError, match="Worker credentials"):
         bind(unsafe)
+    leaked = deepcopy(platform_graph)
+    leaked["nodes"][1]["data"]["config"]["command"] = "echo synthetic-owner"
+    with pytest.raises(ValueError, match="Request credentials"):
+        bind(leaked)
     platform_graph["nodes"][0]["data"]["config"]["wandb_api_key"] = (
         "secret-alias-or-unfamiliar-key-format"
     )
@@ -210,3 +251,149 @@ async def test_concurrent_platform_archive_rejects_unsafe_graph_and_reuses_confi
         "secret-alias-or-unfamiliar-key-format" not in serialized
         and "private-value" not in serialized
     )
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "durable_result",
+        "artifact",
+        "changed_artifact",
+        "unsafe_path",
+        "wrong_run",
+        "mismatch",
+    ],
+)
+async def test_legacy_dataset_archive_recovers_only_equivalent_validated_graph(
+    sdk_project_runtime, version_runtime, monkeypatch, mode
+):
+    runtime, context, project = sdk_project_runtime
+    versions = version_runtime[0].versions
+    scope = project.conversation_id
+    context = replace(
+        context, cookie="auth_token=project-owner", x_cluster=project.cluster
+    )
+    env = await runtime.platform_sdk_context(scope, context)
+    entry = json.loads(env["PYROMIND_PROJECT_EXECUTIONS"])[0]
+    address = TaskCorrelation.model_validate_json(entry["out_ids"]["data_preparation"])
+    store = runtime._store(scope)
+    task_id = "1504"
+    run_id = "run:dataset"
+    await runtime.deliver_external_task_status(
+        scope,
+        task_id=task_id,
+        status="Succeeded",
+        trusted_platform=True,
+        auto_run=False,
+        correlation=address,
+    )
+    runtime.register_external_task(scope, {"task_id": task_id, "run_id": run_id})
+    (task,) = store.load_snapshot().external_tasks
+    assert task.run_id == run_id
+
+    secret = "ephemeral-labeling-token"
+    monkeypatch.setenv(
+        "PYROMIND_DATAFLOW_PROFILES",
+        json.dumps(
+            {
+                "vision": {
+                    "DF_API_KEY": secret,
+                    "DF_API_URL": "https://gateway.invalid/v1",
+                    "DF_MODEL_NAME": "vision-model",
+                }
+            }
+        ),
+    )
+    prefix = runtime_environment_prefix(
+        ["DF_API_KEY", "DF_API_URL", "DF_MODEL_NAME"], profile="vision"
+    )
+    graph = {
+        "name": "Legacy Dataset",
+        "nodes": [
+            {
+                "id": "cpu",
+                "data": {
+                    "nodeType": "CustomCommandCPUNode",
+                    "config": {"command": prefix + "\npython worker.py", "cpu": 8},
+                },
+            }
+        ],
+        "edges": [],
+    }
+    accepted = materialize_runtime_environment(graph)
+    accepted["extra"] = {"taskId": task_id, "customType": "fromtask"}
+    accepted["nodes"][0]["properties"] = {"dystatus": "Succeeded"}
+    assert secret in canonical(accepted)
+    if mode == "mismatch":
+        accepted["nodes"][0]["data"]["config"]["cpu"] = 2
+    digest = fingerprint(graph)
+    path = f"public_data/workflow-validation/{digest}.json"
+    reference = {
+        "sha256": digest,
+        "validated_workflow_path": "/workspace/other/config.json"
+        if mode == "unsafe_path"
+        else path,
+    }
+    operation_id = "validate-dataset"
+    start = ProductEvent(
+        conversation_id=scope,
+        type="operation.started",
+        run_id="run:another" if mode == "wrong_run" else run_id,
+        payload={"operation_id": operation_id, "name": "validate_workflow_dsl"},
+    )
+    details = {
+        "valid": True,
+        **reference,
+        "raw_response": {"data": {"workflow": graph}},
+    }
+    artifact_mode = mode in {"artifact", "changed_artifact", "unsafe_path"}
+    store.append(start)
+    store.append(
+        start.model_copy(
+            update={
+                "event_id": "op-completed",
+                "type": "operation.completed",
+                "payload": {
+                    "operation_id": operation_id,
+                    "details": {"truncated": True} if artifact_mode else details,
+                    "output": [{"type": "text", "text": json.dumps(reference)}],
+                },
+            }
+        )
+    )
+    before = store.load_snapshot()
+    accepted_reader = AsyncMock(return_value=accepted)
+    artifact_reader = AsyncMock(
+        return_value=canonical(graph) + (" " if mode == "changed_artifact" else "")
+    )
+    archive = SdkWorkflowArchive(
+        accepted_reader,
+        versions,
+        runtime.register_external_task,
+        read_validated_workflow=artifact_reader,
+    )
+    try:
+        restored = await archive.recover_selected(store, context, task)
+    finally:
+        await archive.close()
+    assert restored is (mode in {"durable_result", "artifact"})
+    assert store.load_snapshot() == before
+    accepted_reader.assert_awaited_once_with(task_id, context)
+    if mode in {"artifact", "changed_artifact"}:
+        artifact_reader.assert_awaited_once_with(
+            scope, path, context, max_bytes=1024 * 1024
+        )
+    else:
+        artifact_reader.assert_not_awaited()
+    receipts = store.load_workflow_execution_requests()
+    if restored:
+        receipt = receipts[f"sdk:{task_id}"]
+        assert receipt.correlation == address
+        assert receipt.workflow == graph
+        assert receipt.dataset_recipe is None
+        assert (
+            secret
+            not in (store.directory / "workflow-execution-requests.json").read_text()
+        )
+    else:
+        assert not receipts

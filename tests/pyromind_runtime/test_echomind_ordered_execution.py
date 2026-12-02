@@ -10,10 +10,12 @@ from pyromind_runtime.application.echomind_notices import (
     visible_chat_event,
 )
 from pyromind_runtime.application.plan_execution import (
+    INVALID_PLAN_STATUS,
     PLAN_PATH,
     independent_plan_steps,
     next_approved_task,
     plan_executions,
+    validate_plan_write,
 )
 from pyromind_runtime.application.preparation import Preparations
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
@@ -90,6 +92,22 @@ def local_completion():
         "business_status": "completed",
         "verified_outputs": {"samples": "/workspace/prepared.jsonl"},
     }
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        lambda record: {"runtime": {"tasks": {"eval": record}}},
+        lambda record: {"tasks": [{"id": "eval", **record}]},
+        lambda record: {"task_records": {"eval": record}},
+    ],
+)
+def test_plan_write_requires_canonical_business_status(wrap):
+    validate_plan_write(json.dumps(wrap({"business_status": "pending"})))
+    with pytest.raises(ValueError, match="business_status.*保持 pending"):
+        validate_plan_write(
+            json.dumps(wrap({"business_status": "pending_execution_context"}))
+        )
 
 
 @pytest.mark.parametrize("delivery", ["registering", "registration_failed", "ready"])
@@ -195,6 +213,19 @@ def test_independent_analysis_and_execution_use_declared_inputs(delivery, caplog
     assert eligible([{**blocked, "blocked_by": ["missing"]}]) == ["diagnosis"]
     assert eligible([{**blocked, "platform_task_id": "existing"}]) == ["diagnosis"]
     assert eligible([{"id": "baseline", "business_status": "blocked"}]) == ["diagnosis"]
+    awaiting_context = {
+        "id": "baseline",
+        "stage_id": "stage",
+        "business_status": "pending_execution_context",
+    }
+    assert eligible([awaiting_context]) == ["diagnosis", "baseline"]
+    (pending,) = plan_executions(project, [awaiting_context])
+    assert pending.state == "queued"
+    invalid = {**awaiting_context, "business_status": "typo"}
+    (rejected,) = plan_executions(project, [invalid])
+    assert rejected.state == "needs_input"
+    assert rejected.waiting_reason == INVALID_PLAN_STATUS
+    assert eligible([invalid]) == ["diagnosis"]
     next_task["inputs"][0]["output_name"] = "report"
     project = ProjectView.model_validate({**project.model_dump(), "plan": definition})
     assert eligible([]) == (

@@ -304,7 +304,7 @@ def verify(
     }
 
 
-def approved_members(source: Path, approved: Path) -> bool:
+def approved_members(source: Path, approved: Path, mount: Path | None = None) -> bool:
     source = source.resolve(strict=True)
     approved = approved.resolve(strict=True)
     if approved == source:
@@ -320,6 +320,33 @@ def approved_members(source: Path, approved: Path) -> bool:
             if not pending:
                 return True
         return False
+    if (
+        source.is_file()
+        and source.suffix.lower() == ".jsonl"
+        and approved.is_dir()
+        and not (approved / "train.jsonl").is_file()
+    ):
+        has_rows = False
+        try:
+            for row in rows(source):
+                images = row.get("images")
+                if isinstance(images, dict):
+                    images = list(images.values())
+                if (
+                    not isinstance(images, list)
+                    or not images
+                    or any(
+                        not media_path(image, source.parent, mount).is_relative_to(
+                            approved
+                        )
+                        for image in images
+                    )
+                ):
+                    return False
+                has_rows = True
+        except (OSError, ValueError):
+            return False
+        return has_rows
     if source.is_dir() and approved.is_dir():
         if (approved / "train.jsonl").is_file() and (source / "train.jsonl").is_file():
             return approved_members(source / "train.jsonl", approved / "train.jsonl")
@@ -453,7 +480,7 @@ def main() -> None:
     )
     if args.read_only:
         receipt["approved_source_member"] = approved_members(
-            args.source_batch, args.approved_source
+            args.source_batch, args.approved_source, args.mount_root
         )
         if deferred and deferred.media:
             receipt["deferred_media"] = deferred.media

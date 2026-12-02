@@ -392,9 +392,16 @@ test("project plan writes and edits only acknowledge complete, persisted JSON", 
       persisted = truncate ? content.toString().slice(0, -1) : content.toString();
     },
   };
-  const operations = createSandboxFileOperations(client);
+  const operations = createSandboxFileOperations(client, undefined, undefined, async (content) => {
+    if (JSON.parse(content).business_status === "pending_execution_context") {
+      throw new Error("Use pending while waiting for a dependency");
+    }
+  });
   const intended = '{"阶段":"训练完成"}';
   await assert.rejects(operations.edit.writeFile(path, '{"阶段":'), /invalid JSON/);
+  const unsupported = '{"business_status":"pending_execution_context"}';
+  await assert.rejects(operations.write.writeFile(path, unsupported), /Use pending/);
+  await assert.rejects(operations.edit.writeFile(path, unsupported), /Use pending/);
   assert.equal(persisted, "");
   await assert.rejects(operations.write.writeFile(path, intended), /saved workflow plan differs/);
   truncate = false;

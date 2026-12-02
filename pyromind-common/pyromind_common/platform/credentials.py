@@ -102,12 +102,14 @@ def runtime_environment_prefix(
 
 def matches_bound_profile_command(declared: str, accepted: str) -> bool:
     """Verify the canonical transport expansion without retaining any credentials."""
-    marker, space, command = declared.partition(" ")
-    match = _BINDING.fullmatch(marker)
-    if not space or not match or match[1] not in {"text", "vision"} or not match[3]:
+    match = _BINDING.match(declared)
+    if not match or match[1] not in {"text", "vision"} or not match[3]:
+        return False
+    command = declared[match.end() :]
+    if not command or command[0] not in " \t\r\n":
         return False
     prefix = "true && unset DF_API_KEY DF_API_URL DF_API_BASE_URL DF_MODEL_NAME && "
-    suffix = " && " + command
+    suffix = " &&" + command
     if not accepted.startswith(prefix) or not accepted.endswith(suffix):
         return False
     assignments = accepted[len(prefix) : -len(suffix)]

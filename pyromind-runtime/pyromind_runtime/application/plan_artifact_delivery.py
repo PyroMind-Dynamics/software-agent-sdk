@@ -26,6 +26,7 @@ from pyromind_runtime.domain.observations import ObservationDatasetFile
 from pyromind_runtime.domain.stage_analysis import ReportIssue
 from pyromind_runtime.domain.storage_paths import (
     StoragePathError,
+    from_storage_api_path,
     normalize_workspace_path,
     to_storage_api_path,
 )
@@ -113,6 +114,32 @@ def delivery_report(
     )
 
 
+def finish_reserved_plan_report(
+    versions: Versions,
+    run: ExperimentExecutionView,
+    artifacts: tuple[ArtifactVersion, ...],
+    context: RequestContext,
+) -> ArtifactVersion | None:
+    key = delivery_version_key(run, "report")
+    previous = next((item for item in artifacts if item.registration_key == key), None)
+    return versions.finish(previous, context) if previous is not None else None
+
+
+def registered_plan_report_outputs(
+    report: ArtifactVersion, name: str, artifacts: tuple[ArtifactVersion, ...]
+) -> dict[str, str]:
+    by_id = {item.id: item for item in artifacts}
+    outputs = {
+        parent.relation: from_storage_api_path(path)
+        for parent in report.manifest.parents
+        if (source := by_id.get(parent.version_id)) is not None
+        and (path := source.manifest.source.storage_ref) is not None
+    }
+    if report.manifest.storage_ref:
+        outputs.setdefault(name, from_storage_api_path(report.manifest.storage_ref))
+    return outputs
+
+
 def register_plan_delivery(
     versions: Versions,
     storage: EvaluationStorage,
@@ -137,10 +164,8 @@ def register_plan_delivery(
     ):
         return report
 
-    saved = {item.registration_key: item for item in artifacts}
-    previous = saved.get(delivery_version_key(run, "report"))
-    if previous is not None:
-        return versions.finish(previous, context)
+    if previous := finish_reserved_plan_report(versions, run, artifacts, context):
+        return previous
 
     outputs = row.get("verified_outputs")
     if not task.outputs or not isinstance(outputs, dict):

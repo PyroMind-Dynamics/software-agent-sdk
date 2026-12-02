@@ -1,6 +1,8 @@
 import json
 from unittest.mock import Mock
 
+import pytest
+
 from pyromind_runtime.application.report_agent import prepare_report_outputs
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.context import RequestContext
@@ -10,7 +12,8 @@ from pyromind_runtime.ports.harness import ProjectReportAgent, SessionHandle
 from pyromind_runtime.ports.storage import EvaluationStorage
 
 
-async def test_report_tools_only_read_and_deliver_evidence_from_the_successful_retry():
+@pytest.mark.parametrize("superseded", [False, True])
+async def test_report_tools_only_read_and_deliver_current_retry_evidence(superseded):
     old = "/workspace/runs/first"
     winner = "/workspace/runs/first-retry"
     train = f"{winner}/train.jsonl"
@@ -45,10 +48,13 @@ async def test_report_tools_only_read_and_deliver_evidence_from_the_successful_r
         platform_task_id="2",
         platform_task_ids=("2",),
     )
+    current = True
 
     async def prepare(handle, role, evidence, context, tool):
+        nonlocal current
         assert evidence["evidence_paths"] == ["/workspace/runs", train]
         assert evidence["known_outputs"] == {}
+        assert evidence["unresolved_output_names"] == ["data"]
         assert evidence["output_directories"] == [winner]
         assert evidence["platform_task_ids"] == ["2"]
         assert (await tool("list_evidence", {"path": "/runs"}))["names"] == [
@@ -71,6 +77,10 @@ async def test_report_tools_only_read_and_deliver_evidence_from_the_successful_r
                 }
             ],
         }
+        assert await tool("submit_report", {"report": body}) == {
+            "error": "missing_output",
+            "field": "verified_outputs.data",
+        }
         args = {"outputs": {"data": failed}, "report": body}
         assert await tool("submit_report", args) == rejected
         args["outputs"] = {"data": train}
@@ -81,6 +91,11 @@ async def test_report_tools_only_read_and_deliver_evidence_from_the_successful_r
         assert await tool("submit_report", args) == rejected
         storage.write.assert_not_called()
         body["evidence_paths"] = [train]
+        if superseded:
+            current = False
+            assert await tool("submit_report", args) == {"error": "delivery_superseded"}
+            storage.write.assert_not_called()
+            return
         assert await tool("submit_report", args) == {"accepted": True}
 
     outputs = await prepare_report_outputs(
@@ -99,8 +114,87 @@ async def test_report_tools_only_read_and_deliver_evidence_from_the_successful_r
         (old, winner),
         lambda _: None,
         failed_output_dirs=("/runs/first",),
+        is_current=lambda: current,
     )
+    if superseded:
+        assert outputs is None
+        return
+    assert outputs is not None
     assert outputs["data"] == train
     assert json.loads(storage.write.call_args.args[1])["source"] == {
         "platform_task_id": "2"
     }
+
+
+async def test_report_submission_reuses_the_verified_dataset_output():
+    path = "/workspace/current/train.jsonl"
+    task = ExperimentTask.model_validate(
+        {
+            "id": "prelabel_sft",
+            "stage_id": "dataset",
+            "name": "Prepare dataset",
+            "outputs": [
+                {"kind": "dataset", "name": "sft_train_messages"},
+                {"kind": "report", "name": "prelabel_report"},
+            ],
+        }
+    )
+    run = ExperimentExecutionView(
+        project_id="p",
+        plan_sequence=1,
+        stage_id="dataset",
+        stage_snapshot={"kind": "dataset"},
+        run_id="run",
+        task_id=task.id,
+        task_name=task.name,
+        role_id="main",
+        state="succeeded",
+        report_state="registering",
+        platform_task_id="1558",
+        execution_outputs={"sft_train_messages": path},
+    )
+    storage = Mock(spec=EvaluationStorage)
+    storage.read.return_value = b'{"label":"pass"}'
+    storage.list.return_value = {"train.jsonl"}
+
+    async def prepare(handle, role, evidence, context, tool):
+        assert evidence["known_outputs"] == {"sft_train_messages": path}
+        assert evidence["unresolved_output_names"] == []
+        assert "text" in await tool("read_evidence", {"path": path})
+        assert await tool(
+            "submit_report",
+            {
+                "report": {
+                    "schema_version": 1,
+                    "files": [
+                        {
+                            "name": "train",
+                            "path": path,
+                            "sample_count": 1,
+                            "distributions": {"label": {"pass": 1}},
+                        }
+                    ],
+                },
+            },
+        ) == {"accepted": True}
+
+    outputs = await prepare_report_outputs(
+        Mock(spec=ProjectReportAgent, prepare_project_report=prepare),
+        SessionHandle(
+            session_id="s", adapter_session_ref="s", capabilities=HarnessCapabilities()
+        ),
+        RequestContext(user_id="owner"),
+        storage,
+        task,
+        run,
+        {},
+        (),
+        lambda _: None,
+    )
+    assert outputs is not None
+    assert outputs["sft_train_messages"] == path
+    assert outputs["prelabel_report"].startswith(
+        "/workspace/.pyromind-agent/s/reports/"
+    )
+    storage.list.assert_called_once_with("/current")
+    storage.write.assert_called_once()

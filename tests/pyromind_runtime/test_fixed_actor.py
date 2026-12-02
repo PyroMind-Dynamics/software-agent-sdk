@@ -2,6 +2,7 @@ import base64
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
@@ -42,6 +43,8 @@ def test_actor_commands_drain_output_and_files_limit_reads(monkeypatch):
     def handle_request(_transport, req: httpx.Request) -> httpx.Response:
         assert req.headers["ate-target-actor"] == "dev/a"
         assert req.url.path.startswith("/actor-proxy/")
+        if req.url.path.endswith("/readyz"):
+            return httpx.Response(204)
         if req.url.path.endswith("/files"):
             return httpx.Response(200, content=stdout)
         seen.append(req)
@@ -78,6 +81,104 @@ def test_actor_commands_drain_output_and_files_limit_reads(monkeypatch):
     assert transport.read_file("/workspace/data", max_bytes=len(stdout)) == stdout
     with pytest.raises(ValueError, match="size limit"):
         transport.read_file("/workspace/data", max_bytes=len(stdout) - 1)
+
+
+@pytest.mark.parametrize("outage", ["ready", "launch", "poll"])
+def test_actor_command_recovers_without_replaying_or_duplicating_output(
+    monkeypatch, outage
+):
+    clock = [0.0]
+
+    def advance(seconds: float) -> None:
+        clock[0] += seconds
+
+    monkeypatch.setattr(
+        "harness_adapter.pi_adapter.actor_workspace.time",
+        SimpleNamespace(monotonic=lambda: clock[0], sleep=advance),
+    )
+    failures = 10 if outage == "ready" else 5
+    attempts = 0
+    launches = []
+    offsets = []
+
+    def handle_request(_transport, req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        ready = req.url.path == "/readyz"
+        if ready and outage != "ready":
+            return httpx.Response(204)
+        if req.method == "POST":
+            launches.append(json.loads(req.content)["run_id"])
+            if outage == "launch":
+                raise httpx.ReadError("launch response lost", request=req)
+            status, output, offset = "running", b"first", 5
+        else:
+            if ready or outage != "ready":
+                attempts += 1
+                if attempts <= failures:
+                    if attempts % 3 == 0:
+                        raise httpx.ReadTimeout("connection stalled", request=req)
+                    if attempts % 3 == 1:
+                        raise httpx.ConnectError("connection lost", request=req)
+                    return httpx.Response(503)
+            if ready:
+                return httpx.Response(204)
+            assert req.url.path == f"/exec/{launches[0]}"
+            offsets.append(int(req.url.params["stdout_offset"]))
+            assert req.url.params["stderr_offset"] == "0"
+            status, output, offset = (
+                ("succeeded", b"firstlast", 9)
+                if outage == "launch"
+                else ("succeeded", b"last", 9)
+            )
+        return httpx.Response(
+            200,
+            json={
+                "run_id": launches[0],
+                "status": status,
+                "exit_code": 0,
+                "stdout": base64.b64encode(output).decode(),
+                "stdout_offset": offset,
+                "stderr": "",
+                "stderr_offset": 0,
+                "stdout_truncated": False,
+                "stderr_truncated": False,
+            },
+        )
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle_request)
+    result = ActorTransport("http://router.test", "dev/a").execute(
+        "echo firstlast", "/workspace/test", 1
+    )
+    assert result.stdout == "firstlast"
+    assert result.exit_code == 0
+    assert len(launches) == 1
+    assert offsets == [0 if outage == "launch" else 5]
+    assert attempts == failures + 1
+    if outage == "ready":
+        assert clock[0] > 11
+
+
+@pytest.mark.parametrize("status", [401, 404, 503])
+def test_actor_readiness_stops_on_rejection_or_exhausted_reconnect_budget(
+    monkeypatch, status
+):
+    monkeypatch.setattr(
+        "harness_adapter.pi_adapter.actor_workspace._RECONNECT_TIMEOUT", 0.01
+    )
+    requests = []
+
+    def handle_request(_transport, req: httpx.Request) -> httpx.Response:
+        requests.append(req)
+        assert req.method == "GET" and req.url.path == "/readyz"
+        return httpx.Response(status)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle_request)
+    with pytest.raises(httpx.HTTPStatusError) as caught:
+        ActorTransport("http://router.test", "dev/a").execute(
+            "echo untouched", "/workspace/test", 1
+        )
+    assert caught.value.response.status_code == status
+    assert len(requests) == 1
 
 
 async def test_fixed_actor_stages_once_and_preserves_its_external_lifetime(

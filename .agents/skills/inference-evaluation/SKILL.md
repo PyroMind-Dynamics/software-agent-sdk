@@ -9,7 +9,8 @@ description: 模型效果评测的统一入口，包括基模 Benchmark、训后
 业务效果评测统一走本 Skill，包括训练前后的独立评测；不通过 generate-workflow-dsl
 另建 Metric/Eval 评测链。训练工作流负责训练及模型产物准备；已有预测评分不需要加载或合并模型。
 以计划中的评测对象为准。评测训练产出的模型时，从上游已核验的输出读取目标模型路径，用
-`operation="inference"` 在计划指定的数据集上生成逐样本预测并评分。已合并的模型用
+`operation="inference"` 在计划指定的数据集上生成逐样本预测并评分。Train 登记的 LoRA
+输出用 `model_source.type="checkpoint"` 和 `kind="lora"` 在评测图内合并，已合并的模型用
 `model_source.type="storage"`。即使只有 train 和 val，也在指定的 val 上执行这项评测。
 训练期间的 eval_step 文件用于已有预测评分或验证集选模。复用前核对模型版本和样本范围；验证集更换或扩大时，使用目标模型在指定验证集上推理。独立 test 在验证集选模后推理和评分。
 
@@ -92,10 +93,15 @@ download_source 支持 huggingface（默认）和 modelscope。
 提交时读取返回路径下的实际图。
 storage 使用 Inference → CPU；clone/download 在 Inference 前增加对应模型准备节点，
 其 model_path 输出绑定 Inference.model_path，再连接 Inference.endpoint → CPU.param。
+将已确认的 LoRA 适配器原路径填入 model_path，例如 Train 登记的 final_model，
+或验证集选模记录中的实际适配器路径。评测配置的 model_source 写
+`{"type":"checkpoint","kind":"lora","base_model":"/workspace/models/实际基模"}`。
+已核验的 Train 工作流有明确 loader 时，填合并节点支持的同一 `model_type`。
+准备函数将合并节点的输出连到 Inference，评分回执引用 Train 登记的原 adapter 路径。
 不要手写评测 workflow.py 或通过另一入口重复提交；准备流程生成的最终校验图只提交一次。
 无需在本机运行 GPU 推理；按 staging 契约发布冻结文件，不修改内置脚本，不传 script_path、model_profile、
 output_schema 或 convert_format。不另提交工作流调试或正式工作流场景。
-所选 checkpoint 使用 model_source.type=checkpoint；full 直接推理，lora 合并准确 adapter 和基模，
+验证集选中的完整模型使用 `model_source.type="checkpoint"` 和 `kind="full"` 直接推理，
 参见已有预测评分契约。不接受已有外部 endpoint 或自定义节点类型。
 
 ## 结果与恢复
@@ -126,6 +132,7 @@ HTML 文件不证明报告 API 已登记，不能自行拼接稳定 URL 或承�
 独立 test 从原 staging 读取 validation-selection.json；不重新选模或改写冻结选择证据。
 已有 prediction 不重复请求，仅补发缺失 prediction；业务不通过不等于需要重新推理。
 模型来源、模型引用、数据内容、配置或评测脚本变化必须新建 full 运行。
+LoRA 合并失败后用新运行目录重新合并，沿用已登记的 adapter 和基模。
 Storage 模型使用不可变版本；clone/download 恢复仍执行同一准备节点，由平台处理缓存，
 只保证来源声明和配置一致，不承诺远端同名模型内容不变。
 活跃任务需先停止，等待停止成功后再续跑；提交结果不确定时不要盲目重复提交。
@@ -142,7 +149,5 @@ profile 统计数据分布，report 渲染已有结果，均使用 CPU，不调�
 评测报告内的独立复核运行仅用于用户明确选择该报告界面的场景，不能替代 Label Studio 打标。
 rubric 变化后新建评分版本，保留旧结果和人工标注。
 
-评估已登记的训练 checkpoint 时，提交原 checkpoint 路径与 `model_source.type="checkpoint"`。
-LoRA 同时填写实际基模，准备函数在评测图内安排合并。已知 Project 产物版本时可传
-`source_checkpoint_version_id`；此字段本身不证明归属。按 Project 元数据入口记录真实任务、
-父 checkpoint、报告和指标；普通准备函数不自动创建这些业务记录。
+已知 Project 训练产物版本时可传 `source_checkpoint_version_id`。按 Project 元数据入口
+记录真实任务、上游模型版本、报告和指标。普通准备函数不自动创建这些业务记录。

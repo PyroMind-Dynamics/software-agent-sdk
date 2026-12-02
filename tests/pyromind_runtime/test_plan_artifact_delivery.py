@@ -889,7 +889,7 @@ async def test_attribution_submission_requires_findings_and_read_evidence():
         ("/workspace/public_data/run",),
         lambda _: None,
     )
-    assert "diagnosis" in outputs
+    assert outputs is not None and "diagnosis" in outputs
     assert json.loads(storage.write.call_args.args[1])["evidence_paths"] == [source]
 
 
@@ -1269,6 +1269,77 @@ async def test_delivery_recovers_after_sign_in_and_a_storage_gateway_error(
         await runtime.close()
 
 
+async def test_dataset_report_waits_for_split_export_outputs(tmp_path, monkeypatch):
+    context = RequestContext(user_id="42", authorization="Bearer test-only")
+
+    class Adapter(FakeAdapter):
+        prepare_project_report = AsyncMock()
+
+    runtime = ConversationRuntime(tmp_path / "sessions", Adapter())
+    register = AsyncMock()
+    monkeypatch.setattr(runtime, "_register_plan_delivery", register)
+    monkeypatch.setattr(runtime, "_schedule_stage_analysis_recheck", Mock())
+    run = ExperimentExecutionView(
+        project_id="project",
+        plan_sequence=1,
+        stage_id="dataset",
+        stage_snapshot={"kind": "dataset"},
+        run_id="project:export:1",
+        task_id="export",
+        task_name="Export training data",
+        role_id="main",
+        platform_task_id="1547",
+        state="succeeded",
+        report_state="not_started",
+    )
+    task = ExperimentTask.model_validate(
+        {
+            "id": "export",
+            "stage_id": "dataset",
+            "name": "Export training data",
+            "outputs": [
+                {"name": "prelabeled_messages", "kind": "dataset"},
+                {"name": "dataset_report", "kind": "report"},
+            ],
+        }
+    )
+    try:
+        await runtime.create_conversation(
+            SessionSpec(
+                conversation_id="session",
+                user_id="42",
+                workspace_root=str(tmp_path / "sessions/session"),
+            ),
+            context,
+        )
+        store = runtime._store("session")
+        active = runtime._active["session"]
+        row = {"evidence_paths": ["/workspace/data/raw_report.json"]}
+        waiting = runtime._schedule_plan_delivery(
+            active, store, task, run, row, None, retry=False
+        )
+        assert waiting.report_state == "not_started" and waiting.state == "succeeded"
+        assert not runtime._stage_analysis_workers
+
+        outputs = {"prelabeled_messages": "/workspace/data/train.jsonl"}
+        ready = run.model_copy(update={"execution_outputs": outputs})
+        result = runtime._schedule_plan_delivery(
+            active,
+            store,
+            task,
+            ready,
+            {**row, "verified_outputs": outputs},
+            run,
+            retry=False,
+        )
+        assert result.report_state == "registering"
+        assert result.state == "succeeded" and result.execution_outputs == outputs
+        await asyncio.gather(*runtime._stage_analysis_workers.values())
+        register.assert_awaited_once()
+    finally:
+        await runtime.close()
+
+
 def test_dataset_summary_registers_against_the_single_declared_training_file():
     summary = {
         "report_type": "dataset_preparation",
@@ -1585,7 +1656,7 @@ def test_completed_plan_outputs_register_once_and_recover(
         ("eval", "evaluation_analysis"),
     ],
 )
-@pytest.mark.parametrize("source", ["workspace", "shared", "platform"])
+@pytest.mark.parametrize("source", ["workspace", "shared", "platform", "reserved"])
 async def test_stage_agent_delivers_from_raw_evidence(
     stage, role, source, preparation_setup, tmp_path, monkeypatch
 ):
@@ -1719,6 +1790,24 @@ async def test_stage_agent_delivers_from_raw_evidence(
             )
         )
         active, store = runtime._active[scope], runtime._store(scope)
+        reserved = None
+        if source == "reserved":
+            bound = runtime._ensure_plan_attempt(store, project, "work")
+            version_project = versions.project(scope, context)
+            assert bound is not None and version_project is not None
+            reserved = versions.store.reserve_version(
+                version_project,
+                delivery_version_key(bound, "report"),
+                SaveVersion(
+                    kind="report",
+                    logical_key="work/delivery-report",
+                    source=SnapshotSource(
+                        text='{"schema_version":1}', filename="report.json"
+                    ),
+                    summary={"plan_execution": [bound.plan_sequence, bound.run_id]},
+                ),
+            )
+            assert reserved.state == "pending"
         if source == "shared":
             path.unlink()
             mirror = {
@@ -1804,7 +1893,22 @@ async def test_stage_agent_delivers_from_raw_evidence(
         run = runtime._plan_attempt(store.load_snapshot(), project, "work")
         assert run and run.report_state == "ready", run
         assert run.registered_report_ids and run.delivery_outputs["primary"]
-        assert adapter.calls == 1
+        assert adapter.calls == (0 if reserved else 1)
+        if reserved:
+            assert run.registered_report_ids == (reserved.id,)
+        assert (
+            runtime._schedule_plan_delivery(
+                active,
+                store,
+                project.plan.tasks[0],
+                run.model_copy(update={"report_state": "not_started", "artifacts": ()}),
+                {"evidence_paths": ["/workspace/raw/result.json"]},
+                run,
+                retry=False,
+            )
+            == run
+        )
+        assert not runtime._stage_analysis_workers
         await runtime._capture_plan_progress(active, store)
         handoffs = [
             e
@@ -1826,10 +1930,13 @@ async def test_stage_agent_delivers_from_raw_evidence(
             for e in store.replay()
             if e.type == "subagent.activity"
         ]
-        assert isinstance(updates[0], dict) and updates[0]["tool"] is None
-        assert updates[-1] is None
-        assert [a["tool"] for a in updates if isinstance(a, dict) and a["tool"]] == (
-            ["read_evidence"] * 2 + ["submit_report"] * 2
-        )
+        if reserved:
+            assert updates == []
+        else:
+            assert isinstance(updates[0], dict) and updates[0]["tool"] is None
+            assert updates[-1] is None
+            assert [
+                a["tool"] for a in updates if isinstance(a, dict) and a["tool"]
+            ] == ["read_evidence"] * 2 + ["submit_report"] * 2
     finally:
         await runtime.close()

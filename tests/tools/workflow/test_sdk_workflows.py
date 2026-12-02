@@ -251,6 +251,46 @@ def test_missing_worker_environment_fails_before_sdk_create(
     assert not studio_http.requests
 
 
+def test_sdk_submits_project_prelabel_before_sft_export(studio_http, direct_sdk):
+    out_id = json.dumps(
+        {
+            "type": "main",
+            "version": 1,
+            "source": "agent",
+            "conversation_id": "conversation",
+            "task_kind": "data_preparation",
+            "execution": {
+                "project_id": "project",
+                "task_id": "prepare_sft_dataset",
+                "attempt": 1,
+                "plan_sequence": 5,
+            },
+        }
+    )
+    graph = {
+        "name": "prelabel",
+        "nodes": [
+            {
+                "data": {
+                    "nodeType": "CustomCommandCPUNode",
+                    "config": {"command": "python prelabel_images.py"},
+                }
+            }
+        ],
+        "edges": [],
+    }
+    studio_http.responses.append(
+        (200, {"data": {"task_id": "101", "name": "prelabel", "status": "Pending"}})
+    )
+
+    response = submit_workflow(direct_sdk, graph, out_id=out_id)
+
+    assert response.task_id == "101"
+    assert studio_http.requests == [
+        ("/studio/tasks", {"name": "prelabel", "workflow": graph, "out_id": out_id})
+    ]
+
+
 def test_model_configuration_is_frozen_until_submission(monkeypatch):
     profile = {
         "DF_API_URL": "https://model.invalid/v1/chat/completions",

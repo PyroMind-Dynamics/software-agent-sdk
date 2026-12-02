@@ -4,20 +4,24 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 from PIL import Image
 
 from pyromind_agent_server.echomind_consolidation import ConsolidationContext
 from pyromind_agent_server.echomind_consolidation_replay import (
-    _VERIFIER,
     _finish_live_verification,
     _vision_export_issue,
     compatible_train_reader,
     train_reader_fields,
     verify_dataset_replays,
+    verify_local_dataset_replays,
 )
-from pyromind_common.platform.dataset_replay import DatasetReplayPaths
+from pyromind_common.platform.dataset_replay import (
+    VERIFIER as _VERIFIER,
+    DatasetReplayPaths,
+)
 from pyromind_common.platform.recipe import (
     RECIPE_INPUT,
     RECIPE_OUTPUT,
@@ -166,6 +170,15 @@ def test_read_only_replay_decodes_bounded_media_without_remote_pillow(
         "sdk_asset_changed",
         "sdk_bundle_changed",
         "sdk_external_command_changed",
+        "local_pair",
+        "local_gateway",
+        "local_older_verifier",
+        "local_cross_conversation",
+        "local_wrong_output",
+        "local_wrong_task",
+        "local_wrong_command",
+        "local_missing_reader",
+        "local_split",
     ],
 )
 def test_text_replay_compiles_only_a_verified_pair(
@@ -197,17 +210,28 @@ def test_text_replay_compiles_only_a_verified_pair(
             "validation_dataset": "/workspace/eval.jsonl",
         }
     )
-    sdk = change.startswith("sdk_")
-    if sdk:
+    local = change.startswith("local_")
+    sdk = local or change.startswith("sdk_")
+    if sdk and change != "local_split":
         context = context.model_copy(update={"train_uses_validation": False})
     receipts = []
+    local_paths = []
+    local_ids = []
     snapshots = {}
     live = {}
     assets = []
     for role, raw in (
         ("pipeline", b"pipeline"),
         ("export", b"export"),
-        ("verifier", _VERIFIER.read_bytes()),
+        (
+            "verifier",
+            _VERIFIER.read_bytes()
+            + (
+                b"\n# Frozen prior revision\n"
+                if change == "local_older_verifier"
+                else b""
+            ),
+        ),
     ):
         sha = hashlib.sha256(raw).hexdigest()
         asset_path = (
@@ -230,9 +254,13 @@ def test_text_replay_compiles_only_a_verified_pair(
         )
         run = _run(source, output)
         assert run.returncode == 0, run.stderr
-        uri = f"/workspace/.pyromind-agent/{conversation}/data_preparation/run{i}"
+        run_id = str(UUID(int=i + 1)) if local else f"run{i}"
+        uri = f"/workspace/.pyromind-agent/{conversation}/data_preparation/{run_id}"
         run_assets = assets
         template = "prepare {source_batch} {output_uri}"
+        gateway = change == "local_gateway"
+        prepared = None
+        command = ""
         if sdk:
             run_assets = []
             for role, original, sha in assets:
@@ -250,7 +278,15 @@ def test_text_replay_compiles_only_a_verified_pair(
                 ).read_bytes()
             if change == "sdk_bundle_changed" and i == 0:
                 snapshots[f"{uri}/runtime/image_utils.py"] += b"changed"
-            prepared, _ = compose_recipe(
+            profile = (
+                {
+                    "DF_API_URL": "https://gateway.example/v1",
+                    "DF_MODEL_NAME": "image-model",
+                }
+                if gateway
+                else {}
+            )
+            prepared, command = compose_recipe(
                 input_path="/workspace/" + source.name,
                 output_dir=uri,
                 assets=tuple(
@@ -266,9 +302,10 @@ def test_text_replay_compiles_only_a_verified_pair(
                     runtime_storage_dir=uri.removeprefix("/workspace") + "/runtime",
                     runtime_fingerprint=fingerprint,
                 ),
-                llm_env={},
+                llm_env=profile,
                 fixed_validation_path=None,
-                replay_of_task_id="100",
+                replay_of_task_id="99" if change == "local_wrong_task" else "100",
+                prepared_gateway=gateway if local else None,
             )
             template = prepared.command_template
             if change == "sdk_external_command_changed":
@@ -285,6 +322,41 @@ def test_text_replay_compiles_only_a_verified_pair(
         if change == "unrelated":
             checked["approved_source_member"] = False
         live[uri] = json.dumps(checked).encode()
+        if local:
+            assert prepared is not None
+            recipe = prepared.model_dump(mode="json")
+            if change == "local_wrong_output":
+                recipe["output_directory"] = "/workspace/another-run"
+            path = f"{uri}/local-replay.json"
+            if change == "local_cross_conversation":
+                path = path.replace(conversation, "c" * 32, 1)
+            local_paths.append(path)
+            local_ids.append(run_id)
+            snapshots[path] = json.dumps(
+                {
+                    "schema_version": 1,
+                    "run_id": run_id,
+                    "recipe": recipe,
+                    "workflow": {
+                        "nodes": [
+                            {
+                                "id": "1",
+                                "data": {
+                                    "nodeType": "CustomCommandCPUNode",
+                                    "config": {
+                                        "command": "echo sample"
+                                        if change == "local_wrong_command"
+                                        else command,
+                                        **({"param": "DF_API_KEY"} if gateway else {}),
+                                    },
+                                },
+                            }
+                        ],
+                        "edges": [],
+                    },
+                }
+            ).encode()
+            continue
         receipts.append(
             WorkflowExecutionRequest.model_validate(
                 {
@@ -319,6 +391,30 @@ def test_text_replay_compiles_only_a_verified_pair(
                 }
             )
         )
+    if local:
+        result = verify_local_dataset_replays(
+            context,
+            tuple(local_paths),
+            snapshots.__getitem__,
+            lambda r: live[r.output_directory],
+            train_fields=None
+            if change == "local_missing_reader"
+            else {"messages_field": "messages"},
+        )
+        if change in ("local_pair", "local_gateway", "local_older_verifier"):
+            assert result.runtime and result.proof and result.local_assets
+            assert result.proof.local_run_ids == tuple(local_ids)
+            assert result.proof.task_ids == ()
+            assert result.runtime.get("dataflow_credential_task_id") == (
+                "100" if change == "local_gateway" else None
+            )
+        else:
+            assert result.proof is None and result.blocker
+            assert result.blocker.code == {
+                "local_missing_reader": "dataset_train_reader_missing",
+                "local_split": "dataset_validation_split_mismatch",
+            }.get(change, "dataset_local_replay_invalid")
+        return
     replay = verify_dataset_replays(
         context, receipts, snapshots.__getitem__, lambda r: live[r.output_directory]
     )
@@ -334,6 +430,8 @@ def test_text_replay_compiles_only_a_verified_pair(
             assert isinstance(template, str) and "run1/recipe-assets" in template
     else:
         assert replay.proof is None and replay.blocker
+        if change == "empty_required":
+            assert replay.blocker.code == "dataset_validation_split_mismatch"
 
 
 def test_train_consumer_checks_the_actual_reader():

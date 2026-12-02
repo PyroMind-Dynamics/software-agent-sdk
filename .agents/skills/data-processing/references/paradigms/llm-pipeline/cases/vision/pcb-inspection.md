@@ -143,11 +143,16 @@ python3 .agents/skills/data-processing/scripts/preparation/pcb_dataset_inputs.py
   --system-prompt-file /workspace/dataset/training_system_prompt.txt --val-size 2
 ```
 
-输出目录须是新目录。`train_messages.jsonl` 和 `val_messages.jsonl` 的所有角色均使用同一形状的
+上面的独立 `pcb_dataset_inputs.py messages` 命令要求使用新目录。
+`train_messages.jsonl` 和 `val_messages.jsonl` 的所有角色均使用同一形状的
 `type/value` 内容块，图像引用相对于输出目录。脚本保留三图顺序，复制原图字节到输出目录，
 并在 `source_manifest.jsonl` 记录原始 ID、图片角色、路径、标签来源与切分。
 平台任务通过冻结脚本的 Storage 路径执行该命令；实际挂载为 `/target-workspace` 时，输入及输出参数
 应使用该挂载下的路径，并加 `--storage-root /target-workspace`。不依赖宿主 Python 或临时安装依赖。
+
+作为 Dataset 配方的 `sft_export_script_path` 时，SDK 传入 `processed.jsonl` 和它所在的运行目录。
+导出脚本须接受这个已有预打标产物的目录，审计文件要使用独立文件名，保留 DataFlow 的
+`source_manifest.jsonl` 等上游产物。先用实际小样目录验证同一交接方式再提交。
 
 配置示例的 Prompt 和 Schema 应按任务调整，不将上述案例固化成通用协议。
 类别按任务或领域参考确定。任务文本使用

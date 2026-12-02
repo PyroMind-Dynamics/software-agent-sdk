@@ -6,6 +6,9 @@ import ast
 import hashlib
 import json
 import os
+import subprocess
+import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Self
@@ -24,6 +27,7 @@ from pyromind_common.platform.recipe import (
     RECIPE_OUTPUT,
     compose_recipe,
     dataset_public_profile,
+    read_prepared_dataset_recipe,
     recipe_asset,
 )
 from pyromind_common.platform.scene_core import (
@@ -210,6 +214,34 @@ def _pipeline_prior(staging: StagingDirectory) -> _PipelineInputs:
     return _PipelineInputs.model_validate_json(manifest.read_text(encoding="utf-8"))
 
 
+def _pipeline_command(
+    options: PipelineOptions,
+    staging: StagingDirectory,
+    inputs: _PipelineInputs,
+    *,
+    local_python: str | None = None,
+) -> str:
+    has_recipe = options.sft_export_script_path is not None
+    return _build_dataflow_command(
+        input_path=RECIPE_INPUT if has_recipe else inputs.input_path,
+        output_dir=RECIPE_OUTPUT if has_recipe else staging.storage_path(),
+        llm_env={},
+        convert_format=options.convert_format,
+        frozen_script_name=inputs.script_file,
+        execution_revision=inputs.execution_revision,
+        runtime_dir_name=inputs.runtime_directory,
+        runtime_storage_dir=staging.storage_path(inputs.runtime_directory),
+        runtime_fingerprint=inputs.runtime_sha256,
+        resumed=options.mode == "resume",
+        output_schema=inputs.output_schema,
+        reuse_assessment=inputs.reuse_assessment.model_dump()
+        if inputs.reuse_assessment is not None
+        else None,
+        support_file_name=inputs.support_file,
+        local_python=local_python,
+    )
+
+
 def _validate_pipeline_resume(prior: _PipelineInputs, current: _PipelineInputs) -> None:
     if current.run_id != prior.run_id or current.input_path != prior.input_path:
         raise ValueError("Frozen input changed: resume must use the original run/input")
@@ -376,25 +408,7 @@ def prepare_pipeline(
     staging.freeze(script, script_file)
     if support is not None and support_file is not None:
         staging.freeze(support, support_file)
-    command = _build_dataflow_command(
-        input_path=RECIPE_INPUT
-        if has_recipe
-        else to_storage_api_path(options.input_path),
-        output_dir=RECIPE_OUTPUT if has_recipe else staging.storage_path(),
-        llm_env={},
-        convert_format=options.convert_format,
-        frozen_script_name=script_file,
-        execution_revision=revision,
-        runtime_dir_name=runtime_directory,
-        runtime_storage_dir=staging.storage_path(runtime_directory),
-        runtime_fingerprint=runtime_hash,
-        resumed=resumed,
-        output_schema=output_schema,
-        reuse_assessment=options.reuse_assessment.model_dump()
-        if options.reuse_assessment is not None
-        else None,
-        support_file_name=support_file,
-    )
+    command = _pipeline_command(options, staging, inputs)
     if has_recipe:
         assert options.sft_export_script_path is not None
         sources: dict[
@@ -451,6 +465,177 @@ def prepare_pipeline(
         inputs.model_dump_json().encode(),
     )
     return workflow
+
+
+def _verify_local_train_splits(
+    directory: Path,
+    *,
+    uses_validation: bool,
+    fields: Mapping[str, str],
+) -> None:
+    receipt = json.loads((directory / "verification.json").read_bytes())
+    for split, required in (("train", True), ("val", uses_validation)):
+        path = directory / f"{split}_messages.jsonl"
+        if path.resolve(strict=True) != path or not path.is_file():
+            raise ValueError(f"{path.name} must be a regular file in the replay output")
+        with path.open("rb") as stream:
+            raw = stream.read(8 * 1024 * 1024 + 1)
+        if len(raw) > 8 * 1024 * 1024:
+            raise ValueError(f"{path.name} exceeds the Train reader probe size limit")
+        rows = [line for line in raw.splitlines() if line.strip()]
+        if len(rows) != receipt[f"{split}_rows"] or (
+            hashlib.sha256(raw).hexdigest() != receipt[f"{split}_sha256"]
+        ):
+            raise ValueError(f"{path.name} changed after Dataset verification")
+        if bool(rows) != required:
+            expectation = "nonempty" if required else "empty"
+            raise ValueError(f"{path.name} must be {expectation}")
+        for number, line in enumerate(rows, 1):
+            row = json.loads(line)
+            for role, name in fields.items():
+                value = row.get(name)
+                if role == "messages_field":
+                    valid = isinstance(value, list) and bool(value)
+                elif role == "image_field":
+                    valid = (
+                        isinstance(value, list)
+                        and bool(value)
+                        and value == row.get("images")
+                    )
+                else:
+                    valid = isinstance(value, str) and (
+                        role == "system_prompt_field" or bool(value.strip())
+                    )
+                if not valid:
+                    raise ValueError(f"{path.name} line {number} cannot read {name}")
+
+
+def verify_pipeline_locally(
+    options: PipelineOptions,
+    *,
+    files: LocalFiles,
+    staging: StagingDirectory,
+    runtime_dir: Path,
+    run_id: UUID,
+    train_uses_validation: bool = True,
+    train_fields: Mapping[str, str] | None = None,
+) -> str:
+    """Run one bounded Dataset recipe in the current mounted conversation sandbox."""
+    if (
+        options.mode != "full"
+        or not options.replay_of_task_id
+        or not options.sft_export_script_path
+    ):
+        raise ValueError(
+            "Local Dataset verification requires an original task and exporter"
+        )
+    if options.fixed_validation_path and not train_uses_validation:
+        raise ValueError(
+            "A Train run without validation must export the batch for training"
+        )
+    if (
+        StagingDirectory.mounted(staging.local) != staging
+        or staging.local.name != str(run_id)
+        or staging.local.resolve() != staging.local
+        or not staging.local.is_relative_to(files.root.resolve(strict=True))
+    ):
+        raise ValueError("Local Dataset replay requires a fresh mounted run directory")
+    staging.local.mkdir(parents=True)
+    graph = prepare_pipeline(
+        options, files=files, staging=staging, runtime_dir=runtime_dir, run_id=run_id
+    )
+    config = graph["nodes"][0]["data"]["config"]
+    recipe = read_prepared_dataset_recipe(config["command"])
+    raw_recipe = (staging.local / "dataset-recipe.json").read_bytes()
+    if recipe is None or recipe.model_dump(mode="json") != json.loads(raw_recipe):
+        raise ValueError("Frozen Dataset recipe differs from the prepared workflow")
+
+    inputs = _pipeline_prior(staging)
+    environment = dict(os.environ)
+    environment.pop("PYROMIND_DATAFLOW_PROFILES", None)
+    environment.pop("DF_API_KEY", None)
+    environment.pop("param", None)
+    result = subprocess.run(
+        [sys.executable, str(runtime_dir / "sandbox_sample.py"), "--prepare"],
+        cwd=files.root,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=900,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise ValueError("The sandbox could not prepare its CPU DataFlow runtime")
+    runtime = json.loads(result.stdout)
+    if not runtime.get("ready") or not isinstance(runtime.get("interpreter"), str):
+        raise ValueError("The sandbox did not return a prepared DataFlow interpreter")
+    python = runtime["interpreter"]
+    profile = (
+        dataflow_environment(inputs.model_profile)
+        if inputs.model_profile != "none"
+        else {}
+    )
+    if recipe.uses_labeling_gateway:
+        environment["param"] = profile["DF_API_KEY"]
+    _, command = compose_recipe(
+        input_path=inputs.input_path,
+        output_dir=staging.storage_path(),
+        assets=recipe.assets,
+        dataflow_command=_pipeline_command(
+            options, staging, inputs, local_python=python
+        ),
+        llm_env=dataset_public_profile(profile),
+        fixed_validation_path=recipe.fixed_validation_path,
+        replay_of_task_id=recipe.replay_of_task_id,
+        batch_label_source=recipe.batch_label_source,
+        prepared_gateway=recipe.uses_labeling_gateway,
+        local_python=python,
+        require_batch_split=(
+            train_uses_validation and recipe.fixed_validation_path is None
+        ),
+    )
+    execution = subprocess.run(
+        ["sh", "-c", command],
+        cwd=files.root,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=900,
+        check=False,
+    )
+    environment.pop("param", None)
+    if execution.returncode != 0:
+        for diagnostic in (
+            "Replay requires 1-5 manifest rows",
+            "Replay needs at least 2 rows for the train/validation split",
+        ):
+            if diagnostic in execution.stderr:
+                raise ValueError(diagnostic)
+        raise ValueError(
+            f"Local Dataset replay failed with exit {execution.returncode}. "
+            f"Check the artifacts and logs under {staging.local}."
+        )
+    _verify_local_train_splits(
+        staging.local, uses_validation=train_uses_validation, fields=train_fields or {}
+    )
+    if recipe.uses_labeling_gateway:
+        config["param"] = "DF_API_KEY"
+    temporary = staging.write(
+        ".local-replay.json.tmp",
+        json.dumps(
+            {
+                "schema_version": 1,
+                "run_id": str(run_id),
+                "recipe": recipe.model_dump(mode="json"),
+                "workflow": graph,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        ).encode(),
+    )
+    receipt = staging.local / "local-replay.json"
+    temporary.replace(receipt)
+    return str(receipt)
 
 
 def prepare_edp_render(

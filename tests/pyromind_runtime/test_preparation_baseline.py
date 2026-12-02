@@ -171,7 +171,9 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
         if method == "sft":
             out = f"/.pyromind-agent/{scope}/public_data/init/{run_id}"
             receipt.update(
-                output_dir="/workspace" + out, task_prompt=args["task_prompt"]
+                output_dir="/workspace" + out,
+                source_path=args["dataset_path"],
+                task_prompt=args["task_prompt"],
             )
             evaluation = {"mode": "agent_rubric"}
         storage[receipt_path] = json.dumps(receipt).encode()
@@ -299,15 +301,14 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             route_evidence="A lacked the target geometry",
         )
         if method == "sft":
+            inputs = plan["plan"]["tasks"][0]["inputs"]
             model = {
                 "id": "base_model",
                 "name": "Base",
                 "model_registry_id": "other/base",
             }
             plan["plan"]["resources"].append(model)
-            plan["plan"]["tasks"][0]["inputs"].append(
-                {"name": "model", "resource_id": "base_model"}
-            )
+            inputs.append({"name": "model", "resource_id": "base_model"})
             del model["model_registry_id"]
             with pytest.raises(ValueError, match="requires concrete inputs"):
                 await call(
@@ -316,6 +317,18 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                     replace(ctx, preparation_revision=view.revision),
                 )
             model["model_registry_id"] = "other/base"
+            plan["plan"]["resources"][0].update(
+                id="eval_data", storage_path=args["dataset_path"]
+            )
+            inputs[0]["resource_id"] = "eval_data"
+            plan["plan"]["resources"].append(
+                {
+                    "id": "source_batch",
+                    "name": "Training images",
+                    "storage_path": "/workspace/training/images",
+                }
+            )
+            inputs.append({"name": "training_source", "resource_id": "source_batch"})
         if method == "rubric_rl":
             current = store.get(owner)
             assert runtime.versions is not None

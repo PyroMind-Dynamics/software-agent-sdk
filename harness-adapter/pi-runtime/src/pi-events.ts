@@ -6,6 +6,8 @@ import { PROTOCOL_VERSION, isRecord, type JsonObject, type JsonValue, type Runne
 
 const SECRET = /(^|[_-])(api[_-]?key|authorization|cookie|password|secret|token)($|[_-])/i;
 const MAX_STRING = 64 * 1024;
+const PUBLIC_REPLY_HEADER = "[[echomind:reply]]";
+const INLINE_CODE_SPAN = /(?<![\\`])(`+)(?!`)[^\r\n]*?(?<!`)\1(?!`)/g;
 const REASONING_TAG = /<\/?(?:think|thinking|analysis|reasoning)(?=[\s/>])/i;
 
 export class PiEventNormalizer {
@@ -104,7 +106,7 @@ export class PiEventNormalizer {
   }
 
   private publicReplyDelta(text: string): string {
-    const header = "[[echomind:reply]]";
+    const header = PUBLIC_REPLY_HEADER;
     if (this.publicHeader === null) return "";
     if (this.publicHeader !== header) {
       const prefix = (this.publicHeader + text).trimStart();
@@ -151,8 +153,12 @@ export class PiEventNormalizer {
     let reply: string | undefined;
     if ((directReply || projectDialogue) && message.role === "assistant" && message.stopReason === "stop"
       && !message.content.some(block => block.type === "toolCall")) {
-      const text = content.flatMap(block => isRecord(block) && typeof block.text === "string" ? [block.text] : []).join("\n");
-      if (!REASONING_TAG.test(text)) reply = text.trimStart().replace(/^\[\[echomind:reply\]\]/, "").trim();
+      const text = content.flatMap(block => isRecord(block) && typeof block.text === "string" ? [block.text] : []).join("\n").trimStart();
+      const marked = text.startsWith(PUBLIC_REPLY_HEADER);
+      const body = marked ? text.slice(PUBLIC_REPLY_HEADER.length) : text;
+      // Code spans can be identified safely once the complete reply is available.
+      const prose = marked ? body.replace(INLINE_CODE_SPAN, " ") : body;
+      if (!REASONING_TAG.test(prose)) reply = body.trim();
     }
     const events = [this.make("message.completed", {
       message_id: id, role: message.role, ...(this.commandId ? { command_id: this.commandId } : {}), content,

@@ -441,6 +441,55 @@ def test_train_verifies_merged_model_weights(monkeypatch, missing_shard):
     client.studio.get_node_output.assert_not_called()
 
 
+@pytest.mark.parametrize("outcome", ["current_adapter", "old_adapter", "empty_weight"])
+def test_train_delivers_the_adapter_returned_by_studio(monkeypatch, outcome):
+    client = Mock()
+    client.studio.get_task.return_value.status = "Succeeded"
+    output_root = "/models/project/run/lora"
+    adapter = f"{output_root}/final_model"
+    reported = f"/target-workspace{adapter}"
+    if outcome == "old_adapter":
+        reported = "/target-workspace/models/project/old-run/lora/final_model"
+    client.studio.get_node_output.return_value = {
+        "parameters": [{"name": "model_output_path", "value": reported}]
+    }
+    storage = Mock()
+    storage.list.return_value = {"adapter_config.json", "adapter_model.safetensors"}
+    storage.read.return_value = b'{"peft_type":"LORA"}'
+    storage.read_evidence_range = Mock(
+        return_value=b"" if outcome == "empty_weight" else b"\x01",
+    )
+    monkeypatch.setattr(echomind_train_backend, "_client", lambda **_: client)
+    monkeypatch.setattr(
+        echomind_train_backend, "build_runtime_storage", lambda **_: storage
+    )
+    spec = TrainWorkflowSpec(
+        task_name="train",
+        conversation_id="conversation",
+        cluster="cn-east-1",
+        workflow={},
+        output_node_id="12",
+        artifact_selection="lora_adapter",
+        output_uri=f"/workspace{output_root}",
+    )
+
+    state = PlatformTrainWorkflowBackend().query_task(
+        task_id="42", spec=spec, request_context=None
+    )
+
+    client.studio.get_node_output.assert_called_once_with("42", "12")
+    if outcome == "current_adapter":
+        assert state.status == "succeeded"
+        assert state.output_uri == f"/workspace{adapter}"
+        storage.list.assert_called_once_with(adapter)
+    else:
+        assert state.status == "failed"
+        assert state.failure_category == "validation"
+        assert state.output_uri is None
+        if outcome == "old_adapter":
+            storage.list.assert_not_called()
+
+
 def test_evaluation_requires_successful_report_with_metrics(monkeypatch):
     client = Mock()
     client.studio.get_task.return_value.status = "Succeeded"

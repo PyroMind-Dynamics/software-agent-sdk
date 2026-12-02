@@ -25,8 +25,10 @@ from pyromind_agent_server.echomind_consolidation_references import (
     consolidation_references,
 )
 from pyromind_agent_server.echomind_consolidation_replay import (
+    DatasetReplayResult,
     train_reader_fields,
     verify_dataset_replays,
+    verify_local_dataset_replays,
 )
 from pyromind_agent_server.echomind_dataset_consolidation import extract_dataset_recipe
 from pyromind_agent_server.echomind_failure_evidence import redact_graph_failure_text
@@ -149,7 +151,11 @@ def build_script_compilation(
     evidence = context.evidence
     store = FileProductStore(conversations_root / evidence.conversation_id)
     references = consolidation_references(
-        store, evidence, approved_project=context.approved_project
+        store,
+        evidence,
+        approved_project=context.approved_project,
+        versions=versions,
+        request_context=request_context,
     )
     dataset = _workflow_receipt(
         tuple(store.load_workflow_execution_requests().values()),
@@ -166,10 +172,24 @@ def build_script_compilation(
         else None
     )
     train_fields = train_reader_fields(train_runtime or {})
-    receipts = successful_dataset_recipe_runs(store, evidence)
-    replay = verify_dataset_replays(
-        context, receipts, read_replay_file, check_replay, train_fields=train_fields
-    )
+    if supplied.dataset_local_runs:
+        replay = verify_local_dataset_replays(
+            context,
+            supplied.dataset_local_runs,
+            read_replay_file,
+            check_replay,
+            train_fields=train_fields,
+        )
+    else:
+        replay = verify_dataset_replays(
+            context,
+            successful_dataset_recipe_runs(store, evidence),
+            read_replay_file,
+            check_replay,
+            train_fields=train_fields,
+        )
+        if replay.proof is None:
+            replay = DatasetReplayResult()
     source = extract_dataset_recipe(
         archive_workflow=dataset.workflow,
         source_batch=context.source_batch,
@@ -183,6 +203,7 @@ def build_script_compilation(
             request_context,
             store=store,
             read_asset=read_replay_file,
+            approved_base_model=context.base_model,
         )
         if supplied.evaluator_runtime is None
         or evidence.eval.source == "workflow_execution_request"
@@ -197,13 +218,26 @@ def build_script_compilation(
         "eval": eval_runtime,
     }
     assets: JsonObject = {
-        "dataset": [asset.model_dump(mode="json") for asset in source.assets],
+        "dataset": [
+            asset.model_dump(mode="json")
+            for asset in (replay.local_assets or source.assets)
+        ],
         "eval": evaluator.get("assets", {}),
         "train_input_fields": dict(train_fields),
         "train_development_input": train.get("development_input")
         if isinstance(train, dict)
         else None,
     }
+    if dataset.dataset_recipe:
+        assets["dataset_research_recipe"] = dataset.dataset_recipe.model_dump(
+            mode="json",
+            include={"assets", "batch_label_source", "fixed_validation_path"},
+        )
+    dataset_reference = references.get("dataset")
+    if isinstance(dataset_reference, dict) and (
+        scripts := dataset_reference.get("research_scripts")
+    ):
+        assets["dataset_research_scripts"] = scripts
     problems = {
         "dataset": "缺少已验证的 Dataset 运行配方。",
         "train": "成功任务的训练工作流未匹配已知绑定，请补充 Train 配方。",
@@ -267,7 +301,7 @@ def build_script_compilation(
                 ConsolidationBlocker(
                     stage=stage,
                     code="dataset_replay_required",
-                    message="候选配方仅通过静态校验。请使用已确认的独立小样执行同一配方并验证。",
+                    message="候选配方待验证。请在会话沙箱中用独立小样验证实际交付文件。",
                 )
             )
             continue
@@ -328,6 +362,11 @@ def build_script_compilation(
             ),
             verification_task_ids=(
                 replay.proof.task_ids
+                if stage == "dataset" and stage in verified and replay.proof
+                else ()
+            ),
+            verification_local_run_ids=(
+                replay.proof.local_run_ids
                 if stage == "dataset" and stage in verified and replay.proof
                 else ()
             ),

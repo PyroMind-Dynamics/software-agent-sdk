@@ -105,9 +105,15 @@ Access Key 可以替代旧校验路由的 Cookie。
 ### Pipeline 准备示例
 
 `prepare_pipeline` 直接返回含 `name`、`nodes`、`edges` 的工作流字典。
-普通预标注可以直接传已核对的 Manifest。EchoMind 计划要求产出 SFT 训练数据时，传计划确认的原始目录或文件，使用 `--sft-export` 指定已通过小样的导出脚本。原始数据需要转成 Manifest 时用 `--prepare-script` 指定转换脚本。只有 Train 确实绑定固定验证集时才传 `--fixed-validation`。按计划确认的标签来源传 `--batch-label-source`。
+EchoMind 研发可在沙箱分步探索。新 Project Dataset 研发主任务提交 Studio 前，
+将输入准备、数据处理、SFT 导出与验证组合到一份工作流，提交一次。
+传计划确认的原始目录或文件。原始输入与 Pipeline 所需格式不同时，必须传 `--prepare-script`。
+用 `--sft-export` 接入已用小样核对 Train 字段和划分的导出脚本。Train 绑定固定训练验证集时传
+`--fixed-validation`。按计划确认的标签来源传 `--batch-label-source`。
+通用 DataFlow 任务可直接调用 `prepare_pipeline`，其导出参数仍为可选。
 
-将下面脚本保存为 `public_data/data-preparation/prepare_pipeline.py`。三个位置参数依次为源输入、Storage 运行父目录和已验证的 Pipeline 脚本。固化小样使用 `/workspace/.pyromind-agent/<当前会话ID>/data_preparation` 作为父目录，每个小样独立运行。
+下面是图片预标注加 SFT 导出的研发主任务示例。保存为 `public_data/data-preparation/prepare_pipeline.py`。
+三个位置参数依次为原始输入、Storage 运行父目录和已验证的 Pipeline 脚本。
 
 ```python
 import argparse
@@ -127,11 +133,10 @@ parser = argparse.ArgumentParser()
 parser.add_argument("source")
 parser.add_argument("staging_parent", type=Path)
 parser.add_argument("pipeline")
-parser.add_argument("--sft-export")
+parser.add_argument("--sft-export", required=True)
 parser.add_argument("--prepare-script")
 parser.add_argument("--fixed-validation")
-parser.add_argument("--batch-label-source", choices=["dataset", "collection"])
-parser.add_argument("--replay-of-task-id")
+parser.add_argument("--batch-label-source", choices=["dataset", "collection"], required=True)
 args = parser.parse_args()
 
 workspace = Path.cwd()
@@ -145,7 +150,6 @@ graph = prepare_pipeline(
         sft_export_script_path=args.sft_export,
         fixed_validation_path=args.fixed_validation,
         batch_label_source=args.batch_label_source,
-        replay_of_task_id=args.replay_of_task_id,
         model_profile="vision",
         output_schema="structured",
         mode="full",
@@ -167,11 +171,15 @@ print(json.dumps({
 ```
 
 用 `"$PYROMIND_SDK_PYTHON" public_data/data-preparation/prepare_pipeline.py`
-执行并传入实际三个参数。准备完成后，使用打印的 `dsl_path` 和 `name`
+执行并传入三个位置参数、导出脚本和标签来源。准备完成后，使用打印的 `dsl_path` 和 `name`
 调用 `validate_workflow_dsl`。取得 `validated_workflow_path` 后，按下面的 SDK
 创建示例读取该文件，Pipeline 的 `out_id` 选择
 `json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["data_preparation"]`。
-研发主任务使用对应 Project task/attempt 的 `out_ids["data_preparation"]`。换批小样用 `--replay-of-task-id` 引用原研发任务，使用 `PYROMIND_TASK_CONTEXTS` 的会话签名，保留原研发任务的归属。
+研发主任务使用对应 Project task/attempt 的 `out_ids["data_preparation"]`。
+固化阶段复用成功配方及其冻结脚本，用 `pyromind_common.platform.preparation.verify_pipeline_locally`
+在会话沙箱执行。按 `PipelineOptions.replay_of_task_id` 关联原研发任务，用
+`/workspace/.pyromind-agent/<当前会话ID>/data_preparation` 下的独立运行目录留存 `local-replay.json`。
+本阶段无需 Studio 校验或提交任务，采用方案后由 Project 调试执行平台工作流。
 
 冻结错误包含实际本地文件路径。新的运行目录需要同时改变本地目录和 Storage 映射，
 `StagingDirectory.mounted` 会完成这两个值的配对。只有 Storage 字符串变化时，
@@ -307,20 +315,31 @@ with PyroMindAPIClient(max_retries=0) as client:
 
 超时、断连或响应解析失败且没有任务 ID 时，提交结果未确认，不能自动重投。
 `submit_workflow` 用 `WorkflowSubmissionUncertain` 表达此情况；原生 SDK 异常也按同一规则处理。
-明确的参数、鉴权或资源拒绝可按错误修正。取得 `task_id` 后保存该真实 ID，告知已提交并
-结束当前轮次等待回调，不在 terminal 阻塞轮询。
+明确的参数、鉴权或资源拒绝可按错误修正。取得 `task_id` 后，按当前流程记录实际任务号和提交状态，
+用简短的最终回复告知用户任务号和已提交状态，立即结束当前回合。记录回执后，本轮工具调用到此结束。
+由 Runtime 收到平台终态后唤醒后续处理。只有用户明确要求查询、提交结果未确认，或 Runtime 提示
+回调缺失或冲突时，才按需检查一次。不要用 `sleep`、反复查询状态或反复读取未完成的产物来等待。
 
 ## Project 绑定与业务验收
 
 平台创建与 Project 元数据更新是两个动作。沿用现有 Project task/attempt、执行事件及
-元数据更新入口；绑定失败只重试绑定，保留真实任务 ID，不再次创建平台任务。
+元数据更新入口。提交回合只登记回执所需信息。后续处理时如需补绑，沿用真实任务 ID，
+绑定失败只重试绑定，不再次创建平台任务。
 对于计划内的 Train，Runtime 会根据签名回调的任务号，在项目所有者的登录态下从 Studio 读取实际执行图并归档。回调时缺少登录态，恢复原会话后可补登记同一任务。训练报告与工作流分别保存。
 SDK 查询、文件操作、停止任务不要求先创建 Project 或业务 execution。
-对 SDK 准备的 SFT Dataset，平台接受的命令包含可校验的配方；Runtime 在可信回调或项目所有者下次打开会话时一并归档工作流、配方和输出目录。回放沿用原研发任务的签名归属并独立登记。旧任务仅有冻结配方文件时，可以补登记同一任务，保留已有执行结果。
+Dataset 的平台工作流通过可信回调关联真实任务号。使用运行时凭据的分步预标注工作流，
+会对照提交前的无凭据校验图，匹配后保存校验图。有配方的提交会同时归档实际配方。
+从研发成果生成执行方案时，本地回放依据原研发任务和实际文件绑定证据。
 
-先读取无密钥的实际校验图与冻结的 `dataset-recipe.json`。以下是对话中 Tool 调用的参数
-示意，`safe_validated_graph` 和 `frozen_recipe` 是已读取的 JSON 对象，不在 terminal
-执行此调用：
+研发确认为完成前，用 `product_versions(action="save")` 保存实际运行过的输入准备、预标注和导出脚本版本。
+每个脚本的参数含 `kind="code"`、`logical_key="<计划任务ID>/<脚本名>"`、
+`plan_task_id`、`plan_attempt`，以及 `source.storage_ref`（已核验的 Storage 文件绝对路径）。
+将核验后的数据写入 `verified_outputs`，按真实执行顺序记录相关输入和中间产物到 `evidence_paths`。
+脚本归档暂未完成时，保留原文件路径用于补登。固化会读取当前尝试的脚本版本，再组织可重放执行方案。
+
+已有配方的历史任务需要补登记时，先读取无密钥的实际校验图和该任务实际使用的
+`dataset-recipe.json`。以下参数通过对话 Tool 调用，`safe_validated_graph` 和
+`frozen_recipe` 是已读取的 JSON 对象：
 
 ```python
 product_versions(

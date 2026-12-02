@@ -1,5 +1,5 @@
-import { lstat, mkdir, writeFile, open } from "node:fs/promises";
-import { mkdirSync } from "node:fs";
+import { access, lstat, mkdir, readFile, writeFile, open } from "node:fs/promises";
+import { constants, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import {
@@ -15,6 +15,7 @@ import { decodeObjectArgument, isRecord, type JsonObject } from "./protocol.js";
 import type { JsonlRpcPeer } from "./rpc-peer.js";
 import {
   createSandboxFileOperations,
+  isWorkflowPlan,
   FallbackSandboxFileClient,
   SANDBOX_FILE_PROBE_TIMEOUT_MS,
   SandboxEndpointSession,
@@ -129,8 +130,23 @@ export async function createTools(
   process.env.TMP = runtimeTmp;
   process.env.TEMP = runtimeTmp;
   const read = createCodingReadTool(workspaceRoot);
-  const write = createCodingWriteTool(workspaceRoot);
-  const edit = createCodingEditTool(workspaceRoot);
+  const writeWorkspaceFile = async (path: string, content: string): Promise<void> => {
+    if (isWorkflowPlan(path)) await peer.request("workflow.plan_write.validate", { content });
+    await writeFile(path, content, "utf8");
+  };
+  const write = createCodingWriteTool(workspaceRoot, {
+    operations: {
+      mkdir: async (dir) => { await mkdir(dir, { recursive: true }); },
+      writeFile: writeWorkspaceFile,
+    },
+  });
+  const edit = createCodingEditTool(workspaceRoot, {
+    operations: {
+      access: (path) => access(path, constants.R_OK | constants.W_OK),
+      readFile,
+      writeFile: writeWorkspaceFile,
+    },
+  });
   const terminalOperations = await createWorkspaceBashOperations(
     terminalBackend,
     policy,
@@ -292,7 +308,7 @@ async function createSandboxTools(
       readFile: (path, limit) => fileClient.read(path, limit),
       resolvePath: resolveLanePath,
     };
-    const tools = createSandboxLaneTools(laneWorkspace, access, fileClient, {
+    const tools = createSandboxLaneTools(peer, laneWorkspace, access, fileClient, {
       ...options,
       platformSdkEnvironment: owner === "main" ? options.platformSdkEnvironment : undefined,
     });
@@ -306,6 +322,7 @@ async function createSandboxTools(
 }
 
 function createSandboxLaneTools(
+  peer: JsonlRpcPeer,
   sandboxCwd: string,
   access: ExecutionAccess,
   fileClient: FallbackSandboxFileClient,
@@ -314,7 +331,10 @@ function createSandboxLaneTools(
   // The Pi file tool keeps a probe cache. Keep it within a single call and
   // pass the caller's abort signal through both file transports.
   const fileTool = (create: (fileOperations: ReturnType<typeof createSandboxFileOperations>) => AgentTool): AgentTool => {
-    const operations = (signal?: AbortSignal) => createSandboxFileOperations(fileClient, options.readMirror, signal);
+    const operations = (signal?: AbortSignal) => createSandboxFileOperations(
+      fileClient, options.readMirror, signal,
+      (content) => peer.request("workflow.plan_write.validate", { content }, signal),
+    );
     return {
       ...create(operations()),
       execute: (id, args, signal, update) => create(operations(signal)).execute(id, args, signal, update),

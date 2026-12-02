@@ -7,10 +7,13 @@ import re
 import shlex
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from importlib.metadata import version
 from io import BytesIO
 from pathlib import PurePosixPath
 from typing import Annotated, Literal
+from uuid import UUID
 
+from datasets import Dataset
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -30,17 +33,19 @@ from pyromind_common.platform.dataset_replay import (
     MAX_DECODE_BYTES as _MAX_DECODE_BYTES,
     MAX_DECODE_IMAGES as _MAX_DECODE_IMAGES,
     MAX_IMAGE_BYTES as _MAX_IMAGE_BYTES,
-    VERIFIER as _VERIFIER,
     DatasetReplayPaths,
 )
 from pyromind_common.platform.scene_core import DATAFLOW_RUNTIME_FILENAMES
+from pyromind_runtime.application.sdk_execution_metadata import _verify_replay_command
 from pyromind_runtime.domain.content import JsonObject
+from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.sft_reader import train_reader_fields
 from pyromind_runtime.domain.storage_paths import (
     normalize_workspace_path,
     to_storage_api_path,
 )
 from pyromind_runtime.domain.workflow_execution import (
+    DatasetRecipeAsset,
     DatasetRecipeReceipt,
     WorkflowExecutionRequest,
 )
@@ -72,10 +77,25 @@ class _LiveVerification(_Verification):
     train_reader_probe: TrainReaderProbe
 
 
+class _LocalReplay(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+    schema_version: Literal[1]
+    run_id: UUID
+    recipe: DatasetRecipeReceipt
+    workflow: JsonObject
+
+
+@dataclass(frozen=True)
+class _Replay:
+    identity: str
+    recipe: DatasetRecipeReceipt
+    workflow: JsonObject
+    credential_task_id: str
+
+
 @dataclass(frozen=True)
 class _Sample:
-    task_id: str
-    recipe: DatasetRecipeReceipt
+    run: _Replay
     summary: _LiveVerification
 
 
@@ -84,6 +104,7 @@ class DatasetReplayResult:
     runtime: JsonObject | None = None
     proof: ConsolidationDatasetReplay | None = None
     blocker: ConsolidationBlocker | None = None
+    local_assets: tuple[DatasetRecipeAsset, ...] = ()
 
 
 def _blocked(code: str, message: str) -> DatasetReplayResult:
@@ -92,17 +113,9 @@ def _blocked(code: str, message: str) -> DatasetReplayResult:
     )
 
 
-def _candidate(
-    receipt: WorkflowExecutionRequest, context: ConsolidationContext
-) -> JsonObject:
-    recipe = receipt.dataset_recipe
-    assert recipe is not None and receipt.task_id
-    nodes = receipt.workflow.get("nodes")
-    if (
-        not isinstance(nodes, list)
-        or len(nodes) != 1
-        or receipt.workflow.get("edges") != []
-    ):
+def _cpu_config(workflow: JsonObject) -> JsonObject:
+    nodes = workflow.get("nodes")
+    if not isinstance(nodes, list) or len(nodes) != 1 or workflow.get("edges") != []:
         raise ValueError("Unsupported Dataset workflow")
     node = nodes[0]
     data = node.get("data") if isinstance(node, dict) else None
@@ -111,6 +124,12 @@ def _candidate(
     config = data.get("config")
     if not isinstance(config, dict):
         raise ValueError("Invalid CPU node")
+    return config
+
+
+def _candidate(run: _Replay, context: ConsolidationContext) -> JsonObject:
+    recipe = run.recipe
+    config = _cpu_config(run.workflow)
     parameters = {k: v for k, v in config.items() if k not in {"command", "param"}}
     parameters["command"] = ""
     if recipe.uses_labeling_gateway:
@@ -133,11 +152,13 @@ def _candidate(
         "/echomind-runs/{graph_run_id}/{stage_run_id}/dataset",
     }
     if recipe.uses_labeling_gateway:
-        runtime["dataflow_credential_task_id"] = receipt.task_id
+        runtime["dataflow_credential_task_id"] = run.credential_task_id
     return _validated_runtime(runtime, context.source_batch)
 
 
-def _finish_live_verification(output: str) -> bytes:
+def _finish_live_verification(
+    output: str, read_split: Callable[[str], bytes] | None = None
+) -> bytes:
     # Account for base64 padding per file plus bounded path/receipt metadata.
     if len(output) > 4 * _MAX_DECODE_BYTES // 3 + _MAX_DECODE_IMAGES * 8192:
         raise ValueError("换批小样超出图片复核大小限制")
@@ -173,7 +194,37 @@ def _finish_live_verification(output: str) -> bytes:
                 image.load()
         except (Image.DecompressionBombError, OSError, SyntaxError) as exc:
             raise ValueError("换批小样图片无法解码") from exc
+    if read_split is not None:
+        _check_train_reader(document, read_split)
     return _LiveVerification.model_validate(document).model_dump_json().encode()
+
+
+def _check_train_reader(document: dict, read_split: Callable[[str], bytes]) -> None:
+    for split in ("train", "val"):
+        count = document.get(f"{split}_rows")
+        if not count:
+            continue
+        name = f"{split}_messages.jsonl"
+        raw = read_split(name)
+        if len(raw) > 8 * 1024 * 1024:
+            raise _TrainReaderIssue("训练或验证 JSONL 超过 8 MiB，请选用更小的小样。")
+        if hashlib.sha256(raw).hexdigest() != document.get(f"{split}_sha256"):
+            raise _TrainReaderIssue(f"{name} 在验证期间发生变化，请重新验证。")
+        try:
+            rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+            loaded = Dataset.from_list(rows)
+        except Exception as exc:
+            raise _TrainReaderIssue(
+                f"{name} 无法用 datasets.Dataset.from_list 整行建表。"
+                "请核对各列及嵌套字段的数据类型。"
+            ) from exc
+        if loaded.num_rows != count:
+            raise _TrainReaderIssue(f"{name} 的行数与沙箱验证结果不同。")
+    document["train_reader_probe"] = {
+        "method": "datasets.Dataset.from_list",
+        "datasets_version": version("datasets"),
+        "pyarrow_version": version("pyarrow"),
+    }
 
 
 def recheck_dataset_replay(
@@ -189,6 +240,7 @@ def recheck_dataset_replay(
         fixed_validation=to_storage_api_path(recipe.fixed_validation_path)
         if recipe.fixed_validation_path
         else None,
+        probe_train_reader=False,
     )
     if isinstance(storage, DatasetReplayReader):
         code, output, error = storage.verify_splits(paths)
@@ -242,11 +294,17 @@ def recheck_dataset_replay(
         ):
             raise ValueError("换批图片小样超过回放上限，请选更小的样本批次")
         raise ValueError("复核失败，请检查小样、训练文件及验证集")
-    return _finish_live_verification(output)
+    return _finish_live_verification(
+        output, lambda name: storage.read(f"{paths.output_dir}/{name}")
+    )
 
 
 class _TrainReaderIssue(ValueError):
     """A bounded, safe diagnostic from the server-owned CPU probe."""
+
+
+class _DatasetSplitIssue(ValueError):
+    """The exported split differs from the approved train-time validation policy."""
 
 
 def _summary(
@@ -256,21 +314,20 @@ def _summary(
     check: Callable[[DatasetRecipeReceipt], bytes],
 ) -> _LiveVerification:
     output = normalize_workspace_path(recipe.output_directory)
-    verifier = [asset for asset in recipe.assets if asset.role == "verifier"]
-    if (
-        len(verifier) != 1
-        or verifier[0].sha256 != hashlib.sha256(_VERIFIER.read_bytes()).hexdigest()
-    ):
-        raise ValueError("Dataset verification implementation changed")
     raw = read(f"{output}/verification.json")
     if len(raw) > 4096:
         raise ValueError("Unexpected validation artifact")
     result = _Verification.model_validate_json(raw)
-    if context.train_uses_validation != bool(result.val_rows) or (
-        not context.train_uses_validation and recipe.fixed_validation_path
+    if context.train_uses_validation and not result.val_rows:
+        raise _DatasetSplitIssue(
+            "未导出验证样本，但当前 Train 绑定了训练中验证集。"
+            "请使用能实际导出验证样本的小批，或复用已确认的固定训练验证集。"
+        )
+    if not context.train_uses_validation and (
+        result.val_rows or recipe.fixed_validation_path
     ):
-        raise ValueError(
-            "Replay validation rows do not match the approved Train inputs"
+        raise _DatasetSplitIssue(
+            "当前 Train 只读取训练集，请按已确认的策略将本批全部导出为训练样本。"
         )
     live = _LiveVerification.model_validate_json(check(recipe))
     if (
@@ -369,28 +426,127 @@ def verify_dataset_replays(
     *,
     train_fields: Mapping[str, str] | None = None,
 ) -> DatasetReplayResult:
-    if not receipts:
+    runs = [
+        _Replay(
+            receipt.task_id, receipt.dataset_recipe, receipt.workflow, receipt.task_id
+        )
+        for receipt in receipts
+        if receipt.task_id is not None and receipt.dataset_recipe is not None
+    ]
+    return _verify_replays(context, runs, read, check, train_fields=train_fields)
+
+
+def _read_local_replay(
+    context: ConsolidationContext, path: str, read: Callable[[str], bytes]
+) -> _Replay:
+    location = PurePosixPath(normalize_workspace_path(path))
+    root = PurePosixPath("/workspace/.pyromind-agent", context.evidence.conversation_id)
+    output = location.parent
+    if location.name != "local-replay.json" or output.parent not in (
+        root / "data_preparation",
+        root / "public_data" / "data-preparation",
+    ):
+        raise ValueError("Local Dataset proof must belong to this conversation.")
+    if str(UUID(output.name)) != output.name:
+        raise ValueError("Local Dataset replay directory must be its UUID.")
+    raw = read(str(location))
+    if len(raw) > 256 * 1024:
+        raise ValueError("Local Dataset proof is too large.")
+    proof = _LocalReplay.model_validate_json(raw)
+    recipe = proof.recipe
+    task_id = context.evidence.dataset.task_id
+    if (
+        str(proof.run_id) != output.name
+        or recipe.replay_of_task_id != task_id
+        or normalize_workspace_path(recipe.output_directory) != str(output)
+    ):
+        raise ValueError("Local Dataset proof does not match the run and source task.")
+    validate_persisted_payload(proof.model_dump(mode="json"))
+    config = _cpu_config(proof.workflow)
+    param = config.get("param")
+    if (
+        recipe.uses_labeling_gateway
+        and param != "DF_API_KEY"
+        or not recipe.uses_labeling_gateway
+        and param not in (None, "")
+    ):
+        raise ValueError("Local Dataset proof cannot contain a credential.")
+    _verify_replay_command(proof.workflow, recipe)
+    return _Replay(str(proof.run_id), recipe, proof.workflow, task_id)
+
+
+def verify_local_dataset_replays(
+    context: ConsolidationContext,
+    paths: tuple[str, ...],
+    read: Callable[[str], bytes] | None,
+    check: Callable[[DatasetRecipeReceipt], bytes] | None,
+    *,
+    train_fields: Mapping[str, str] | None = None,
+) -> DatasetReplayResult:
+    if not paths:
         return DatasetReplayResult()
     if read is None or check is None:
         return _blocked(
             "dataset_replay_storage_unavailable",
             "读取换批验证需要当前用户的 Storage 访问权限。",
         )
+    if not train_fields or (
+        "image_field" not in train_fields
+        and train_fields != {"messages_field": "messages"}
+    ):
+        return _blocked(
+            "dataset_train_reader_missing",
+            f"无法从 Train {context.evidence.train.task_id} 核实训练数据读取契约。",
+        )
+    try:
+        runs = [_read_local_replay(context, path, read) for path in paths]
+    except EvaluationStorageUnavailableError:
+        return _blocked(
+            "dataset_replay_storage_unavailable",
+            "读取换批验证产物暂不可用，请恢复当前用户的 Storage 访问。",
+        )
+    except (ValueError, EvaluationStorageMissingError, FileNotFoundError):
+        return _blocked(
+            "dataset_local_replay_invalid",
+            "本地小样证明须由 SDK 生成，并与当前会话、研发任务和冻结工作流一致。",
+        )
+    return _verify_replays(
+        context, runs, read, check, train_fields=train_fields, local=True
+    )
+
+
+def _verify_replays(
+    context: ConsolidationContext,
+    runs: list[_Replay],
+    read: Callable[[str], bytes] | None,
+    check: Callable[[DatasetRecipeReceipt], bytes] | None,
+    *,
+    train_fields: Mapping[str, str] | None,
+    local: bool = False,
+) -> DatasetReplayResult:
+    if not runs:
+        return DatasetReplayResult()
+    if read is None or check is None:
+        return _blocked(
+            "dataset_replay_storage_unavailable",
+            "读取换批验证需要当前用户的 Storage 访问权限。",
+        )
+    label = "本地小样" if local else "小样任务"
     latest: _Sample | None = None
     latest_runtime: JsonObject = {}
     latest_key = ""
     mismatches = False
-    for receipt in reversed(receipts):
-        recipe = receipt.dataset_recipe
-        assert recipe is not None and receipt.task_id
+    split_issue = None
+    for run in reversed(runs):
+        recipe = run.recipe
         try:
-            runtime = _candidate(receipt, context)
+            runtime = _candidate(run, context)
             key = _replay_key(recipe, context, read, runtime)
             if latest and (
                 key != latest_key
-                or normalize_workspace_path(latest.recipe.source_path)
+                or normalize_workspace_path(latest.run.recipe.source_path)
                 == normalize_workspace_path(recipe.source_path)
-                or latest.recipe.output_directory == recipe.output_directory
+                or latest.run.recipe.output_directory == recipe.output_directory
             ):
                 continue
             proof = _summary(recipe, context, read, check)
@@ -408,13 +564,20 @@ def verify_dataset_replays(
                     if issue:
                         return _blocked(
                             "dataset_train_fields_mismatch",
-                            f"小样任务 {receipt.task_id} 的 {issue}。"
+                            f"{label} {run.identity} 的 {issue}。"
                             f"请按 Train {context.evidence.train.task_id} 的字段修正 "
                             "Dataset 导出，并用修正后的配方复核两批小样。",
                         )
+        except _DatasetSplitIssue as exc:
+            split_issue = _blocked(
+                "dataset_validation_split_mismatch", f"{label} {run.identity}：{exc}"
+            )
+            if latest is None:
+                return split_issue
+            continue
         except _TrainReaderIssue as exc:
             return _blocked(
-                "dataset_train_reader_failed", f"小样任务 {receipt.task_id}：{exc}"
+                "dataset_train_reader_failed", f"{label} {run.identity}：{exc}"
             )
         except EvaluationStorageUnavailableError:
             return _blocked(
@@ -425,12 +588,12 @@ def verify_dataset_replays(
             if not latest:
                 return _blocked(
                     "dataset_replay_invalid",
-                    "最新成功任务的源数据、导出文件或校验脚本与保存的回放结果不匹配。",
+                    f"最新{label}的源数据、导出文件或校验脚本与保存的回放结果不匹配。",
                 )
             mismatches = True
             continue
         if latest is None:
-            latest = _Sample(receipt.task_id, recipe, proof)
+            latest = _Sample(run, proof)
             latest_key, latest_runtime = key, runtime
             continue
         if (
@@ -454,8 +617,10 @@ def verify_dataset_replays(
                 f"{latest_runtime['command_template']}\n"
                 f'test "$(sha256sum {path} | cut -c1-64)" = {proof.val_sha256}'
             )
+        identities = (run.identity, latest.run.identity)
         return DatasetReplayResult(
             runtime=latest_runtime,
+            local_assets=latest.run.recipe.assets if local else (),
             proof=ConsolidationDatasetReplay(
                 batch_label_source=recipe.batch_label_source,
                 batch_validation_source=(
@@ -471,7 +636,8 @@ def verify_dataset_replays(
                     latest.summary.train_reader_probe,
                 ),
                 dataset_runtime_sha256=canonical_sha256(latest_runtime),
-                task_ids=(receipt.task_id, latest.task_id),
+                task_ids=() if local else identities,
+                local_run_ids=identities if local else (),
                 source_kinds=(proof.source_kind, latest.summary.source_kind),
                 source_fingerprints=(proof.source_sha256, latest.summary.source_sha256),
                 train_fingerprints=(
@@ -483,10 +649,12 @@ def verify_dataset_replays(
             ),
         )
     assert latest is not None
+    if split_issue is not None:
+        return split_issue
     message = ("另一次回放产物校验失败。" if mismatches else "") + (
         "请用相同配方及不同的小批输入重放。"
         "至少一批须能按图片相对路径和内容，或原始 JSONL 记录，"
-        f"追溯到 Project 已确认的源数据。已核对平台任务 {latest.task_id}。"
+        f"追溯到 Project 已确认的源数据。已核对{label} {latest.run.identity}。"
     )
     return _blocked("dataset_replay_required", message)
 

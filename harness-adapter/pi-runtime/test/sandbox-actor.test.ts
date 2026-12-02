@@ -32,6 +32,7 @@ test("terminal passes SDK env as data, reads all final pages and preserves nonze
   let id = "";
   t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
     const url = actorUrl(input, init);
+    if (url.pathname === "/proxy/readyz") return new Response(null);
     if (url.pathname === "/proxy/exec") {
       assert.equal(init.method, "POST");
       const request = JSON.parse(String(init.body));
@@ -64,6 +65,7 @@ test("aborting an Actor command confirms remote cancellation using the same run 
   t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
     const url = actorUrl(input, init);
     routes.push(url.pathname);
+    if (url.pathname === "/proxy/readyz") return new Response(null);
     if (url.pathname === "/proxy/exec") {
       id = JSON.parse(String(init.body)).run_id;
       controller.abort();
@@ -75,7 +77,7 @@ test("aborting an Actor command confirms remote cancellation using the same run 
   await assert.rejects(terminal.exec("sleep 30", ".", { signal: controller.signal, onData() {} }),
     (error: unknown) => error instanceof SandboxTerminalExecutionError &&
       error.execution.error_code === "aborted" && error.execution.stopped);
-  assert.deepEqual(routes, ["/proxy/exec", "/proxy/exec/" + id + "/cancel", "/proxy/exec/" + id]);
+  assert.deepEqual(routes, ["/proxy/readyz", "/proxy/exec", "/proxy/exec/" + id + "/cancel", "/proxy/exec/" + id]);
 });
 
 test("workflow plan files use the Actor file API, creating missing parents and preserving bytes", async (t) => {
@@ -85,6 +87,7 @@ test("workflow plan files use the Actor file API, creating missing parents and p
   t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
     const url = actorUrl(input, init);
     requests.push((init.method ?? "GET") + " " + url.pathname);
+    if (url.pathname === "/proxy/readyz") return new Response(null);
     if (url.pathname === "/proxy/exec") {
       const request = JSON.parse(String(init.body));
       assert.deepEqual(request.command, ["mkdir", "-p", "--", endpoint.workspacePath + "/public_data/lane/public_data"]);
@@ -103,7 +106,7 @@ test("workflow plan files use the Actor file API, creating missing parents and p
     { read: unexpected, access: unexpected, write: unexpected }, { endpoints });
   await files.write(path, bytes);
   assert.deepEqual(await files.read(path), bytes);
-  assert.deepEqual(requests, ["PUT /proxy/files", "POST /proxy/exec", "PUT /proxy/files", "GET /proxy/files"]);
+  assert.deepEqual(requests, ["PUT /proxy/files", "GET /proxy/readyz", "POST /proxy/exec", "PUT /proxy/files", "GET /proxy/files"]);
 });
 
 test("an unavailable fixed Actor fails this call and resolves again on the next one", async () => {
@@ -123,18 +126,146 @@ test("an unavailable fixed Actor fails this call and resolves again on the next 
 test("a lost Actor launch response is recovered by run ID without a second launch", async (t) => {
   let id = "";
   let launches = 0;
+  let polls = 0;
   t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
     const url = actorUrl(input, init);
+    if (url.pathname === "/proxy/readyz") return new Response(null);
     if (init.method === "POST") {
       launches++;
       id = JSON.parse(String(init.body)).run_id;
       throw new TypeError("fetch failed");
     }
     assert.equal(url.pathname, "/proxy/exec/" + id);
+    if (++polls <= 2) throw new TypeError("fetch failed");
     return runState(id, "succeeded");
   });
   const terminal = new LazySandboxTerminalOperations(new SandboxEndpointSession(async () => endpoint));
   const result = await terminal.exec("echo one", ".", { onData() {} });
   assert.equal(result.exitCode, 0);
   assert.equal(launches, 1);
+  assert.equal(polls, 3);
+});
+
+test("terminal waits for Actor recovery before launching a command", async (t) => {
+  let probes = 0;
+  let launches = 0;
+  t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
+    const url = actorUrl(input, init);
+    if (url.pathname === "/proxy/readyz") {
+      probes++;
+      if (probes === 1) throw new TypeError("fetch failed");
+      if (probes === 2) return new Response(null, { status: 503 });
+      if (probes === 3) throw new DOMException("request timed out", "TimeoutError");
+      return new Response(null);
+    }
+    assert.equal(probes, 4);
+    assert.equal(url.pathname, "/proxy/exec");
+    launches++;
+    return runState(JSON.parse(String(init.body)).run_id, "succeeded");
+  });
+  const terminal = new LazySandboxTerminalOperations(new SandboxEndpointSession(async () => endpoint));
+  assert.equal((await terminal.exec("echo one", ".", { onData() {} })).exitCode, 0);
+  assert.equal(launches, 1);
+});
+
+test("polling survives repeated outages without replaying output or the command", async (t) => {
+  let id = "";
+  let launches = 0;
+  let polls = 0;
+  t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
+    const url = actorUrl(input, init);
+    if (url.pathname === "/proxy/readyz") return new Response(null);
+    if (url.pathname === "/proxy/exec") {
+      launches++;
+      id = JSON.parse(String(init.body)).run_id;
+      return runState(id, "running", Buffer.from("first"));
+    }
+    assert.equal(url.pathname, "/proxy/exec/" + id);
+    assert.equal(url.searchParams.get("stdout_offset"), "5");
+    assert.equal(url.searchParams.get("stderr_offset"), "0");
+    polls++;
+    if (polls === 1) throw new TypeError("fetch failed");
+    if (polls === 2) return new Response(null, { status: 502 });
+    if (polls === 3) return new Response(null, { status: 429 });
+    if (polls === 4) return new Response(new ReadableStream({
+      start(controller) { controller.error(new TypeError("terminated")); },
+    }));
+    return runState(id, "succeeded", Buffer.from("last"), 9);
+  });
+  const terminal = new LazySandboxTerminalOperations(new SandboxEndpointSession(async () => endpoint));
+  const output: Buffer[] = [];
+  const result = await terminal.exec("run", ".", { onData: (chunk) => output.push(chunk) });
+  assert.equal(result.exitCode, 0);
+  assert.equal(Buffer.concat(output).toString(), "firstlast");
+  assert.equal(launches, 1);
+  assert.equal(polls, 5);
+});
+
+test("cancellation interrupts Actor recovery before any command is launched", async (t) => {
+  const controller = new AbortController();
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
+    assert.equal(actorUrl(input, init).pathname, "/proxy/readyz");
+    requests++;
+    setImmediate(() => controller.abort());
+    throw new TypeError("fetch failed");
+  });
+  const terminal = new LazySandboxTerminalOperations(new SandboxEndpointSession(async () => endpoint));
+  await assert.rejects(terminal.exec("run", ".", { signal: controller.signal, onData() {} }),
+    (error: unknown) => error instanceof SandboxTerminalExecutionError &&
+      error.execution.error_code === "aborted" && !error.execution.started && error.execution.stopped);
+  assert.equal(requests, 1);
+});
+
+test("a rejected Actor readiness probe fails without retrying or canceling a run", async (t) => {
+  for (const status of [401, 403, 404]) {
+    let requests = 0;
+    const fetch = t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
+      assert.equal(actorUrl(input, init).pathname, "/proxy/readyz");
+      requests++;
+      return new Response(null, { status });
+    });
+    const terminal = new LazySandboxTerminalOperations(new SandboxEndpointSession(async () => endpoint));
+    await assert.rejects(terminal.exec("run", ".", { onData() {} }),
+      (error: unknown) => error instanceof SandboxTerminalExecutionError &&
+        !error.execution.started && error.execution.stopped);
+    assert.equal(requests, 1);
+    fetch.mock.restore();
+  }
+});
+
+test("a persistent Actor outage exhausts recovery without starting a command", async (t) => {
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", (ms: number) => timeout(ms === 30_000 ? 30 : ms));
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
+    assert.equal(actorUrl(input, init).pathname, "/proxy/readyz");
+    requests++;
+    return new Response(null, { status: 503 });
+  });
+  const terminal = new LazySandboxTerminalOperations(new SandboxEndpointSession(async () => endpoint));
+  await assert.rejects(terminal.exec("run", ".", { onData() {} }),
+    (error: unknown) => error instanceof SandboxTerminalExecutionError &&
+      !error.execution.started && error.execution.stopped);
+  assert.equal(requests, 1);
+});
+
+test("an uncertain launch is canceled when its run cannot be recovered", async (t) => {
+  let id = "";
+  const routes: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
+    const url = actorUrl(input, init);
+    routes.push(url.pathname);
+    if (url.pathname === "/proxy/readyz") return new Response(null);
+    if (url.pathname === "/proxy/exec") {
+      id = JSON.parse(String(init.body)).run_id;
+      return new Response(null, { status: 408 });
+    }
+    return url.pathname.endsWith("/cancel") ? runState(id, "canceled") : new Response(null, { status: 404 });
+  });
+  const terminal = new LazySandboxTerminalOperations(new SandboxEndpointSession(async () => endpoint));
+  await assert.rejects(terminal.exec("run", ".", { onData() {} }),
+    (error: unknown) => error instanceof SandboxTerminalExecutionError &&
+      error.execution.started && error.execution.stopped);
+  assert.deepEqual(routes, ["/proxy/readyz", "/proxy/exec", "/proxy/exec/" + id, "/proxy/exec/" + id + "/cancel"]);
 });

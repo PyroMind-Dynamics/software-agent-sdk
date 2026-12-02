@@ -3,28 +3,35 @@
 import asyncio
 import json
 from dataclasses import replace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from pyromind_agent_server.external_task_registry import WorkflowExternalTaskRegistry
+from pyromind_common.platform.workflows import submit_workflow
+from pyromind_runtime.application import conversation_runtime
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
-from pyromind_runtime.application.plan_execution import plan_executions
+from pyromind_runtime.application.plan_execution import PLAN_PATH, plan_executions
 from pyromind_runtime.application.preparation import Preparations
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.preparation import PreparationPolicy, ProjectView
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.domain.snapshot import ExternalTaskState
-from pyromind_runtime.domain.task_correlation import TaskCorrelation
+from pyromind_runtime.domain.task_correlation import (
+    ProjectTaskReference,
+    TaskCorrelation,
+)
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.ports.harness import SessionSpec
+from pyromind_runtime.ports.storage import EvaluationStorage
 
 from .fake_adapter import FakeAdapter
 from .test_preparation import (
     preparation_setup as preparation_setup,
     ready_request as ready_request,
 )
+from .test_version_integration import version_runtime as version_runtime
 from .test_workflow_execution import _runtime
 
 
@@ -311,6 +318,242 @@ async def test_training_waits_for_baseline_execution_and_only_consumed_reports(
     assert notification.blocks_origin_turn is False
 
 
+async def test_training_waits_for_successful_dataset_retry(
+    sdk_project_runtime, monkeypatch
+):
+    runtime, context, active_project = sdk_project_runtime
+    project = ProjectView.model_validate(
+        {
+            **active_project.model_dump(),
+            "plan": {
+                "stages": [
+                    {"id": "dataset", "kind": "dataset", "name": "Dataset"},
+                    {"id": "train", "kind": "train", "name": "Train"},
+                ],
+                "tasks": [
+                    {
+                        "id": "prelabel",
+                        "kind": "clean_label",
+                        "stage_id": "dataset",
+                        "name": "Prelabel and export",
+                        "outputs": [
+                            {"name": "messages", "kind": "dataset"},
+                            {"name": "dataset_report", "kind": "report"},
+                        ],
+                    },
+                    {
+                        "id": "sft",
+                        "stage_id": "train",
+                        "name": "Train",
+                        "inputs": [
+                            {
+                                "name": "train_messages",
+                                "task_id": "prelabel",
+                                "output_name": "messages",
+                            }
+                        ],
+                    },
+                ],
+            },
+        }
+    )
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    scope = project.conversation_id
+    store = runtime._store(scope)
+
+    async def contexts():
+        environment = await runtime.platform_sdk_context(scope, context)
+        return {
+            entry["task_id"]: entry
+            for entry in json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])
+        }
+
+    def record_dataset(task_id, status):
+        runtime.register_external_task(
+            scope, {"task_id": task_id, "kind": "data_preparation", "status": status}
+        )
+        run = runtime._ensure_plan_attempt(store, project, "prelabel")
+        assert run is not None
+        runtime._record_execution(store, run.with_platform_binding(task_id, (task_id,)))
+
+    record_dataset("dataset-1", "failed")
+    failed = runtime._plan_attempt(store.load_snapshot(), project, "prelabel")
+    assert failed is not None
+    runtime._record_execution(store, failed.model_copy(update={"state": "succeeded"}))
+    train = (await contexts())["sft"]
+    assert train["blocked_by"] == ["prelabel"]
+    assert not train["out_ids"]
+    with pytest.raises(ValueError, match="Unfinished execution.*prelabel"):
+        await runtime.bind_plan_submission(scope, "sft", 1, context)
+
+    (retry,) = plan_executions(
+        project,
+        [
+            {
+                "id": "prelabel",
+                "stage_id": "dataset",
+                "attempt": 2,
+                "business_status": "pending",
+            }
+        ],
+    )
+    runtime._record_execution(store, retry)
+    assert (await contexts())["sft"]["blocked_by"] == ["prelabel"]
+    runtime._record_execution(store, retry.model_copy(update={"state": "succeeded"}))
+    assert (await contexts())["sft"]["blocked_by"] == ["prelabel"]
+    runtime._record_execution(store, retry)
+    record_dataset("dataset-2", "succeeded")
+    succeeded = runtime._plan_attempt(store.load_snapshot(), project, "prelabel")
+    assert succeeded is not None
+    assert (await contexts())["sft"]["blocked_by"] == ["prelabel"]
+    runtime._record_execution(
+        store,
+        succeeded.model_copy(
+            update={
+                "report_state": "registering",
+                "execution_outputs": {"messages": "/workspace/retry/train.jsonl"},
+            }
+        ),
+    )
+    assert (await contexts())["sft"]["out_ids"]
+    assert await runtime.bind_plan_submission(scope, "sft", 1, context) is None
+
+
+async def test_train_callback_dispatches_eval_with_verified_output_before_report(
+    sdk_project_runtime, version_runtime, monkeypatch
+):
+    runtime, context, original = sdk_project_runtime
+    project = ProjectView.model_validate(
+        {
+            **original.model_dump(),
+            "plan": {
+                "stages": [
+                    {"id": "train", "kind": "train", "name": "Train"},
+                    {"id": "eval", "kind": "eval", "name": "Eval"},
+                ],
+                "resources": [
+                    {"id": "val", "name": "Val", "storage_path": "/workspace/val.jsonl"}
+                ],
+                "tasks": [
+                    {
+                        "id": "train",
+                        "stage_id": "train",
+                        "name": "SFT",
+                        "outputs": [
+                            {"name": "trained_model", "kind": "model"},
+                            {"name": "train_report", "kind": "report"},
+                        ],
+                    },
+                    {
+                        "id": "eval",
+                        "stage_id": "eval",
+                        "name": "Eval",
+                        "inputs": [
+                            {
+                                "name": "model",
+                                "task_id": "train",
+                                "output_name": "trained_model",
+                            },
+                            {"name": "dataset", "resource_id": "val"},
+                        ],
+                    },
+                ],
+            },
+        }
+    )
+    scope = project.conversation_id
+    active = runtime._active[scope]
+    active.context = replace(context, authorization="Bearer fixture")
+    adapter = active.adapter
+    assert isinstance(adapter, FakeAdapter)
+    report_pending = asyncio.Event()
+
+    async def wait_for_report(*_args, **_kwargs):
+        await report_pending.wait()
+
+    monkeypatch.setattr(adapter, "prepare_project_report", AsyncMock(), raising=False)
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    monkeypatch.setattr(runtime, "_register_plan_delivery", wait_for_report)
+    runtime.versions = version_runtime[0].versions
+    runtime._observation_storage_factory = lambda _: Mock(spec=EvaluationStorage)
+    runtime._accepted_node_output_reader = AsyncMock()
+    outputs = {"trained_model": "/workspace/train/final_model"}
+    proof = AsyncMock(side_effect=[ValueError("model not visible yet"), outputs])
+    monkeypatch.setattr(conversation_runtime, "verified_sdk_train_outputs", proof)
+    store = runtime._store(scope)
+    plan = runtime.conversation_root / scope / PLAN_PATH
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text(
+        json.dumps(
+            {
+                "tasks": [
+                    {
+                        "id": "train",
+                        "stage_id": "train",
+                        "business_status": "in_progress",
+                    }
+                ]
+            }
+        )
+    )
+    train = runtime._ensure_plan_attempt(store, project, "train")
+    assert train is not None
+    runtime._record_execution(store, train.with_platform_binding("1548", ("1548",)))
+    correlation = store.issue_task_correlation(
+        TaskCorrelation(
+            conversation_id=scope,
+            task_kind="workflow_run",
+            cluster=project.cluster,
+            execution=ProjectTaskReference(
+                project_id=project.project_id,
+                task_id="train",
+                plan_sequence=project.plan_sequence,
+                attempt=1,
+            ),
+        )
+    )
+    runtime.register_external_task(
+        scope,
+        {
+            "task_id": "1548",
+            "kind": "workflow_run",
+            "status": "running",
+            "correlation": correlation.model_dump(mode="json"),
+        },
+    )
+    assert not any(
+        q.get("task_id", "").endswith(":eval")
+        for q in store.load_snapshot().experiment_queue or ()
+    )
+    await runtime.deliver_external_task_status(
+        scope,
+        task_id="1548",
+        status="Succeeded",
+        correlation=correlation,
+        trusted_platform=True,
+    )
+    for _ in range(100):
+        delayed = runtime._plan_attempt(store.load_snapshot(), project, "train")
+        if delayed and delayed.waiting_reason == "model not visible yet":
+            break
+        await asyncio.sleep(0.01)
+    else:
+        pytest.fail("model discovery failure was not surfaced")
+    (terminal,) = store.load_snapshot().external_tasks
+    await runtime._resume_archived_project_task(store, active.context, terminal)
+    registered = runtime._plan_attempt(store.load_snapshot(), project, "train")
+    assert registered is not None
+    assert registered.state == "succeeded" and registered.execution_outputs == outputs
+    assert (
+        registered.waiting_reason is None and registered.report_state == "registering"
+    )
+    assert await runtime._capture_plan_progress(active, store)
+    assert proof.await_count == 2
+    assert [job["task_id"] for job in store.load_snapshot().experiment_queue or ()] == [
+        f"project-continue:{project.project_id}:eval"
+    ]
+
+
 async def test_sdk_context_is_stable_without_a_submission_ledger_and_survives_restart(
     tmp_path,
 ):
@@ -434,6 +677,62 @@ async def test_tampered_sdk_addresses_cannot_adopt_unknown_tasks(tmp_path, chang
             await runtime.platform_sdk_context(scope, replace(context, user_id="other"))
     finally:
         await runtime.close()
+
+
+async def test_consolidation_turn_only_gets_sandbox_sdk_context(
+    sdk_project_runtime, monkeypatch
+):
+    runtime, context, project = sdk_project_runtime
+    scope = project.conversation_id
+    store = runtime._store(scope)
+    normal = await runtime.platform_sdk_context(scope, context)
+    command_id = f"consolidation-{'1' * 64}-dataset-{'2' * 20}-1"
+    store.append(
+        ProductEvent(
+            conversation_id=scope,
+            type="message.started",
+            event_id="local-replay-request",
+            run_id="repair-run",
+            payload={
+                "role": "user",
+                "message_id": "repair-message",
+                "command_id": command_id,
+            },
+        )
+    )
+    for run_id in ("repair-run", "later-development-run"):
+        store.append(
+            ProductEvent(
+                conversation_id=scope,
+                type="status.changed",
+                event_id=f"status:{run_id}",
+                run_id=run_id,
+                payload={"status": "running"},
+            )
+        )
+        current = await runtime.platform_sdk_context(scope, context)
+        assert (
+            current["PYROMIND_TASK_ASSOCIATIONS"]
+            == normal["PYROMIND_TASK_ASSOCIATIONS"]
+        )
+        entries = json.loads(current["PYROMIND_PROJECT_EXECUTIONS"])
+        assert entries
+        if run_id == "repair-run":
+            assert json.loads(current["PYROMIND_TASK_CONTEXTS"]) == {}
+            assert all(entry["out_ids"] == {} for entry in entries)
+            monkeypatch.setenv(
+                "PYROMIND_TASK_CONTEXTS", current["PYROMIND_TASK_CONTEXTS"]
+            )
+            previous_out_id = json.loads(normal["PYROMIND_TASK_CONTEXTS"])[
+                "workflow_run"
+            ]
+            client = Mock()
+            with pytest.raises(ValueError, match="does not allow Studio submissions"):
+                submit_workflow(client, {"name": "unused"}, out_id=previous_out_id)
+            client.studio.create.assert_not_called()
+        else:
+            assert correlation(current).origin_run_id == run_id
+            assert any(entry["out_ids"] for entry in entries)
 
 
 async def test_project_callbacks_bind_all_shards_and_preserve_a_newer_attempt(

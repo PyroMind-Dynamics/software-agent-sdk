@@ -48,7 +48,7 @@ def visible_chat_event(event: ProductEvent) -> ProductEvent:
 def ready_report_messages(
     snapshot: ConversationSnapshot, artifacts: tuple[ArtifactVersion, ...]
 ) -> Iterator[tuple[ArtifactVersion, str]]:
-    """Select each ready, bound report once, even when a callback is replayed."""
+    """Select one delivery notice per stage and plan revision."""
     sent = {
         item.execution_notice.target_id
         for item in snapshot.timeline
@@ -64,7 +64,9 @@ def ready_report_messages(
         for item in snapshot.experiment_queue or ()
         if isinstance(task_id := item.get("task_id"), str)
     }
-    titles = {}
+    reports = {item.id: item for item in artifacts if item.state == "ready"}
+    titles: dict[str, str] = {}
+    stages: dict[str, tuple[str, int | None, str]] = {}
     for run in snapshot.experiment_executions or ():
         if run.role_id != "main" or not run.report_required:
             continue
@@ -75,25 +77,42 @@ def ready_report_messages(
             "eval": "Eval",
         }.get(str((run.stage_snapshot or {}).get("kind")))
         title = f"{node} · {run.task_name}" if node else run.task_name
+        stage = (run.project_id, run.plan_sequence, run.stage_id or run.run_id)
         for identity in run.registered_report_ids:
-            titles[identity] = (title, [run.plan_sequence, run.run_id])
+            report = reports.get(identity)
+            if report and report.manifest.summary.get("plan_execution") != [
+                run.plan_sequence,
+                run.run_id,
+            ]:
+                continue
+            stages[identity] = stage
+            titles[identity] = title
     for job in snapshot.stage_analyses:
         if job.status == "ready" and job.report_version_id:
-            titles.setdefault(job.report_version_id, (f"{job.stage_id} 阶段分析", None))
+            stages.setdefault(
+                job.report_version_id, (job.project_id, job.plan_sequence, job.stage_id)
+            )
+            if not any(report_id in titles for report_id in job.report_ids):
+                titles.setdefault(job.report_version_id, f"{job.stage_id} 阶段分析")
+    notified = {
+        stage
+        for identity, stage in stages.items()
+        if identity in sent
+        or REPORT_HANDOFF_PREFIX + identity in pending
+        or REPORT_HANDOFF_PREFIX + identity in dispatched
+    }
     for artifact in sorted(artifacts, key=lambda item: item.created_at):
         if (
             artifact.kind != "report"
             or artifact.state != "ready"
-            or REPORT_HANDOFF_PREFIX + artifact.id in pending
-            or REPORT_HANDOFF_PREFIX + artifact.id in dispatched
-            or artifact.id in sent
             or artifact.id not in titles
         ):
             continue
-        title, binding = titles[artifact.id]
-        if binding and artifact.manifest.summary.get("plan_execution") != binding:
+        stage = stages[artifact.id]
+        if stage in notified:
             continue
-        yield artifact, title
+        notified.add(stage)
+        yield artifact, titles[artifact.id]
 
 
 def report_handoff_instruction(

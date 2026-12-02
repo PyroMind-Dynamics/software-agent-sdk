@@ -1,3 +1,5 @@
+from unittest.mock import AsyncMock
+
 import pytest
 
 from pyromind_runtime.application.plan_execution import (
@@ -6,7 +8,12 @@ from pyromind_runtime.application.plan_execution import (
     plan_executions,
     with_platform_states,
 )
-from pyromind_runtime.application.sdk_execution_metadata import verified_plan_retries
+from pyromind_runtime.application.sdk_execution_metadata import (
+    verified_plan_retries,
+    verified_sdk_train_outputs,
+)
+from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, ExternalTaskState
 from pyromind_runtime.domain.task_correlation import (
@@ -44,6 +51,162 @@ def sft_graph(output_root, train_file):
             for src, port, dst, slot in links
         ],
     }
+
+
+@pytest.mark.parametrize(
+    ("scenario", "value"),
+    [
+        ("adapter", "/target-workspace/run/adapter/final_model"),
+        ("merged", "/workspace/run/merged"),
+        ("invalid", "/workspace/other/adapter/final_model"),
+        ("missing", "/workspace/run/adapter/final_model"),
+        ("wrong_base", "/workspace/run/adapter/final_model"),
+        ("empty", "/workspace/run/adapter/final_model"),
+        ("failed", None),
+        ("unverified", None),
+    ],
+)
+async def test_train_output_requires_exact_platform_port_and_storage(
+    tmp_path, scenario, value
+):
+    project = ProjectView.model_validate(
+        {
+            "project_id": "p",
+            "conversation_id": "c",
+            "plan_sequence": 4,
+            "creation_command_id": "create",
+            "cluster": "cn-east-1",
+            "plan": {
+                "stages": [{"id": "train", "name": "Train", "kind": "train"}],
+                "tasks": [
+                    {
+                        "id": "train_run",
+                        "stage_id": "train",
+                        "name": "SFT",
+                        "outputs": [{"name": "trained_model", "kind": "model"}],
+                    }
+                ],
+            },
+        }
+    )
+    (run,) = plan_executions(
+        project,
+        [{"id": "train_run", "stage_id": "train", "business_status": "in_progress"}],
+    )
+    run = run.with_platform_binding("1548", ("1548",))
+    store = FileProductStore(tmp_path)
+    snapshot = ConversationSnapshot.model_validate(
+        {"conversation_id": "c", "capabilities": {}}
+    )
+    store.create(snapshot, user_id="owner")
+    store.append(
+        ProductEvent(
+            conversation_id="c",
+            type="experiment_execution.changed",
+            payload={"execution": run.model_dump(mode="json")},
+        )
+    )
+    corr = store.issue_task_correlation(
+        TaskCorrelation(
+            conversation_id="c",
+            task_kind="workflow_run",
+            cluster=project.cluster,
+            execution=ProjectTaskReference(
+                project_id="p", plan_sequence=4, task_id="train_run", attempt=1
+            ),
+        )
+    )
+    terminal = ExternalTaskState(
+        task_id="1548",
+        kind="workflow_run",
+        correlation=corr,
+        status="failed" if scenario == "failed" else "succeeded",
+        submitted_at="2026-11-30T10:00:00Z",
+        updated_at="2026-11-30T10:01:00Z",
+    )
+    store.append(
+        ProductEvent(
+            conversation_id="c",
+            type="external_task.submitted",
+            payload=terminal.model_dump(mode="json"),
+        )
+    )
+    graph = sft_graph("/workspace/run", "/workspace/rows")
+    if scenario != "merged":
+        graph["nodes"].pop()
+        graph["edges"].pop()
+    receipt = WorkflowExecutionRequest(
+        request_id="sdk:1548",
+        task_id="1548",
+        correlation=corr,
+        conversation_id="c",
+        status="submitted",
+        workflow=graph,
+        workflow_path="version://1548",
+        fingerprint="hash",
+        summary={} if scenario == "unverified" else {"metadata_source": "studio_task"},
+    )
+    store.save_workflow_execution_request(receipt, expected_revision=None)
+    context = RequestContext(
+        user_id="owner", cookie="session=owner", x_cluster=project.cluster
+    )
+    read_output = AsyncMock(return_value=value)
+    if scenario == "merged":
+        index = b'{"weight_map":{"layer":"model-1.safetensors"}}'
+        objects = {
+            "/run/merged/config.json": b'{"model_type":"qwen"}',
+            "/run/merged/model.safetensors.index.json": index,
+            "/run/merged/model-1.safetensors": b"model",
+        }
+    else:
+        config = (
+            b'{"base_model_name_or_path":"/other-base"}'
+            if scenario == "wrong_base"
+            else b'{"base_model_name_or_path":"/workspace/base"}'
+        )
+        objects = {
+            "/run/adapter/final_model/adapter_config.json": config,
+            "/run/adapter/final_model/adapter_model.safetensors": b""
+            if scenario == "empty"
+            else b"model",
+        }
+    if scenario == "missing":
+        objects.pop("/run/adapter/final_model/adapter_model.safetensors")
+
+    class Storage:
+        def list(self, prefix: str) -> set[str]:
+            return {
+                key.rsplit("/", 1)[1]
+                for key in objects
+                if key.rsplit("/", 1)[0] == prefix
+            }
+
+        def read(self, path: str) -> bytes:
+            return objects[path]
+
+        def read_evidence_range(self, path: str, offset: int, size: int) -> bytes:
+            assert size <= (64 * 1024 if path.endswith(".json") else 1)
+            return objects[path][offset : offset + size]
+
+    async def resolve():
+        return await verified_sdk_train_outputs(
+            store, project, run, context, lambda _: Storage(), read_output
+        )
+
+    if scenario in {"failed", "unverified"}:
+        assert await resolve() is None
+        read_output.assert_not_awaited()
+    elif scenario in {"invalid", "missing", "wrong_base", "empty"}:
+        with pytest.raises(ValueError, match="输出目录内|缺少权重|基座模型|权重为空"):
+            await resolve()
+    else:
+        expected_path, node, port = (
+            ("/workspace/run/merged", "merge", "merged_model_path")
+            if scenario == "merged"
+            else ("/workspace/run/adapter/final_model", "sft", "model_output_path")
+        )
+        assert await resolve() == {"trained_model": expected_path}
+        read_output.assert_awaited_once_with("1548", node, port, context)
 
 
 @pytest.mark.parametrize(

@@ -36,6 +36,10 @@ from pyromind_runtime.domain.versions import ArtifactVersion
 logger = logging.getLogger(__name__)
 
 PLAN_PATH = "public_data/workflowPLAN.json"
+INVALID_PLAN_STATUS = (
+    "工作流任务的 business_status 无效。请使用 pending、in_progress、"
+    "blocked、completed 或 failed。"
+)
 _BUSINESS_STATES = {
     "pending": "queued",
     "in_progress": "preparing",
@@ -43,6 +47,14 @@ _BUSINESS_STATES = {
     "completed": "succeeded",
     "failed": "failed",
 }
+
+
+def _business_status(row: dict) -> object:
+    status = row.get("business_status")
+    # Historical agents recorded the SDK's temporary dependency gate in the ledger.
+    return "pending" if status == "pending_execution_context" else status
+
+
 _RUNTIME_TASK_FIELDS = (
     "business_status",
     "blocked_by",
@@ -116,11 +128,13 @@ def plan_executions(
         run_id = _plan_run_id(
             f"{project.project_id}:{task.id}", row, history.get(task.id, [])
         )
-        status = row.get("business_status")
-        if (
-            run_id is None
-            or not isinstance(status, str)
-            or status not in _BUSINESS_STATES
+        status = _business_status(row)
+        if run_id is None or status is None or status == "ready_blocked":
+            continue
+        state = _BUSINESS_STATES.get(status) if isinstance(status, str) else None
+        if state is None and any(
+            run.run_id == run_id and run.state not in {"queued", "needs_input"}
+            for run in history.get(task.id, ())
         ):
             continue
         report_id = row.get("report_version_id")
@@ -160,12 +174,16 @@ def plan_executions(
             task_name=task.name,
             role_id="main",
             intent="execute",
-            state=_BUSINESS_STATES[status],
+            state=state or "needs_input",
             report_state="not_started",
             report_required=task.report_output is not None,
-            waiting_reason=row.get("next_action")
-            if status == "blocked" and isinstance(row.get("next_action"), str)
-            else None,
+            waiting_reason=(
+                INVALID_PLAN_STATUS
+                if state is None
+                else row.get("next_action")
+                if status == "blocked" and isinstance(row.get("next_action"), str)
+                else None
+            ),
         )
         if report and (task.report_output is None or not require_canonical_delivery):
             run = with_plan_report(run, report)
@@ -283,6 +301,23 @@ def delivery_rows(
                 "evidence_paths": list(
                     dict.fromkeys([*run.report_input_paths, *extra])
                 ),
+            }
+        if (
+            run.state == "succeeded"
+            and run.execution_outputs
+            and row.get("business_status") not in {"blocked", "failed"}
+        ):
+            verified = row.get("verified_outputs")
+            row = {
+                **row,
+                "id": task_id,
+                "stage_id": run.stage_id,
+                "attempt": run.plan_attempt or 1,
+                "business_status": "completed",
+                "verified_outputs": {
+                    **(verified if isinstance(verified, dict) else {}),
+                    **run.execution_outputs,
+                },
             }
         if (
             run.delivery_outputs
@@ -606,6 +641,9 @@ def plan_evidence_instruction(project: ProjectView) -> str:
         "For analysis tasks with a declared report, keep pending when adding "
         "evidence_paths. "
         "The Runtime confirms analysis completion after report registration. "
+        "Before requesting the next submission context, record completed execution "
+        "and its verified outputs. Keep unsubmitted work pending when blocked_by is "
+        "reported by the SDK, then end the turn so the Runtime can dispatch it. "
         "The corresponding report Subagent generates and analyzes every stage report. "
         "Leave the report output to that Subagent and wait for the registered receipt "
         "before telling the user a report was delivered. "
@@ -614,6 +652,38 @@ def plan_evidence_instruction(project: ProjectView) -> str:
 
 def read_plan_tasks(text: str, project: ProjectView | None = None) -> list:
     return _plan_task_rows(json.loads(text), project)
+
+
+def validate_plan_write(text: str) -> None:
+    """Validate new ledger writes without narrowing the historical reader."""
+    try:
+        document = json.loads(text)
+    except ValueError:
+        raise ValueError("workflowPLAN.json must contain complete JSON") from None
+    if not isinstance(document, dict):
+        raise ValueError("workflowPLAN.json must contain a JSON object")
+    collections = [
+        document.get(key) for key in ("tasks", "task_states", "task_records")
+    ]
+    for key in ("plan", "project_plan", "runtime"):
+        group = document.get(key)
+        if isinstance(group, dict):
+            collections.append(group.get("tasks"))
+    for rows in collections:
+        if isinstance(rows, dict):
+            records = rows.values()
+        elif isinstance(rows, list):
+            records = iter(rows)
+        else:
+            continue
+        for row in records:
+            if isinstance(row, dict) and "business_status" in row:
+                status = row["business_status"]
+                if not isinstance(status, str) or status not in _BUSINESS_STATES:
+                    raise ValueError(
+                        f"{INVALID_PLAN_STATUS} "
+                        "等待依赖时保持 pending，由 Runtime 重新调度。"
+                    )
 
 
 def _plan_task_rows(plan: object, project: ProjectView | None) -> list:
@@ -801,7 +871,13 @@ def completed_callback_task(
             or (
                 allow_pending_analysis
                 and run.state
-                in {"preparing", "waiting_analysis", "waiting_platform", "queued"}
+                in {
+                    "preparing",
+                    "waiting_analysis",
+                    "waiting_platform",
+                    "waiting_receipt",
+                    "queued",
+                }
             )
         )
         and run.report_state != "failed"
@@ -853,7 +929,7 @@ def independent_plan_steps(
     for task in tasks.values():
         child = task.kind == "analysis" and task.report_output is not None
         row = ledger.get(task.id, {})
-        status = row.get("business_status")
+        status = _business_status(row)
         if child and status == "evidence_ready":
             # Older analysis records represented the evidence handoff as a status.
             status = "pending"
@@ -1031,7 +1107,7 @@ def next_approved_task(
         if task.stage_id not in enabled:
             continue
         row = records.get(task.id, {})
-        status = row.get("business_status", "pending")
+        status = _business_status(row) if "business_status" in row else "pending"
         if status == "completed":
             if (
                 ready_deliveries is not None
@@ -1147,7 +1223,14 @@ def model_evaluation_retry(
     identities = run.platform_task_ids
     selected = run.platform_task_id
     if (
-        run.state not in {"needs_input", "failed", "cancelled", "waiting_platform"}
+        run.state
+        not in {
+            "needs_input",
+            "failed",
+            "cancelled",
+            "waiting_platform",
+            "waiting_receipt",
+        }
         or not selected
         or selected not in identities
         or run.registered_report_ids
@@ -1183,11 +1266,16 @@ def with_platform_states(
     model_evals: set[str] | None = None,
     pipelines: Iterable[PipelineRun] = (),
     *,
-    sdk_receipts: dict[str, tuple[str, str]] | None = None,
+    sdk_receipts: Mapping[str, tuple[str, str] | None] | None = None,
     dataset_retries: Mapping[str, DatasetRetrySource] | None = None,
 ) -> ConversationSnapshot:
     receipts = {
         pipeline.task_id: pipeline for pipeline in pipelines if pipeline.task_id
+    }
+    sdk_paths = {
+        task_id: paths
+        for task_id, paths in (sdk_receipts or {}).items()
+        if paths is not None
     }
     tasks = {item.task_id: item for item in snapshot.external_tasks}
     statuses = {identity: task.status for identity, task in tasks.items()}
@@ -1203,7 +1291,7 @@ def with_platform_states(
         )
         source = plan_delivery_source(
             run,
-            sdk_receipts if model_eval else None,
+            sdk_paths if model_eval else None,
             task=plan_tasks.get(run.task_id) if run.role_id == "main" else None,
             statuses=statuses,
             dataset_retry=dataset_retries.get(run.run_id) if dataset_retries else None,
@@ -1214,7 +1302,7 @@ def with_platform_states(
         if source.platform_task_id != run.platform_task_id or source.state != run.state:
             run = source.model_copy(update={"platform_task_ids": run.platform_task_ids})
         retry = (
-            model_evaluation_retry(run, tasks, receipts, sdk_receipts)
+            model_evaluation_retry(run, tasks, receipts, sdk_paths)
             if model_eval
             else None
         )
@@ -1252,7 +1340,10 @@ def with_platform_states(
                 run,
                 receipts,
                 sdk_receipts=sdk_receipts,
-                require_receipt=retry is not None,
+                require_receipt=bool(
+                    run.platform_task_id
+                    and statuses.get(run.platform_task_id) == "succeeded"
+                ),
             )
         runs.append(run)
     return (

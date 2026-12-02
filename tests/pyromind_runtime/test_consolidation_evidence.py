@@ -1,11 +1,14 @@
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
 
+from pyromind_agent_server.api import echomind_projects as api
 from pyromind_agent_server.echomind_consolidation_references import (
     consolidation_evaluation_reference,
     consolidation_references,
@@ -13,6 +16,7 @@ from pyromind_agent_server.echomind_consolidation_references import (
 from pyromind_common.tools.data_preparation.runner import runtime_bundle_fingerprint
 from pyromind_runtime.application.consolidation_evidence import (
     ConsolidationEvidenceError,
+    ConsolidationWorkflowArchiveMissing,
     select_consolidation_evidence,
     successful_dataset_recipe_runs,
 )
@@ -29,6 +33,8 @@ from pyromind_runtime.domain.task_correlation import TaskCorrelation
 from pyromind_runtime.domain.versions import (
     RunSource,
     RunSpec,
+    SaveVersion,
+    SnapshotSource,
     VersionRun,
     canonical,
     fingerprint,
@@ -37,7 +43,11 @@ from pyromind_runtime.domain.workflow_execution import (
     DatasetRecipeReceipt,
     WorkflowExecutionRequest,
 )
+from pyromind_runtime.infrastructure.file_artifact_snapshots import (
+    FileArtifactSnapshots,
+)
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
+from pyromind_runtime.infrastructure.sqlite_version_store import SQLiteVersionStore
 from pyromind_runtime.ports.product_store import ProductStore
 
 from .test_sdk_merge_evaluation_receipts import inference_graph as inference_graph
@@ -283,6 +293,232 @@ def approved_evidence(evidence_store, request, inference_graph):
     store.load_workflow_execution_requests.return_value = receipts
     store.load_pipeline_runs.return_value = {}
     return store, project
+
+
+@pytest.fixture
+def signed_dataset_evidence(approved_evidence):
+    store, project = approved_evidence
+    project_document = project.model_dump(mode="json")
+    project_document["cluster"] = "east"
+    project_document["plan"]["stages"].insert(
+        0, {"id": "dataset", "name": "Dataset", "kind": "dataset"}
+    )
+    project_document["plan"]["tasks"].insert(
+        0, {"id": "prepare", "name": "Prepare", "stage_id": "dataset"}
+    )
+    project = ProjectView.model_validate(project_document)
+    correlation = TaskCorrelation.model_validate(
+        {
+            "conversation_id": _CONVERSATION,
+            "task_kind": "data_preparation",
+            "cluster": "east",
+            "signature": "a" * 64,
+            "execution": {
+                "project_id": "project",
+                "task_id": "prepare",
+                "attempt": 2,
+                "plan_sequence": 3,
+            },
+        }
+    )
+    dataset = _task("1504", "data_preparation").model_copy(
+        update={"correlation": correlation, "x_cluster": "east"}
+    )
+    run = ExperimentExecutionView(
+        run_id="project:prepare:2",
+        project_id="project",
+        plan_sequence=3,
+        plan_attempt=2,
+        stage_id="dataset",
+        task_id="prepare",
+        task_name="Prepare",
+        role_id="main",
+        state="succeeded",
+        report_state="ready",
+        platform_task_id="1504",
+    )
+    snapshot = store.load_snapshot.return_value
+    store.load_snapshot.return_value = snapshot.model_copy(
+        update={
+            "external_tasks": (dataset, *snapshot.external_tasks[1:]),
+            "experiment_executions": (*snapshot.experiment_executions, run),
+        }
+    )
+    store.load_workflow_execution_requests.return_value.pop("10")
+    return store, project, dataset
+
+
+@pytest.mark.parametrize("approved_evidence", ["workflow_run"], indirect=True)
+def test_consolidation_can_retry_after_signed_dataset_archive_is_restored(
+    signed_dataset_evidence,
+    tmp_path,
+):
+    store, project, dataset = signed_dataset_evidence
+    with pytest.raises(
+        ConsolidationWorkflowArchiveMissing,
+        match="Dataset task 1504 succeeded, but its submitted Studio workflow",
+    ) as missing:
+        select_consolidation_evidence(store, approved_project=project)
+    assert (missing.value.stage, missing.value.task_id) == ("dataset", "1504")
+
+    receipt = _workflow(dataset).model_copy(update={"request_id": "sdk:1504"})
+    store.load_workflow_execution_requests.return_value["sdk:1504"] = receipt
+    evidence = select_consolidation_evidence(store, approved_project=project)
+    assert evidence.dataset.task_id == "1504"
+    assert receipt.dataset_recipe is None
+
+    context = RequestContext(user_id="42")
+    versions = Versions(
+        SQLiteVersionStore(tmp_path / "versions.sqlite3"),
+        FileArtifactSnapshots(tmp_path / "snapshots"),
+    )
+    version_project = versions.project(_CONVERSATION, context)
+    assert version_project is not None
+    exporter = SaveVersion(
+        kind="code",
+        logical_key="prepare/export.py",
+        source=SnapshotSource(text="def export(): pass", filename="export.py"),
+        output_role="sft_export",
+        summary={"plan_execution": [3, "project:prepare:2"]},
+    )
+    versions.save(version_project, "first", exporter, context)
+    newest = versions.save(
+        version_project,
+        "current",
+        exporter.model_copy(
+            update={
+                "source": SnapshotSource(text="# executed export", filename="export.py")
+            }
+        ),
+        context,
+    )
+    versions.save(
+        version_project,
+        "wrong-attempt",
+        exporter.model_copy(
+            update={"summary": {"plan_execution": [3, "project:prepare:1"]}}
+        ),
+        context,
+    )
+    refs = consolidation_references(
+        store,
+        evidence,
+        approved_project=project,
+        versions=versions,
+        request_context=context,
+    )
+    dataset_ref = refs["dataset"]
+    assert isinstance(dataset_ref, dict)
+    assert dataset_ref["research_scripts"] == [
+        {
+            "artifact_id": newest.id,
+            "logical_key": "prepare/export.py",
+            "version": newest.version_no,
+            "role": "sft_export",
+            "snapshot_digest": newest.manifest.digest,
+        }
+    ]
+
+
+@pytest.mark.parametrize("approved_evidence", ["workflow_run"], indirect=True)
+@pytest.mark.parametrize("scope_mismatch", ["signature", "attempt", "cluster"])
+def test_no_archive_recovery_for_dataset_outside_approved_execution(
+    signed_dataset_evidence,
+    scope_mismatch,
+):
+    store, project, dataset = signed_dataset_evidence
+    correlation = dataset.correlation
+    assert correlation is not None and correlation.execution is not None
+    updates = {
+        "signature": {"signature": "b" * 64},
+        "attempt": {
+            "execution": correlation.execution.model_copy(update={"attempt": 1})
+        },
+        "cluster": {"cluster": "west"},
+    }
+    snapshot = store.load_snapshot.return_value
+    store.load_snapshot.return_value = snapshot.model_copy(
+        update={
+            "external_tasks": (
+                dataset.model_copy(
+                    update={
+                        "correlation": correlation.model_copy(
+                            update=updates[scope_mismatch]
+                        )
+                    }
+                ),
+                *snapshot.external_tasks[1:],
+            )
+        }
+    )
+    with pytest.raises(
+        ConsolidationEvidenceError, match="No verified successful dataset"
+    ):
+        select_consolidation_evidence(store, approved_project=project)
+
+
+@pytest.mark.parametrize("approved_evidence", ["workflow_run"], indirect=True)
+@pytest.mark.parametrize(
+    "cookie, cluster, restored",
+    [
+        ("test", "east", True),
+        ("test", "east", False),
+        (None, "east", False),
+        ("test", "west", False),
+    ],
+)
+async def test_consolidation_archive_retry_requires_owner_session_and_project_cluster(
+    signed_dataset_evidence,
+    tmp_path,
+    monkeypatch,
+    cookie,
+    cluster,
+    restored,
+):
+    store, project, _ = signed_dataset_evidence
+    store.load_workflow_execution_requests.return_value.clear()
+    monkeypatch.setattr(api, "FileProductStore", lambda _: store)
+    monkeypatch.setattr(
+        api,
+        "get_conversation_service",
+        lambda _: SimpleNamespace(conversations_dir=tmp_path),
+    )
+    context = RequestContext(user_id="42", cookie=cookie, x_cluster=cluster)
+    monkeypatch.setattr(api, "context_for_profile", lambda *_: context)
+    runtime = SimpleNamespace(
+        get_project=AsyncMock(return_value=project),
+        recover_consolidation_workflow=AsyncMock(return_value=restored),
+    )
+    monkeypatch.setattr(api, "get_product_runtime", lambda _: runtime)
+    recovered = object()
+    load = Mock(side_effect=[ConsolidationWorkflowArchiveMissing("1504"), recovered])
+    monkeypatch.setattr(api, "consolidation_context", load)
+    request = Mock()
+    project_info = Mock(spec=api.ProjectInfo, project=project)
+    if restored:
+        assert (
+            await api._load_consolidation_context(request, project_info, {})
+            is recovered
+        )
+        assert load.call_count == 2
+    else:
+        with pytest.raises(HTTPException) as failure:
+            await api._load_consolidation_context(request, project_info, {})
+        assert failure.value.status_code == 409
+        assert failure.value.detail == {
+            "code": "workflow_archive_missing",
+            "stage": "dataset",
+            "task_id": "1504",
+            "message": str(ConsolidationWorkflowArchiveMissing("1504")),
+        }
+        assert load.call_count == 1
+    runtime.get_project.assert_awaited_once_with(_CONVERSATION, context)
+    if cookie and cluster == "east":
+        runtime.recover_consolidation_workflow.assert_awaited_once_with(
+            _CONVERSATION, "1504", context
+        )
+    else:
+        runtime.recover_consolidation_workflow.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -664,9 +900,20 @@ def test_archived_train_recipe_rebinds_only_qualified_topology(
     assert "/workspace/old" not in str(recipe["workflow"])
 
 
-@pytest.mark.parametrize("change", [None, "report_bundle", "rubric_version"])
+@pytest.mark.parametrize(
+    ("change", "lora_merge"),
+    [
+        (None, False),
+        ("report_bundle", False),
+        ("rubric_version", False),
+        (None, True),
+        ("merge_base", True),
+        ("merge_adapter", True),
+        ("merge_edge", True),
+    ],
+)
 def test_eval_candidate_pins_archived_scoring_and_binds_runtime_paths(
-    evidence_store: Mock, tmp_path: Path, change: str | None
+    evidence_store: Mock, tmp_path: Path, change: str | None, lora_merge: bool
 ):
     files = {
         "evaluate_inference.py": "# frozen scoring runtime\n",
@@ -678,10 +925,15 @@ def test_eval_candidate_pins_archived_scoring_and_binds_runtime_paths(
     runtime_digest = runtime_bundle_fingerprint(tmp_path, files)
     if change == "report_bundle":
         (tmp_path / "evaluation_report.css").write_text("changed\n")
+    archived_model = (
+        "/workspace/models/train/final_model"
+        if lora_merge
+        else "/workspace/models/historical-merged"
+    )
     definition: JsonObject = {
         "runtime_sha256": runtime_digest,
         "input_path": "/datasets/heldout.jsonl",
-        "inference": {"model_path": "/models/historical-merged"},
+        "inference": {"model_path": archived_model},
         "dataset_config": {"reference_field": "label"},
         "evaluation_config": {"mode": "agent_rubric", "rubrics": {"accuracy": 1}},
     }
@@ -723,43 +975,72 @@ def test_eval_candidate_pins_archived_scoring_and_binds_runtime_paths(
     command = (
         f"python3 {asset_paths['runtime_script']} --run-id {source_id} "
         '--endpoint "$param" --model default '
-        "--model-reference /workspace/models/historical-merged "
+        f"--model-reference {archived_model} "
         "--dataset-path /workspace/datasets/heldout.jsonl "
         f"--dataset-config {asset_paths['dataset_config']} "
         f"--evaluation-config {asset_paths['evaluation_config']} "
         f"--output-dir {old_run_dir} --report-assets-dir {old_run_dir}"
     )
-    workflow: JsonObject = {
-        "nodes": [
-            {
-                "id": "serving",
-                "data": {
-                    "nodeType": "VLLMInference",
-                    "config": {
-                        "model_path": "/workspace/models/historical-merged",
-                        "gpu_count": 1,
-                    },
+    nodes: list[JsonObject] = [
+        {
+            "id": "serving",
+            "data": {
+                "nodeType": "VLLMInference",
+                "config": {
+                    "gpu_count": 1,
+                    **({"model_path": archived_model} if not lora_merge else {}),
                 },
             },
-            {
-                "id": "scorer",
-                "data": {
-                    "nodeType": "CustomCommandCPUNode",
-                    "config": {
-                        "command": command,
-                        "cpu": 4,
-                    },
+        },
+        {
+            "id": "scorer",
+            "data": {
+                "nodeType": "CustomCommandCPUNode",
+                "config": {
+                    "command": command,
+                    "cpu": 4,
                 },
             },
-        ],
-        "edges": [
+        },
+    ]
+    edges: list[JsonObject] = [
+        {
+            "source": "serving",
+            "sourceHandle": "endpoint",
+            "target": "scorer",
+            "targetHandle": "param",
+        }
+    ]
+    if lora_merge:
+        nodes.append(
             {
-                "source": "serving",
-                "sourceHandle": "endpoint",
-                "target": "scorer",
-                "targetHandle": "param",
+                "id": "merge",
+                "data": {
+                    "nodeType": "ModelMergeLoraNode",
+                    "config": {
+                        "lora_path": "/workspace/wrong-adapter"
+                        if change == "merge_adapter"
+                        else archived_model,
+                        "model_path": "/workspace/base",
+                        "model_type": "qwen3vl",
+                        "output_path": f"{old_run_dir}/merged-model",
+                    },
+                },
             }
-        ],
+        )
+        edges.append(
+            {
+                "source": "merge",
+                "sourceHandle": "model_path"
+                if change == "merge_edge"
+                else "merged_model_path",
+                "target": "serving",
+                "targetHandle": "model_path",
+            }
+        )
+    workflow: JsonObject = {
+        "nodes": list(nodes),
+        "edges": list(edges),
     }
     versions = Mock(spec=Versions)
     versions.project.return_value = Mock(id="owner-project")
@@ -797,20 +1078,46 @@ def test_eval_candidate_pins_archived_scoring_and_binds_runtime_paths(
     versions.store.get_version.side_effect = lambda _, role: versions_by_role[role]
 
     ref = consolidation_evaluation_reference(
-        versions, evidence, RequestContext(user_id="owner"), runtime_dir=tmp_path
+        versions,
+        evidence,
+        RequestContext(user_id="owner"),
+        runtime_dir=tmp_path,
+        approved_base_model="/workspace/wrong-base"
+        if change == "merge_base"
+        else "/workspace/base",
     )
 
     if change:
-        blocker = ref.get("runtime_blocker")
-        assert isinstance(blocker, str)
-        assert "report assets" in blocker or "evaluation_config" in blocker
+        assert {
+            "report_bundle": "report assets",
+            "rubric_version": "evaluation_config",
+            "merge_base": "approved Train base",
+            "merge_adapter": "different adapters",
+            "merge_edge": "invalid input links",
+        }[change] in str(ref["runtime_blocker"])
         assert "runtime_candidate" not in ref
         return
     recipe = ref["runtime_candidate"]
     assert isinstance(recipe, dict)
-    assert recipe["workflow_bindings"] == {
-        "nodes[0].data.config.model_path": "candidate_model"
-    }
+    if lora_merge:
+        assert recipe["workflow_bindings"] == {
+            "nodes[2].data.config.lora_path": "candidate_model",
+            "nodes[2].data.config.model_path": "base_model",
+        }
+        assert recipe["workflow_templates"] == {
+            "nodes[2].data.config.output_path": (
+                f"/workspace/.pyromind-agent/{_CONVERSATION}/echomind-runs/"
+                "{graph_run_id}/{stage_run_id}/merged-model"
+            )
+        }
+        frozen = recipe["workflow"]
+        assert isinstance(frozen, dict)
+        assert frozen["edges"] == edges
+        assert archived_model not in str(frozen)
+    else:
+        assert recipe["workflow_bindings"] == {
+            "nodes[0].data.config.model_path": "candidate_model"
+        }
     assert recipe["command_binding_path"] == "nodes[1].data.config.command"
     command_template = recipe["command_template"]
     assert isinstance(command_template, str)
@@ -818,7 +1125,7 @@ def test_eval_candidate_pins_archived_scoring_and_binds_runtime_paths(
     assert "--dataset-path '{validation_dataset}'" in command_template
     assert "--output-dir " + old_run_dir not in command_template
     assert "--report-assets-dir " + old_run_dir in command_template
-    assert "historical-merged" not in command_template
+    assert archived_model not in command_template
     output_uri = recipe["output_uri"]
     assert isinstance(output_uri, str)
     assert output_uri.endswith("{graph_run_id}/{stage_run_id}/evaluation/report.json")

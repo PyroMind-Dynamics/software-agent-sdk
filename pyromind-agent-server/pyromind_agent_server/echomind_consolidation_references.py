@@ -105,6 +105,8 @@ _DATA = "DatasetConfigBuilderNode"
 _BASE = "ModelConfigBuilderNode"
 _TRAIN = "ModelTrainSFTNode"
 _MERGE = "ModelMergeLoraNode"
+_SERVE = "VLLMInference"
+_SCORE = "CustomCommandCPUNode"
 _DATA_KIND_NODES = {
     "DatasetConfigBuilderMessageNode",
     "DatasetConfigBuilderTextNode",
@@ -114,6 +116,7 @@ _DATA_INPUTS = {
     "train_data_path": "train_dataset",
     "val_data_path": "validation_dataset",
 }
+_TRAIN_MERGE_EDGE = (_TRAIN, "model_output_path", _MERGE, "lora_path")
 _TRAIN_EDGES = {
     (
         "DatasetExtraConfigBuilderNode",
@@ -127,7 +130,6 @@ _TRAIN_EDGES = {
     ("TrainingConfigBuilderNode", "training_config", _TRAIN, "training_config"),
     ("AccelerateConfigBuilderNode", "accelerate_config", _TRAIN, "accelerate_config"),
     (WANDB_BUILDER_NODE_TYPE, "wandb_config", _TRAIN, "wandb_config"),
-    (_TRAIN, "model_output_path", _MERGE, "lora_path"),
 }
 _PATH_FIELDS = {
     _PATH_JOIN: {"base_path", "subpath"},
@@ -138,11 +140,46 @@ _PATH_FIELDS = {
 }
 
 
+def _dataset_research_scripts(
+    versions: Versions,
+    context: RequestContext,
+    receipt: WorkflowExecutionRequest,
+) -> list[JsonValue]:
+    reference = receipt.correlation.execution if receipt.correlation else None
+    if reference is None:
+        return []
+    project = versions.project(receipt.conversation_id, context, create=False)
+    if project is None:
+        return []
+    attempt = [
+        reference.plan_sequence,
+        f"{reference.project_id}:{reference.task_id}:{reference.attempt}",
+    ]
+    scripts: dict[str, JsonObject] = {}
+    for version in versions.store.list_versions(project.id):
+        if (
+            version.kind == "code"
+            and version.state == "ready"
+            and version.manifest.digest
+            and version.manifest.summary.get("plan_execution") == attempt
+        ):
+            scripts[version.logical_key] = {
+                "artifact_id": version.id,
+                "logical_key": version.logical_key,
+                "version": version.version_no,
+                "role": version.manifest.output_role,
+                "snapshot_digest": version.manifest.digest,
+            }
+    return list(scripts.values())
+
+
 def consolidation_references(
     store: FileProductStore,
     evidence: ConsolidationEvidence,
     *,
     approved_project: ProjectView | None = None,
+    versions: Versions | None = None,
+    request_context: RequestContext | None = None,
 ) -> JsonObject:
     current = select_consolidation_evidence(
         store,
@@ -161,6 +198,7 @@ def consolidation_references(
     train = _workflow_receipt(receipts, evidence.train, evidence.conversation_id)
     if evidence.eval.source == "workflow_execution_request":
         receipt = _workflow_receipt(receipts, evidence.eval, evidence.conversation_id)
+        lora_eval = _uses_eval_merge(receipt.workflow)
         safe, _ = _xyflow_reference(receipt.workflow)
         eval_reference: JsonObject = {
             "workflow": safe,
@@ -180,6 +218,19 @@ def consolidation_references(
         if len(evaluation) != 1:
             raise ConsolidationEvidenceError("Evaluation execution receipt changed")
         (evaluation_run,) = evaluation
+        evaluation_config = evaluation_run.definition.get("evaluation_config")
+        model_source = (
+            evaluation_config.get("model_source")
+            if isinstance(evaluation_config, dict)
+            else None
+        )
+        lora_eval = isinstance(model_source, dict) and (
+            model_source.get("type") == "lora_adapter"
+            or (
+                model_source.get("type") == "checkpoint"
+                and model_source.get("kind") == "lora"
+            )
+        )
 
         eval_reference = {
             "definition": _project_fields(evaluation_run.definition, _EVAL_FIELDS),
@@ -201,17 +252,22 @@ def consolidation_references(
         }
     if train.task_id and has_wandb_reference:
         candidate = _train_runtime_candidate(
-            workflow, evidence.conversation_id, train.task_id
+            workflow, evidence.conversation_id, train.task_id, lora_adapter=lora_eval
         )
         if candidate is not None:
             train_reference["runtime_candidate"] = candidate
+    dataset_reference: JsonObject = {
+        "task_id": dataset.task_id,
+        "workflow_path": _source_path(dataset.workflow_path),
+        "source_nodes": _dataset_nodes(dataset.workflow),
+        "command_omitted": True,
+    }
+    if versions is not None and request_context is not None:
+        scripts = _dataset_research_scripts(versions, request_context, dataset)
+        if scripts:
+            dataset_reference["research_scripts"] = scripts
     return {
-        "dataset": {
-            "task_id": dataset.task_id,
-            "workflow_path": _source_path(dataset.workflow_path),
-            "source_nodes": _dataset_nodes(dataset.workflow),
-            "command_omitted": True,
-        },
+        "dataset": dataset_reference,
         "train": train_reference,
         "eval": eval_reference,
     }
@@ -225,6 +281,7 @@ def consolidation_evaluation_reference(
     runtime_dir: Path = _EVAL_RUNTIME_DIR,
     store: FileProductStore | None = None,
     read_asset: Callable[[str], bytes] | None = None,
+    approved_base_model: str | None = None,
 ) -> JsonObject:
     if evidence.eval.source == "workflow_execution_request":
         if store is None:
@@ -260,6 +317,7 @@ def consolidation_evaluation_reference(
                 arguments["--run-id"],
                 directory,
                 assets,
+                approved_base_model=approved_base_model,
             )
             return {
                 "runtime_candidate": candidate,
@@ -324,6 +382,7 @@ def consolidation_evaluation_reference(
                 assets,
                 evidence,
                 runtime_dir,
+                approved_base_model=approved_base_model,
             )
             code_id = record.spec.inputs.get("code")
             if not code_id:
@@ -358,6 +417,8 @@ def _evaluation_runtime_candidate(
     assets: JsonObject,
     evidence: ConsolidationEvidence,
     runtime_dir: Path,
+    *,
+    approved_base_model: str | None,
 ) -> tuple[JsonObject, JsonObject]:
     definition = archive.get("definition")
     script = archive.get("runtime_script")
@@ -427,6 +488,7 @@ def _evaluation_runtime_candidate(
         record.source.source_id,
         run_path,
         {**pinned, **report_assets},
+        approved_base_model=approved_base_model,
     )
     return candidate, report_assets
 
@@ -452,6 +514,16 @@ def _evaluation_arguments(
     return indexes, arguments
 
 
+def _uses_eval_merge(workflow: JsonObject) -> bool:
+    try:
+        indexes, _ = _evaluation_topology(
+            _objects(workflow.get("nodes")), _objects(workflow.get("edges"))
+        )
+    except ValueError:
+        return False
+    return _MERGE in indexes
+
+
 def _bind_evaluation_workflow(
     workflow: JsonObject,
     indexes: dict[str, int],
@@ -461,6 +533,8 @@ def _bind_evaluation_workflow(
     run_id: str,
     expected_path: str,
     assets: JsonObject,
+    *,
+    approved_base_model: str | None,
 ) -> JsonObject:
     model = arguments["--model"]
     run_path = _safe_eval_path(arguments["--report-assets-dir"])
@@ -478,25 +552,63 @@ def _bind_evaluation_workflow(
 
     safe_workflow = deepcopy(workflow)
     nodes = _objects(safe_workflow.get("nodes"))
+    lora_eval = _MERGE in indexes
+    model_reference = _safe_eval_path(arguments["--model-reference"])
     for node_type, index in indexes.items():
         config = _node_config(nodes[index])
         if config is None:
             raise ValueError("Eval workflow is missing a qualified node configuration.")
-        if node_type == "VLLMInference":
-            if _safe_eval_path(config.get("model_path")) != _safe_eval_path(
-                arguments["--model-reference"]
+        if node_type == _MERGE:
+            if _safe_eval_path(config.get("lora_path")) != model_reference:
+                raise ValueError("Eval merge and scorer reference different adapters.")
+            base_model = _safe_eval_path(config.get("model_path"))
+            if approved_base_model and base_model != _safe_eval_path(
+                approved_base_model
             ):
+                raise ValueError(
+                    "Eval merge base model differs from the approved Train base."
+                )
+            if _safe_eval_path(config.get("output_path")) != f"{run_path}/merged-model":
+                raise ValueError("Eval merge output is outside its recorded run.")
+            config.update(lora_path="", model_path="", output_path="")
+        elif node_type == _SERVE:
+            if lora_eval:
+                if config.get("model_path") not in (None, ""):
+                    raise ValueError(
+                        "Eval serving model must come from the merge edge."
+                    )
+            elif _safe_eval_path(config.get("model_path")) != model_reference:
                 raise ValueError("Eval serving node and scorer use different models.")
-            config["model_path"] = ""
+            else:
+                config["model_path"] = ""
         else:
             config["command"] = ""
         if _has_unbound_config(config):
             raise ValueError("Eval workflow contains an unbound Storage path.")
 
-    run_output = (
+    output_root = (
         f"/workspace/.pyromind-agent/{evidence.conversation_id}/echomind-runs/"
-        "{graph_run_id}/{stage_run_id}/evaluation"
+        "{graph_run_id}/{stage_run_id}"
     )
+    run_output = f"{output_root}/evaluation"
+    bindings: dict[str, str]
+    templates: dict[str, str] = {}
+    probe_inputs = {
+        "candidate_model": "/workspace/probe/candidate",
+        "validation_dataset": "/workspace/probe/heldout.jsonl",
+    }
+    if lora_eval:
+        merge_config = f"nodes[{indexes[_MERGE]}].data.config"
+        bindings = {
+            f"{merge_config}.lora_path": "candidate_model",
+            f"{merge_config}.model_path": "base_model",
+        }
+        templates[f"{merge_config}.output_path"] = f"{output_root}/merged-model"
+        probe_inputs["base_model"] = "/workspace/probe/base-model"
+    else:
+        bindings = {
+            f"nodes[{indexes[_SERVE]}].data.config.model_path": "candidate_model"
+        }
     output_uri = f"{run_output}/report.json"
     checks = " ".join(
         f"{shlex.quote(path)} {asset['sha256']}"
@@ -517,10 +629,7 @@ def _bind_evaluation_workflow(
         f"--output-dir '{run_output}' --report-assets-dir {shlex.quote(run_path)} "
         "&& test -s '{output_uri}'"
     )
-    bindings = {
-        f"nodes[{indexes['VLLMInference']}].data.config.model_path": "candidate_model"
-    }
-    command_path = f"nodes[{indexes['CustomCommandCPUNode']}].data.config.command"
+    command_path = f"nodes[{indexes[_SCORE]}].data.config.command"
     probe = {"graph_run_id": "probe-run", "stage_run_id": "probe-stage"}
     prepare_workflow_for_submission(
         safe_workflow,
@@ -530,10 +639,8 @@ def _bind_evaluation_workflow(
             cluster="probe",
             workflow=safe_workflow,
             bindings=bindings,
-            inputs={
-                "candidate_model": "/workspace/probe/merged-model",
-                "validation_dataset": "/workspace/probe/heldout.jsonl",
-            },
+            workflow_templates=templates,
+            inputs=probe_inputs,
             output_uri=output_uri.format_map(probe),
             artifact_selection="evaluation_report",
             command_template=command_template,
@@ -550,6 +657,8 @@ def _bind_evaluation_workflow(
         "artifact_selection": "evaluation_report",
         "runtime_sha256": definition["runtime_sha256"],
     }
+    if templates:
+        result["workflow_templates"] = dict(templates)
     return result
 
 
@@ -572,38 +681,45 @@ def _evaluation_topology(
     nodes: list[JsonObject], edges: list[JsonObject]
 ) -> tuple[dict[str, int], str]:
     indexes: dict[str, int] = {}
+    ids: set[str] = set()
     for index, node in enumerate(nodes):
         data = node.get("data")
-        if isinstance(data, dict) and isinstance(
-            node_type := data.get("nodeType"), str
+        if (
+            not isinstance(data, dict)
+            or not isinstance(node_type := data.get("nodeType"), str)
+            or node_type in indexes
+            or not isinstance(node_id := node.get("id"), str)
+            or node_id in ids
         ):
-            indexes[node_type] = index
-    if (
-        len(nodes) != 2
-        or indexes.keys() != {"VLLMInference", "CustomCommandCPUNode"}
-        or len(edges) != 1
-    ):
+            raise ValueError("Archived Eval workflow has invalid or duplicate nodes.")
+        indexes[node_type] = index
+        ids.add(node_id)
+    if indexes.keys() not in ({_SERVE, _SCORE}, {_MERGE, _SERVE, _SCORE}):
         raise ValueError(
-            "Archived Eval topology is not the qualified Inference-to-CPU form."
+            "Archived Eval requires inference and scoring with an optional LoRA merge."
         )
-    serving = nodes[indexes["VLLMInference"]]
-    scorer = nodes[indexes["CustomCommandCPUNode"]]
-    edge = edges[0]
+    serving, scorer = nodes[indexes[_SERVE]], nodes[indexes[_SCORE]]
+    links = [(serving["id"], "endpoint", scorer["id"], "param")]
+    if _MERGE in indexes:
+        merge = nodes[indexes[_MERGE]]
+        links.append((merge["id"], "merged_model_path", serving["id"], "model_path"))
+    actual = [
+        (
+            edge.get("source"),
+            edge.get("sourceHandle"),
+            edge.get("target"),
+            edge.get("targetHandle"),
+        )
+        for edge in edges
+    ]
     config = _node_config(scorer)
     if (
-        not isinstance(serving.get("id"), str)
-        or not isinstance(scorer.get("id"), str)
-        or serving["id"] == scorer["id"]
-        or edge.get("source") != serving["id"]
-        or edge.get("sourceHandle") != "endpoint"
-        or edge.get("target") != scorer["id"]
-        or edge.get("targetHandle") != "param"
+        len(actual) != len(links)
+        or any(link not in actual for link in links)
         or config is None
         or not isinstance(command := config.get("command"), str)
     ):
-        raise ValueError(
-            "Archived Eval does not bind its scoring command to Inference."
-        )
+        raise ValueError("Archived Eval has invalid input links between its stages.")
     return indexes, command
 
 
@@ -699,6 +815,8 @@ def _xyflow_reference(workflow: JsonObject) -> tuple[JsonObject, bool]:
 
 def _train_graph_inputs(
     candidate: JsonObject,
+    *,
+    lora_adapter: bool,
 ) -> tuple[list[JsonObject], list[JsonObject], set[str]] | None:
     nodes = _objects(candidate.get("nodes"))
     edges = _objects(candidate.get("edges"))
@@ -740,6 +858,8 @@ def _train_graph_inputs(
     required_edges = _TRAIN_EDGES | {
         (kind_nodes.pop(), "dataset_kind_config", _DATA, "dataset_kind_config")
     }
+    if not lora_adapter or _MERGE in types.values():
+        required_edges.add(_TRAIN_MERGE_EDGE)
     required_types = {name for edge in required_edges for name in edge[::2]}
     if Counter(t for t in types.values() if t != _PATH_JOIN) != Counter(required_types):
         return None
@@ -781,17 +901,31 @@ def _train_graph_inputs(
         return None
 
     retained_nodes = [node for node in nodes if node["id"] not in path_joins]
+    if lora_adapter:
+        merge_ids = {
+            node_id for node_id, node_type in types.items() if node_type == _MERGE
+        }
+        retained_nodes = [
+            node for node in retained_nodes if node["id"] not in merge_ids
+        ]
+        retained_edges = [
+            edge for edge in retained_edges if edge["target"] not in merge_ids
+        ]
     return retained_nodes, retained_edges, data_ports
 
 
 def _train_runtime_candidate(
-    workflow: JsonObject, conversation_id: str, task_id: str
+    workflow: JsonObject,
+    conversation_id: str,
+    task_id: str,
+    *,
+    lora_adapter: bool = False,
 ) -> JsonObject | None:
     if not re.fullmatch(r"[a-f0-9]{32}", conversation_id):
         return None
     candidate = deepcopy(workflow)
     normalize_wandb_builder_nodes(candidate)
-    graph_inputs = _train_graph_inputs(candidate)
+    graph_inputs = _train_graph_inputs(candidate, lora_adapter=lora_adapter)
     if graph_inputs is None:
         return None
     retained_nodes, retained_edges, data_ports = graph_inputs
@@ -813,13 +947,16 @@ def _train_runtime_candidate(
         if _has_unbound_config(config):
             return None
 
-    merge_id = retained_nodes[positions[_MERGE]]["id"]
-    assert isinstance(merge_id, str)
     output_root = (
         f"/workspace/.pyromind-agent/{conversation_id}/echomind-runs/"
         "{graph_run_id}/{stage_run_id}"
     )
-    output_uri = f"{output_root}/merged-model"
+    adapter_root = f"{output_root}/lora"
+    output_uri = adapter_root if lora_adapter else f"{output_root}/merged-model"
+    selection = "lora_adapter" if lora_adapter else "merged_model"
+    output_node = _TRAIN if lora_adapter else _MERGE
+    output_node_id = retained_nodes[positions[output_node]]["id"]
+    assert isinstance(output_node_id, str)
     bindings = {
         **{
             f"nodes[{positions[_DATA]}].data.config.{port}": role
@@ -827,11 +964,11 @@ def _train_runtime_candidate(
             if port in data_ports
         },
         f"nodes[{positions[_BASE]}].data.config.model_path": "base_model",
-        f"nodes[{positions[_MERGE]}].data.config.model_path": "base_model",
     }
-    templates = {
-        f"nodes[{positions[_TRAIN]}].data.config.output_path": f"{output_root}/lora"
-    }
+    templates: dict[str, str] = {}
+    if not lora_adapter:
+        bindings[f"nodes[{positions[_MERGE]}].data.config.model_path"] = "base_model"
+        templates[f"nodes[{positions[_TRAIN]}].data.config.output_path"] = adapter_root
     probe = {"graph_run_id": "probe-run", "stage_run_id": "probe-stage"}
     try:
         prepare_workflow_for_submission(
@@ -846,8 +983,8 @@ def _train_runtime_candidate(
                 workflow_templates=templates,
                 inputs={key: f"/workspace/probe/{key}" for key in bindings.values()},
                 output_uri=output_uri.format_map(probe),
-                artifact_selection="merged_model",
-                output_node_id=merge_id,
+                artifact_selection=selection,
+                output_node_id=output_node_id,
                 template_values=probe,
             ),
         )
@@ -856,12 +993,13 @@ def _train_runtime_candidate(
     result: JsonObject = {
         "workflow": candidate,
         "workflow_bindings": dict(bindings),
-        "workflow_templates": dict(templates),
         "output_uri": output_uri,
-        "output_node_id": merge_id,
-        "artifact_selection": "merged_model",
+        "output_node_id": output_node_id,
+        "artifact_selection": selection,
         "wandb_credential_task_id": task_id,
     }
+    if templates:
+        result["workflow_templates"] = dict(templates)
     return result
 
 

@@ -2,6 +2,7 @@
 
 import asyncio
 import codecs
+import logging
 from collections.abc import Callable
 from pathlib import PurePosixPath
 
@@ -25,6 +26,9 @@ from pyromind_runtime.ports.harness import ProjectReportAgent, SessionHandle
 from pyromind_runtime.ports.storage import EvaluationStorage, EvidenceRangeReader
 
 
+logger = logging.getLogger(__name__)
+
+
 async def prepare_report_outputs(
     agent: ProjectReportAgent,
     handle: SessionHandle,
@@ -37,16 +41,21 @@ async def prepare_report_outputs(
     on_tool: Callable[[str | None], None],
     *,
     failed_output_dirs: tuple[str, ...] = (),
-) -> dict[str, str]:
+    is_current: Callable[[], bool] | None = None,
+) -> dict[str, str] | None:
     primary = task.report_output
     assert primary is not None
-    outputs = row.get("verified_outputs") or {}
+    ledger_outputs = row.get("verified_outputs") or {}
     evidence_paths = row.get("evidence_paths") or []
-    if not isinstance(outputs, dict) or not isinstance(evidence_paths, list):
+    if not isinstance(ledger_outputs, dict) or not isinstance(evidence_paths, list):
         raise InvalidPlanDelivery("invalid_output", "evidence_paths")
     outputs = {
         key: path
-        for key, path in outputs.items()
+        for key, path in {
+            **ledger_outputs,
+            **run.delivery_outputs,
+            **run.execution_outputs,
+        }.items()
         if not isinstance(path, str)
         or not is_superseded_output(path, failed_output_dirs)
     }
@@ -70,10 +79,22 @@ async def prepare_report_outputs(
             ]
         )
     )
-    approved_names = {o.name for o in task.outputs if o != primary}
+    bound_outputs = {
+        output.name: from_storage_api_path(path)
+        for output in task.outputs
+        if output != primary
+        and isinstance(path := outputs.get(output.name), str)
+        and path.startswith("/")
+    }
+    unresolved_outputs = [
+        output.name
+        for output in task.outputs
+        if output != primary and output.name not in bound_outputs
+    ]
     accepted: dict[str, str] = {}
     inspected_paths: set[str] = set()
     last_error = InvalidPlanDelivery("missing_output", "evidence_paths")
+    superseded = False
 
     def scope_path(value: object) -> str:
         if not isinstance(value, str):
@@ -128,13 +149,13 @@ async def prepare_report_outputs(
         body, other = args.get("report"), args.get("outputs")
         if not inspected_paths:
             raise InvalidPlanDelivery("missing_output", "evidence_paths")
-        if (
-            not isinstance(body, dict)
-            or not isinstance(other, dict)
-            or set(other) != approved_names
-        ):
-            raise InvalidPlanDelivery("invalid_output", "verified_outputs")
-        mapped = {key: scope_path(value) for key, value in other.items()}
+        if not isinstance(body, dict):
+            raise InvalidPlanDelivery("invalid_report", primary.name)
+        mapped = dict(bound_outputs)
+        for name in unresolved_outputs:
+            if not isinstance(other, dict) or name not in other:
+                raise InvalidPlanDelivery("missing_output", f"verified_outputs.{name}")
+            mapped[name] = scope_path(other[name])
         # Bind the source and destination in the host. Model output cannot select
         # another attempt or overwrite its files.
         body = dict(body)
@@ -194,14 +215,26 @@ async def prepare_report_outputs(
         return {"accepted": True}
 
     async def tool(method: str, args: JsonObject) -> JsonObject:
-        nonlocal last_error
+        nonlocal last_error, superseded
         if method not in {"list_evidence", "read_evidence", "submit_report"}:
             return {"error": "Unknown report tool"}
+        if is_current is not None and (
+            superseded or not await asyncio.to_thread(is_current)
+        ):
+            superseded = True
+            return {"error": "delivery_superseded"}
         on_tool(method)
         try:
             return await asyncio.to_thread(execute, method, args)
         except InvalidPlanDelivery as exc:
             last_error = exc
+            if method == "submit_report":
+                logger.info(
+                    "Report submission rejected: run=%s code=%s field=%s",
+                    run.run_id,
+                    exc.code,
+                    exc.field,
+                )
             return {"error": exc.code, "field": exc.field}
         except (ValueError, LookupError) as exc:
             return {"error": str(exc)[:240]}
@@ -218,9 +251,12 @@ async def prepare_report_outputs(
         "output_directories": sorted(map(str, roots)),
         "evidence_paths": sorted(paths),
         "known_outputs": outputs,
+        "unresolved_output_names": unresolved_outputs,
         "language": context.accept_language or "zh-CN",
     }
     await agent.prepare_project_report(handle, role, evidence, context, tool)
+    if superseded:
+        return None
     if not accepted:
         raise last_error
     return accepted

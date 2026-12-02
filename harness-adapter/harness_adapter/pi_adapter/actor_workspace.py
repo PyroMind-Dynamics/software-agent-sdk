@@ -20,6 +20,20 @@ from harness_adapter.pi_adapter.sandbox_workspace import (
 from pyromind_common.sdk.workspace.models import CommandResult
 
 
+_RECONNECT_TIMEOUT = 30.0
+_REQUEST_TIMEOUT = 5.0
+
+
+def _transient(error: httpx.HTTPError) -> bool:
+    return isinstance(error, httpx.TransportError) or (
+        isinstance(error, httpx.HTTPStatusError)
+        and (
+            error.response.status_code in {408, 429}
+            or error.response.status_code >= 500
+        )
+    )
+
+
 @dataclass(frozen=True)
 class ActorTransport:
     base_url: str
@@ -34,7 +48,37 @@ class ActorTransport:
 
     def ready(self) -> None:
         with self._client() as client:
-            client.get("readyz").raise_for_status()
+            self._get(client, "readyz")
+
+    def _get(
+        self,
+        client: httpx.Client,
+        path: str,
+        *,
+        params: dict[str, int] | None = None,
+        deadline: float = math.inf,
+    ) -> httpx.Response:
+        deadline = min(deadline, time.monotonic() + _RECONNECT_TIMEOUT)
+        delay = 0.25
+        while True:
+            try:
+                return client.get(
+                    path,
+                    params=params,
+                    timeout=min(
+                        _REQUEST_TIMEOUT, max(0.001, deadline - time.monotonic())
+                    ),
+                ).raise_for_status()
+            except httpx.HTTPError as error:
+                if not _transient(error):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(delay, remaining))
+                if time.monotonic() >= deadline:
+                    raise
+                delay = min(delay * 2, 2)
 
     def read_file(
         self, path: str, *, timeout: float = 30, max_bytes: int | None = None
@@ -63,21 +107,34 @@ class ActorTransport:
     def execute(self, command: str, cwd: str, timeout: float) -> CommandResult:
         seconds = max(1, min(math.ceil(timeout), 3600))
         run_id = uuid.uuid4().hex
-        deadline = time.monotonic() + seconds + 10
         with self._client() as client:
-            view = (
-                client.post(
-                    "exec",
-                    json={
-                        "run_id": run_id,
-                        "command": ["/bin/bash", "-c", command],
-                        "cwd": cwd,
-                        "timeout_seconds": seconds,
-                    },
+            self._get(client, "readyz")
+            deadline = time.monotonic() + seconds + 10
+            try:
+                view = (
+                    client.post(
+                        "exec",
+                        json={
+                            "run_id": run_id,
+                            "command": ["/bin/bash", "-c", command],
+                            "cwd": cwd,
+                            "timeout_seconds": seconds,
+                        },
+                        timeout=_REQUEST_TIMEOUT,
+                    )
+                    .raise_for_status()
+                    .json()
                 )
-                .raise_for_status()
-                .json()
-            )
+            except httpx.HTTPError as error:
+                if not _transient(error):
+                    raise
+                # The launch may have succeeded even when its response was lost.
+                view = self._get(
+                    client,
+                    f"exec/{run_id}",
+                    params={"stdout_offset": 0, "stderr_offset": 0},
+                    deadline=deadline,
+                ).json()
             streams = {"stdout": bytearray(), "stderr": bytearray()}
             while True:
                 page_full = False
@@ -95,17 +152,15 @@ class ActorTransport:
                     raise TimeoutError("Actor did not return a final command result")
                 if not page_full and status == "running":
                     time.sleep(0.1)
-                view = (
-                    client.get(
-                        f"exec/{run_id}",
-                        params={
-                            "stdout_offset": view["stdout_offset"],
-                            "stderr_offset": view["stderr_offset"],
-                        },
-                    )
-                    .raise_for_status()
-                    .json()
-                )
+                view = self._get(
+                    client,
+                    f"exec/{run_id}",
+                    params={
+                        "stdout_offset": view["stdout_offset"],
+                        "stderr_offset": view["stderr_offset"],
+                    },
+                    deadline=deadline,
+                ).json()
         return CommandResult(
             command=command,
             exit_code=view.get("exit_code", -1),

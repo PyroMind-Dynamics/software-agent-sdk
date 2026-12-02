@@ -15,6 +15,7 @@ from typing import Annotated, Any, Literal, Protocol
 
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     ValidationError,
@@ -53,8 +54,7 @@ class InferenceOptions(BaseModel):
         min_length=1,
         description=(
             "Model reference interpreted by model_source in the evaluation config "
-            "JSON: a user Storage path such as '/workspace/models/model' for "
-            "storage (default), a central "
+            "JSON: a user Storage path for storage (default) or checkpoint, a central "
             "catalog model identifier for clone (exact enum value, including its "
             "namespace), or a repository name for download."
         ),
@@ -162,26 +162,63 @@ class DownloadModelSource(BaseModel):
     download_source: Literal["huggingface", "modelscope"] = "huggingface"
 
 
+_LoraMergeModelType = Literal["auto", "qwen3vl", "qwen3.5"]
+
+
 class CheckpointModelSource(BaseModel):
-    """Explicit saved checkpoint; its reference must never be rebound to latest."""
+    """Saved full model or adapter at an explicitly chosen Storage path."""
 
     model_config = ConfigDict(extra="forbid")
     type: Literal["checkpoint"]
     kind: Literal["full", "lora"]
     base_model: str | None = None
+    model_type: _LoraMergeModelType | None = None
 
     @model_validator(mode="after")
-    def lora_base(self):
+    def lora_base(self) -> CheckpointModelSource:
         if self.kind == "lora":
             if not self.base_model:
                 raise ValueError("LoRA requires its resolved base_model Storage path")
             storage_path(self.base_model, "model_source.base_model")
+        elif self.model_type is not None:
+            raise ValueError("model_source.model_type only applies to LoRA merge")
         return self
+
+
+class LoraAdapterModelSource(BaseModel):
+    """Compatibility input for older evaluation configurations."""
+
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["lora_adapter"]
+    base_model: str
+    model_type: _LoraMergeModelType | None = None
+
+    @field_validator("base_model")
+    @classmethod
+    def canonical_base_model(cls, value: str) -> str:
+        return storage_path(value, "model_source.base_model")
+
+    def as_checkpoint(self) -> CheckpointModelSource:
+        return CheckpointModelSource(
+            type="checkpoint",
+            kind="lora",
+            base_model=self.base_model,
+            model_type=self.model_type,
+        )
+
+
+def _normalize_legacy_model_source(value: Any) -> Any:
+    if isinstance(value, dict) and value.get("type") == "lora_adapter":
+        value = LoraAdapterModelSource.model_validate(value)
+    if isinstance(value, LoraAdapterModelSource):
+        return value.as_checkpoint()
+    return value
 
 
 ModelSource = Annotated[
     StorageModelSource | CloneModelSource | DownloadModelSource | CheckpointModelSource,
     Field(discriminator="type"),
+    BeforeValidator(_normalize_legacy_model_source),
 ]
 
 
@@ -312,7 +349,9 @@ def storage_path(value: str, field: str = "Storage path") -> str:
     return to_storage_api_path(value, field=field)
 
 
-def model_reference(value: str, source: ModelSource) -> str:
+def model_reference(value: str, source: ModelSource | LoraAdapterModelSource) -> str:
+    if isinstance(source, LoraAdapterModelSource):
+        source = source.as_checkpoint()
     if source.type in {"checkpoint", "storage"}:
         return storage_path(
             value, f"inference.model_path (model_source.type={source.type})"
@@ -400,7 +439,7 @@ def build_inference_dsl(
         )
         lora = to_agent_storage_path(reference, field="inference.model_path")
         merged = output + "/merged-model"
-        model_type = lora_merge_model_type(files, base)
+        model_type = source.model_type or lora_merge_model_type(files, base)
         gpu_product = options.get("gpu_product")
         gpu_arg = f"gpu_product={gpu_product!r}, " if gpu_product else ""
         preparation = (

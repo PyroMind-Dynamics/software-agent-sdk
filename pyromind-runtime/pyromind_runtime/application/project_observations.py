@@ -165,6 +165,8 @@ def project_observations(
                 for state in ("failed", "cancelled", "needs_input")
                 if state in states
             )
+        elif "waiting_receipt" in execution_states:
+            status = "waiting_receipt"
         elif states == {"succeeded"} and not pending_report:
             status = "succeeded"
         elif execution_states and execution_states <= {"succeeded", "waiting_analysis"}:

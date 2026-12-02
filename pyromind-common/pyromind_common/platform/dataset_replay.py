@@ -21,23 +21,10 @@ class DatasetReplayPaths:
     source_batch: str
     output_dir: str
     fixed_validation: str | None = None
+    probe_train_reader: bool = True
 
     def verification_command(self, mount_root: str) -> list[str]:
-        command = [
-            "sh",
-            "-c",
-            'probe="$1"; output="$2"; shift 2; '
-            "for py in /workspace/.conda/bin/python "
-            "/opt/pyromind/dataflow-venv/bin/python "
-            "/home/openhands/dataflow-venv/bin/python "
-            "/tmp/pyromind-dataflow-venv-1.0.13-cpu/bin/python python3; do "
-            '"$py" -I -c "from datasets import Dataset" >/dev/null 2>&1 || continue; '
-            'receipt=$("$py" "$@") || exit $?; '
-            'printf %s "$receipt" | "$py" -I -c "$probe" "$output"; exit $?; '
-            "done; echo reader_probe_environment_missing >&2; exit 1",
-            "verify-dataset",
-            VERIFIER.with_name("probe_sft_train_reader.py").read_text(),
-            mount_root + self.output_dir,
+        verification = [
             "-I",
             "-c",
             VERIFIER.read_text(),
@@ -56,5 +43,26 @@ class DatasetReplayPaths:
             mount_root + self.output_dir,
         ]
         if self.fixed_validation:
-            command.extend(["--fixed-validation", mount_root + self.fixed_validation])
+            verification.extend(
+                ["--fixed-validation", mount_root + self.fixed_validation]
+            )
+        if not self.probe_train_reader:
+            return ["python3", *verification]
+        command = [
+            "sh",
+            "-c",
+            'probe="$1"; output="$2"; shift 2; '
+            "for py in /workspace/.conda/bin/python "
+            "/opt/pyromind/dataflow-venv/bin/python "
+            "/home/openhands/dataflow-venv/bin/python "
+            "/tmp/pyromind-dataflow-venv-1.0.13-cpu/bin/python python3; do "
+            '"$py" -I -c "from datasets import Dataset" >/dev/null 2>&1 || continue; '
+            'receipt=$("$py" "$@") || exit $?; '
+            'printf %s "$receipt" | "$py" -I -c "$probe" "$output"; exit $?; '
+            "done; echo reader_probe_environment_missing >&2; exit 1",
+            "verify-dataset",
+            VERIFIER.with_name("probe_sft_train_reader.py").read_text(),
+            mount_root + self.output_dir,
+            *verification,
+        ]
         return command

@@ -117,18 +117,26 @@ debug-workflow。不要为搬运或组装 Pipeline 的 Storage 输入另起独�
 5. **全量**：需要平台执行时，按范式准备实际图并通过 SDK 提交。提交前先按
    llm-pipeline playbook 的「平台全量输入」确认 `input_path` 已指向 Storage 输入，
    工作区文件直接写入 `/workspace/<dir>/` 落位（Storage 已挂载且可写）。
-   EchoMind 面向 SFT 的可复用 Dataset 使用真实源路径作为 `input_path`。需要生成
-   manifest 时传 `prepare_script_path`（原始输入、输出 manifest 两个位置参数）；
-   传 `sft_export_script_path`（processed.jsonl、输出目录、可选固定训练中验证集）。
+   EchoMind 研发可在会话沙箱分步探索和验证。新 Project Dataset 研发主任务提交 Studio 前，
+   用 `prepare_pipeline` 将输入准备、数据处理、SFT 导出和验证放进同一份工作流，一次提交。
+   用计划确认的原始目录或文件作为 `input_path`。原始输入与处理所需格式不同时，
+   必须用 `prepare_script_path` 接入转换脚本（原始输入、输出 Manifest 两个位置参数）。
+   必须用 `sft_export_script_path` 接入导出（processed.jsonl、输出目录、可选固定训练中验证集）。
    按已确认的业务口径传 `batch_label_source`。原始采集由 Dataset 标注选 `dataset`，
    封批数据已经包含可训练标签选 `collection`。口径待定时先确认。
-   脚本使用已通过小样的同一实现。指定 `fixed_validation_path` 时原样保留该固定集。
-   验证可复用性时，传原成功 Dataset 的 `replay_of_task_id` 和另一份 1–5 条的小样。
-   固化回放独立登记，省略原研发的 `plan_task_id` 与 `plan_attempt`。先核对已成功的回执，只补缺少的小样。
-   计划要求 SFT 时，在同一个 prepare_pipeline 工作流中完成输入转换、预标注和 SFT 导出，
-   使用已确认的 Train 验证策略。Runtime 从可信回调自动登记该配方和任务号。研发交付时核对
-   配方、输出目录和实际样本数；旧 SDK 有冻结配方时只补登记原任务。EDP 保存每片 task ID、run ID、manifest 与输出目录，
-   部分成功后不整批重投。
+   接入 `sft_export_script_path` 前，在沙箱用小样产物执行
+   `python3 <导出脚本> <小样目录>/processed.jsonl <小样目录> [固定验证集]`。
+   平台的输入文件与输出目录也共用同一个目录，其中已有 DataFlow 的产物。导出只写自己的
+   训练、验证和审计文件，保留上游文件。Studio 提交前按 Project Train 的实际字段和划分复核小样导出，
+   核对 Train 使用的训练与验证 JSONL。
+   提交时使用通过这次小样的同一脚本。指定 `fixed_validation_path` 时原样保留该固定集。
+   收到终态回调后，核对原始输入、实际输出和划分，按当前 Project 任务及尝试登记配方和实际用到的脚本。
+   已有分步研发任务沿用已登记证据完成。若后续 Train 修复改变了输入文件、读取字段或划分，
+   登记最终导出脚本和成功 Train 的输入契约。通用 DataFlow 任务可按所选范式准备工作流。
+   「从研发成果生成执行方案」复用成功研发配方，用 `verify_pipeline_locally` 在会话沙箱验证两份独立小样。
+   `replay_of_task_id` 引用原成功 Dataset 研发任务。每批都检查 Train 实际读取的字段和划分，
+   产出 `local-replay.json`。固化验收期间不提交 Studio 任务，平台执行留到 Project 调试。
+   EDP 保存每片 task ID、run ID、Manifest 与输出目录，部分成功后不整批重投。
    DataFlow/EDP 平台任务（含具身
    case 的逐 episode 执行）等待终态回调。用户需要查看运行进度时，按
    [挂载进度参考](references/storage-progress.md) 从已知输出目录读取一次；不循环轮询。

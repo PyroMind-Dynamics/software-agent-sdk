@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import re
 import shlex
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from http.cookies import SimpleCookie
 from pathlib import PurePosixPath
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from pyromind_common.platform.credentials import matches_bound_profile_command
 from pyromind_common.platform.recipe import (
     RecipeAsset,
     compose_recipe,
@@ -21,17 +24,21 @@ from pyromind_common.platform.recipe import (
 from pyromind_common.tools.utils.training_source import node_id
 from pyromind_runtime.application.model_evaluation_plan import (
     SDKInferenceNode,
+    planned_lora_bases,
+    requires_lora_merge,
     sdk_evaluation_node,
     sdk_inference_paths,
     validate_evaluation_inputs,
 )
 from pyromind_runtime.application.plan_execution import (
     DatasetRetrySource,
+    delivery_rows,
     recover_plan_delivery_rows,
 )
 from pyromind_runtime.application.versions import Versions, unique_input_version
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.sft_reader import archived_sft_input
@@ -58,6 +65,17 @@ from pyromind_runtime.domain.workflow_execution import (
     WorkflowExecutionRequest,
 )
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
+from pyromind_runtime.ports.storage import (
+    EvaluationStorageMissingError,
+    EvaluationStorageUnavailableError,
+    EvidenceRangeReader,
+    WorkflowStorageReader,
+)
+
+
+type AcceptedNodeOutputReader = Callable[
+    [str, str, str, RequestContext], Awaitable[str | None]
+]
 
 
 class _ExecutionMetadata(BaseModel):
@@ -74,6 +92,10 @@ _CREDENTIAL_ASSIGNMENT = re.compile(
     r"\b(?:WANDB_API_KEY|DF_API_KEY|PYROMIND_API_KEY|PYROMIND_AUTH_TOKEN|LLM_AUTH_TOKEN)"
     r"\s*=\s*(['\"]?)([^\s;'\"]+)"
 )
+
+
+class WorkerCredentialsInSdkMetadata(ValueError):
+    pass
 
 
 def portable_sdk_workflow(workflow: JsonObject) -> JsonObject:
@@ -130,6 +152,40 @@ def portable_sdk_workflow(workflow: JsonObject) -> JsonObject:
     return result
 
 
+def _dataset_worker_config(workflow: JsonObject) -> JsonObject | None:
+    nodes = workflow.get("nodes")
+    if not isinstance(nodes, list) or len(nodes) != 1 or workflow.get("edges") != []:
+        return None
+    node = nodes[0]
+    data = node.get("data") if isinstance(node, dict) else None
+    if not isinstance(data, dict) or data.get("nodeType") != "CustomCommandCPUNode":
+        return None
+    config = data.get("config")
+    return config if isinstance(config, dict) else None
+
+
+def matches_legacy_dataset_workflow(
+    validated: JsonObject, accepted: JsonObject
+) -> bool:
+    """Check the whole graph while allowing the legacy profile transport binding."""
+    validated = portable_sdk_workflow(validated)
+    accepted = portable_sdk_workflow(accepted)
+    declared_config = _dataset_worker_config(validated)
+    accepted_config = _dataset_worker_config(accepted)
+    if declared_config is None or accepted_config is None:
+        return False
+    declared = declared_config.get("command")
+    actual = accepted_config.get("command")
+    if (
+        not isinstance(declared, str)
+        or not isinstance(actual, str)
+        or not matches_bound_profile_command(declared, actual)
+    ):
+        return False
+    accepted_config["command"] = declared
+    return validated == accepted
+
+
 def _validate_metadata(request: _ExecutionMetadata, context: RequestContext) -> None:
     workflow = request.workflow
     nodes = workflow.get("nodes")
@@ -158,31 +214,25 @@ def _validate_metadata(request: _ExecutionMetadata, context: RequestContext) -> 
     for command in commands:
         for assignment in _CREDENTIAL_ASSIGNMENT.finditer(command):
             if not assignment[2].startswith("$"):
-                raise ValueError(
+                raise WorkerCredentialsInSdkMetadata(
                     "Worker credentials cannot be saved in execution metadata"
                 )
     secrets = [context.authorization or ""]
     if context.authorization and context.authorization.startswith("Bearer "):
         secrets.append(context.authorization.removeprefix("Bearer "))
-    cookies = SimpleCookie(context.cookie or "")
-    if "auth_token" in cookies:
-        secrets.append(cookies["auth_token"].value)
+    for pair in (context.cookie or "").split(";"):
+        name, separator, value = pair.partition("=")
+        if separator and name.strip() == "auth_token":
+            token = value.strip()
+            decoded, _ = SimpleCookie().value_decode(token)
+            secrets.extend((token, decoded))
     if any(secret and secret in document for secret in secrets):
         raise ValueError("Request credentials cannot be saved in execution metadata")
 
 
 def submitted_sdk_dataset_recipe(workflow: JsonObject) -> DatasetRecipeReceipt | None:
-    nodes = workflow.get("nodes")
-    if not isinstance(nodes, list) or len(nodes) != 1 or workflow.get("edges") != []:
-        return None
-    node = nodes[0]
-    data = node.get("data") if isinstance(node, dict) else None
-    if not isinstance(data, dict) or data.get("nodeType") != "CustomCommandCPUNode":
-        return None
-    config = data.get("config")
-    if not isinstance(config, dict) or not isinstance(
-        command := config.get("command"), str
-    ):
+    config = _dataset_worker_config(workflow)
+    if config is None or not isinstance(command := config.get("command"), str):
         return None
     prepared = read_prepared_dataset_recipe(command)
     if prepared is None:
@@ -622,10 +672,16 @@ class _RetryEvidence:
     merged_model_path: str | None = None
 
 
-def _train_retry_evidence(workflow: JsonObject) -> _RetryEvidence | None:
-    inputs = archived_sft_input(workflow)
-    if not inputs:
-        return None
+@dataclass(frozen=True)
+class _TrainGraphOutputs:
+    trainer: str
+    base: str
+    output_root: str
+    merge: str | None = None
+    merged_path: str | None = None
+
+
+def _train_graph_outputs(workflow: JsonObject) -> _TrainGraphOutputs | None:
     nodes, edges = workflow.get("nodes"), workflow.get("edges")
     if not isinstance(nodes, list) or not isinstance(edges, list):
         return None
@@ -660,7 +716,10 @@ def _train_retry_evidence(workflow: JsonObject) -> _RetryEvidence | None:
             raise ValueError("No fixed Storage path")
         return normalize_workspace_path(value)
 
-    (trainer,) = of_type("ModelTrainSFTNode")
+    trainers = of_type("ModelTrainSFTNode")
+    if len(trainers) != 1:
+        return None
+    (trainer,) = trainers
     models = sources(trainer, "model_config")
     if len(models) != 1:
         return None
@@ -674,31 +733,46 @@ def _train_retry_evidence(workflow: JsonObject) -> _RetryEvidence | None:
     merges = of_type("ModelMergeLoraNode")
     if len(merges) > 1:
         return None
-    merged = None
     try:
         base = fixed_path(model, "model_path")
-        outputs = (fixed_path(trainer, "output_path"),)
+        output_root = fixed_path(trainer, "output_path")
         if merges:
             merge = merges[0]
             if sources(merge, "lora_path") != [(trainer, "model_output_path")]:
                 return None
             if fixed_path(merge, "model_path") != base:
                 return None
-            merged = fixed_path(merge, "output_path")
-            outputs += (merged,)
+            return _TrainGraphOutputs(
+                trainer, base, output_root, merge, fixed_path(merge, "output_path")
+            )
     except ValueError:
         return None
-    return _RetryEvidence(fingerprint([inputs, base, bool(merges)]), outputs, merged)
+    return _TrainGraphOutputs(trainer, base, output_root)
 
 
-def _retry_evidence(
+def _train_retry_evidence(workflow: JsonObject) -> _RetryEvidence | None:
+    inputs = archived_sft_input(workflow)
+    outputs = _train_graph_outputs(workflow)
+    if not inputs or outputs is None:
+        return None
+    paths = (outputs.output_root,)
+    if outputs.merged_path:
+        paths += (outputs.merged_path,)
+    return _RetryEvidence(
+        fingerprint([inputs, outputs.base, bool(outputs.merge)]),
+        paths,
+        outputs.merged_path,
+    )
+
+
+def _verified_sdk_receipt(
     task: ExternalTaskState,
     receipt: WorkflowExecutionRequest | None,
     store: FileProductStore,
     project: ProjectView,
     attempt: ProjectTaskReference,
     stage_kind: str,
-) -> _RetryEvidence | None:
+) -> WorkflowExecutionRequest | None:
     corr = task.correlation
     kind = "data_preparation" if stage_kind == "dataset" else "workflow_run"
     if (
@@ -719,6 +793,20 @@ def _retry_evidence(
         or (project.cluster and corr.cluster != project.cluster)
         or not store.verify_task_correlation(corr)
     ):
+        return None
+    return receipt
+
+
+def _retry_evidence(
+    task: ExternalTaskState,
+    receipt: WorkflowExecutionRequest | None,
+    store: FileProductStore,
+    project: ProjectView,
+    attempt: ProjectTaskReference,
+    stage_kind: str,
+) -> _RetryEvidence | None:
+    receipt = _verified_sdk_receipt(task, receipt, store, project, attempt, stage_kind)
+    if receipt is None:
         return None
     if stage_kind == "train":
         return _train_retry_evidence(receipt.workflow)
@@ -848,6 +936,235 @@ def verified_dataset_retries(
     return verified_plan_retries(store, snapshot, project, stage_kinds=("dataset",))
 
 
+def _train_storage_range(
+    storage: EvidenceRangeReader, path: str, offset: int, size: int
+) -> bytes:
+    try:
+        return storage.read_evidence_range(path, offset, size)
+    except (EvaluationStorageMissingError, EvaluationStorageUnavailableError, OSError):
+        raise
+    except Exception:
+        raise EvaluationStorageUnavailableError("暂时无法读取训练模型产物。") from None
+
+
+def _read_train_manifest(storage: WorkflowStorageReader, path: str) -> object:
+    if not isinstance(storage, EvidenceRangeReader):
+        return json.loads(storage.read(path))
+    payload = bytearray()
+    chunk_size = 64 * 1024
+    for offset in range(0, 4 * chunk_size, chunk_size):
+        chunk = _train_storage_range(storage, path, offset, chunk_size)
+        payload.extend(chunk)
+        if len(chunk) < chunk_size:
+            return json.loads(payload)
+    if _train_storage_range(storage, path, len(payload), 1):
+        raise ValueError("训练模型配置或权重索引超过检查大小。")
+    return json.loads(payload)
+
+
+def _verify_train_model(
+    storage: WorkflowStorageReader, path: str, *, base: str, merged: bool, lora: bool
+) -> None:
+    directory = to_storage_api_path(path)
+    try:
+        names = storage.list(directory)
+        adapter = not merged and "adapter_config.json" in names
+        if (merged and "adapter_config.json" in names) or (lora and not adapter):
+            raise ValueError("训练模型类型与计划声明不一致。")
+        config_name = "adapter_config.json" if adapter else "config.json"
+        if config_name not in names:
+            raise ValueError("训练模型缺少配置文件。")
+        config = _read_train_manifest(storage, f"{directory}/{config_name}")
+        if not isinstance(config, dict) or not config:
+            raise ValueError("训练模型配置为空或格式无效。")
+        if adapter:
+            declared_base = config.get("base_model_name_or_path")
+            if isinstance(declared_base, str) and declared_base.startswith("/"):
+                declared_base = from_storage_api_path(
+                    declared_base.removeprefix("/target-workspace")
+                    if declared_base.startswith("/target-workspace/")
+                    else declared_base
+                )
+                if declared_base != base:
+                    raise ValueError("LoRA 适配器与本轮训练的基座模型不一致。")
+        weight_names = (
+            ("adapter_model.safetensors", "adapter_model.bin")
+            if adapter
+            else ("model.safetensors", "pytorch_model.bin")
+        )
+        weight = next((name for name in weight_names if name in names), None)
+        if not adapter and weight is None:
+            index = next(
+                (
+                    name + ".index.json"
+                    for name in weight_names
+                    if name + ".index.json" in names
+                ),
+                None,
+            )
+            if index is not None:
+                manifest = _read_train_manifest(storage, f"{directory}/{index}")
+                shards = (
+                    manifest.get("weight_map") if isinstance(manifest, dict) else None
+                )
+                if (
+                    not isinstance(shards, dict)
+                    or not shards
+                    or any(
+                        not isinstance(name, str)
+                        or PurePosixPath(name).name != name
+                        or not name.endswith((".safetensors", ".bin"))
+                        or name not in names
+                        for name in shards.values()
+                    )
+                ):
+                    raise ValueError("训练模型权重索引不完整。")
+                weight = next(iter(shards.values()))
+        if weight is None:
+            raise ValueError("训练模型缺少权重文件。")
+        if isinstance(storage, EvidenceRangeReader) and not _train_storage_range(
+            storage, f"{directory}/{weight}", 0, 1
+        ):
+            raise ValueError("训练模型权重为空。")
+    except EvaluationStorageMissingError:
+        raise ValueError("训练模型产物尚未写入 Storage。") from None
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise ValueError("训练模型配置或权重索引不是有效的 JSON。") from None
+
+
+async def verified_sdk_train_outputs(
+    store: FileProductStore,
+    project: ProjectView,
+    run: ExperimentExecutionView,
+    context: RequestContext,
+    storage_factory: Callable[[RequestContext], WorkflowStorageReader],
+    read_node_output: AcceptedNodeOutputReader,
+) -> dict[str, str] | None:
+    """Resolve the successful SDK Train attempt's declared model outputs."""
+    if (
+        run.role_id != "main"
+        or run.project_id != project.project_id
+        or run.plan_sequence != project.plan_sequence
+        or not run.platform_task_id
+        or not run.plan_attempt
+    ):
+        return None
+    stage = next(
+        (stage for stage in project.plan.stages if stage.id == run.stage_id), None
+    )
+    task = next((task for task in project.plan.tasks if task.id == run.task_id), None)
+    if (
+        stage is None
+        or stage.kind != "train"
+        or task is None
+        or task.stage_id != stage.id
+    ):
+        return None
+    names = {output.name for output in task.outputs if output.kind == "model"}
+    if not names or (len(names) > 1 and names != {"lora_adapter", "merged_model"}):
+        return None
+
+    def selected() -> tuple[ExternalTaskState, _TrainGraphOutputs] | None:
+        store.authorize(context.user_id, context.profile_id)
+        snapshot = store.load_snapshot()
+        if snapshot.conversation_id != project.conversation_id:
+            return None
+        latest = max(
+            (
+                item
+                for item in snapshot.experiment_executions or ()
+                if item.project_id == project.project_id
+                and item.plan_sequence == project.plan_sequence
+                and item.task_id == run.task_id
+                and item.role_id == "main"
+            ),
+            key=lambda item: item.plan_attempt or 1,
+            default=None,
+        )
+        if latest is None or latest.run_id != run.run_id:
+            return None
+        platform_ids = latest.platform_task_ids or (latest.platform_task_id,)
+        if len(platform_ids) != 1:
+            replacement = verified_plan_retries(
+                store, snapshot, project, stage_kinds=("train",)
+            ).get(run.run_id)
+            platform_ids = (replacement.selected,) if replacement is not None else ()
+        if platform_ids != (run.platform_task_id,):
+            return None
+        terminal = next(
+            (
+                item
+                for item in snapshot.external_tasks
+                if item.task_id == run.platform_task_id and item.status == "succeeded"
+            ),
+            None,
+        )
+        if terminal is None:
+            return None
+        reference = ProjectTaskReference(
+            project_id=project.project_id,
+            task_id=run.task_id,
+            plan_sequence=project.plan_sequence,
+            attempt=run.plan_attempt or 1,
+        )
+        receipt = _verified_sdk_receipt(
+            terminal,
+            store.load_workflow_execution_requests().get(f"sdk:{terminal.task_id}"),
+            store,
+            project,
+            reference,
+            "train",
+        )
+        if receipt is None or (graph := _train_graph_outputs(receipt.workflow)) is None:
+            return None
+        return terminal, graph
+
+    verified = await asyncio.to_thread(selected)
+    if verified is None:
+        return None
+    terminal, graph = verified
+    if "merged_model" in names and not graph.merge:
+        return None
+    assert terminal.correlation is not None
+    context = replace(
+        context, x_cluster=terminal.correlation.cluster or context.x_cluster
+    )
+    storage = storage_factory(context)
+    outputs = {}
+    for name in sorted(names):
+        merged = graph.merge is not None and name != "lora_adapter"
+        node, port = (
+            (graph.merge, "merged_model_path")
+            if merged
+            else (graph.trainer, "model_output_path")
+        )
+        assert node is not None
+        value = await read_node_output(terminal.task_id, node, port, context)
+        if not value:
+            raise ValueError("Studio 尚未返回本轮训练模型的输出路径。")
+        mount_prefix = "/target-workspace/"
+        if value.startswith(mount_prefix):
+            value = value.removeprefix("/target-workspace")
+        try:
+            path = from_storage_api_path(value)
+        except ValueError:
+            raise ValueError("Studio 返回了无效的训练模型输出路径。") from None
+        if (merged and path != graph.merged_path) or (
+            not merged and not PurePosixPath(path).is_relative_to(graph.output_root)
+        ):
+            raise ValueError("Studio 返回的模型不在本轮训练的输出目录内。")
+        await asyncio.to_thread(
+            _verify_train_model,
+            storage,
+            path,
+            base=graph.base,
+            merged=merged,
+            lora=name == "lora_adapter",
+        )
+        outputs[name] = path
+    return outputs
+
+
 def observed_input_versions(
     request: _ExecutionMetadata,
     evaluation: SDKInferenceNode | None,
@@ -953,7 +1270,23 @@ def verified_sdk_inference_paths(
     *,
     plan_rows: list | None = None,
 ) -> dict[str, tuple[str, str]]:
-    """Read frozen inference graphs owned by their signed Project task/attempt."""
+    return {
+        task_id: paths
+        for task_id, paths in sdk_inference_receipts(
+            store, project, model_evals, plan_rows=plan_rows
+        ).items()
+        if paths is not None
+    }
+
+
+def sdk_inference_receipts(
+    store: FileProductStore,
+    project: ProjectView | None = None,
+    model_evals: set[str] | None = None,
+    *,
+    plan_rows: list | None = None,
+) -> dict[str, tuple[str, str] | None]:
+    """Read owned archives, retaining incompatible graphs as explicit rejections."""
     snapshot = store.load_snapshot()
     tasks = {task.task_id: task for task in snapshot.external_tasks}
     paths = {}
@@ -966,7 +1299,7 @@ def verified_sdk_inference_paths(
         if project
         else {}
     )
-    rows = plan_rows
+    rows = None
     for receipt in store.load_workflow_execution_requests().values():
         correlation = receipt.correlation
         if correlation is None:
@@ -1001,27 +1334,43 @@ def verified_sdk_inference_paths(
             or owner.plan_attempt != reference.attempt
         ):
             continue
-        inference = sdk_inference_paths(receipt.workflow)
-        if not inference:
-            continue
+        planned = (
+            approved.get(reference.task_id)
+            if project is not None
+            and reference.project_id == project.project_id
+            and reference.plan_sequence == project.plan_sequence
+            else None
+        )
         if correlation.task_kind == "workflow_run":
-            planned = approved.get(reference.task_id)
             if (
                 project is None
                 or planned is None
-                or reference.project_id != project.project_id
-                or reference.plan_sequence != project.plan_sequence
                 or receipt.request_id != "sdk:" + task.task_id
                 or task.status != "succeeded"
             ):
                 continue
+        inference = sdk_inference_paths(
+            receipt.workflow,
+            require_lora_merge=planned is not None and requires_lora_merge(planned),
+            expected_lora_bases=planned_lora_bases(project, planned)
+            if project is not None and planned is not None
+            else frozenset(),
+        )
+        if correlation.task_kind == "workflow_run" and inference is not None:
+            assert project is not None and planned is not None
             if rows is None:
-                rows = recover_plan_delivery_rows(snapshot, project)
+                rows = delivery_rows(
+                    project,
+                    plan_rows
+                    if plan_rows is not None
+                    else recover_plan_delivery_rows(snapshot, project),
+                    snapshot.experiment_executions or (),
+                )
             try:
                 validate_evaluation_inputs(
                     project, planned, rows, *inference, require_bindings=True
                 )
             except ValueError:
-                continue
+                inference = None
         paths[task.task_id] = inference
     return paths

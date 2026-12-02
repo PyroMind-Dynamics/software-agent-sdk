@@ -1,13 +1,18 @@
 """Keep SDK evaluation evidence and its originating chat turn after merging."""
 
+import asyncio
 import json
 from copy import deepcopy
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from pyromind_runtime.application.model_evaluation_plan import (
+    MISSING_INFERENCE_RECEIPT,
     check_inference_receipt,
+    planned_lora_bases,
+    requires_lora_merge,
     sdk_inference_paths,
     validate_evaluation_inputs,
 )
@@ -22,8 +27,10 @@ from pyromind_runtime.application.plan_execution import (
     with_platform_states,
 )
 from pyromind_runtime.application.sdk_execution_metadata import (
+    sdk_inference_receipts,
     verified_sdk_inference_paths,
 )
+from pyromind_runtime.application.sdk_workflow_archive import SdkWorkflowArchive
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.preparation import ProjectView, SetPreparationPlan
 from pyromind_runtime.domain.task_correlation import TaskCorrelation
@@ -116,13 +123,39 @@ def inference_graph():
     }
 
 
+def _serve_lora(graph):
+    graph["nodes"][0]["data"]["config"] = {}
+    graph["nodes"].append(
+        {
+            "id": "3",
+            "data": {
+                "nodeType": "ModelMergeLoraNode",
+                "config": {
+                    "lora_path": "/workspace/models/merged",
+                    "model_path": "/workspace/models/base",
+                    "output_path": "/workspace/eval/merged-model",
+                },
+            },
+        }
+    )
+    graph["edges"].append(
+        {
+            "source": "3",
+            "sourceHandle": "merged_model_path",
+            "target": "1",
+            "targetHandle": "model_path",
+        }
+    )
+
+
 @pytest.mark.parametrize("source", ["storage", "lora", "clone", "download"])
 def test_sdk_inference_paths_follow_the_served_model(inference_graph, source):
     graph = inference_graph
-    if source != "storage":
+    if source == "lora":
+        _serve_lora(graph)
+    elif source != "storage":
         graph["nodes"][0]["data"]["config"] = {}
         kind, config = {
-            "lora": ("ModelMergeLoraNode", {"lora_path": "/workspace/models/merged"}),
             "clone": ("CloneAndCacheModel", {"model": "/models/merged"}),
             "download": ("DownloadAndCacheModel", {"modelname": "/models/merged"}),
         }[source]
@@ -130,14 +163,44 @@ def test_sdk_inference_paths_follow_the_served_model(inference_graph, source):
         graph["edges"].append(
             {
                 "source": "3",
-                "sourceHandle": "merged_model_path"
-                if source == "lora"
-                else "model_path",
+                "sourceHandle": "model_path",
                 "target": "1",
                 "targetHandle": "model_path",
             }
         )
     assert sdk_inference_paths(graph) == ("/models/merged", "/workspace/val.jsonl")
+
+
+@pytest.mark.parametrize(
+    "change", ["literal", "extra_edge", "wrong_port", "adapter_edge", "base", "output"]
+)
+def test_lora_receipt_rejects_a_model_binding_override(inference_graph, change):
+    graph = inference_graph
+    _serve_lora(graph)
+    merge_edge = graph["edges"][-1]
+    config = graph["nodes"][-1]["data"]["config"]
+    if change == "literal":
+        graph["nodes"][0]["data"]["config"]["model_path"] = "/workspace/models/merged"
+    elif change == "extra_edge":
+        graph["edges"].append({**merge_edge, "sourceHandle": "unrecognized"})
+    elif change == "wrong_port":
+        merge_edge["sourceHandle"] = "model_path"
+    elif change == "adapter_edge":
+        graph["edges"].append(
+            {**merge_edge, "target": "3", "targetHandle": "lora_path"}
+        )
+    elif change == "base":
+        config["model_path"] = "/workspace/models/other"
+    else:
+        config["output_path"] = config["lora_path"]
+    assert (
+        sdk_inference_paths(
+            graph,
+            require_lora_merge=True,
+            expected_lora_bases=frozenset({"/models/base"}),
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize("change", ["model", "connection", "scoring", "command"])
@@ -157,7 +220,7 @@ def test_sdk_inference_paths_reject_unmatched_or_scoring_only_graphs(
 
 
 @pytest.mark.parametrize("ledger_model", [None, "/workspace/failed/merged"])
-def test_evaluation_binds_the_verified_train_retry(ledger_model):
+def test_evaluation_binds_the_verified_train_retry(ledger_model, inference_graph):
     project = ProjectView.model_validate(
         {
             "project_id": "project",
@@ -174,13 +237,19 @@ def test_evaluation_binds_the_verified_train_retry(ledger_model):
                         "id": "eval-data",
                         "name": "Held-out dataset",
                         "storage_path": "/workspace/eval.jsonl",
-                    }
+                    },
+                    {
+                        "id": "base-model",
+                        "name": "Base model",
+                        "storage_path": "/workspace/models/base",
+                    },
                 ],
                 "tasks": [
                     {
                         "id": "fit",
                         "name": "Fit",
                         "stage_id": "train",
+                        "inputs": [{"name": "base_model", "resource_id": "base-model"}],
                         "outputs": [
                             {"name": "merged_model", "kind": "model"},
                             {"name": "lora_adapter", "kind": "model"},
@@ -247,6 +316,31 @@ def test_evaluation_binds_the_verified_train_retry(ledger_model):
     validate_evaluation_inputs(
         project, task, bound, model, "/workspace/eval.jsonl", require_bindings=True
     )
+    adapter_eval = task.model_copy(
+        update={
+            "inputs": (
+                task.inputs[0].model_copy(update={"output_name": "lora_adapter"}),
+                task.inputs[1],
+            )
+        }
+    )
+    bases = planned_lora_bases(project, adapter_eval)
+    assert bases == frozenset({"/models/base"})
+    assert requires_lora_merge(adapter_eval)
+    assert sdk_inference_paths(inference_graph, require_lora_merge=True) is None
+    _serve_lora(inference_graph)
+    inference_graph["nodes"][-1]["data"]["config"]["lora_path"] = adapter
+    inference_graph["nodes"][1]["data"]["config"]["command"] = (
+        "python3 evaluate_inference.py --endpoint '$param' "
+        f"--model-reference {adapter} --dataset-path /workspace/eval.jsonl"
+    )
+    paths = sdk_inference_paths(
+        inference_graph, require_lora_merge=True, expected_lora_bases=bases
+    )
+    assert paths
+    validate_evaluation_inputs(
+        project, adapter_eval, bound, *paths, require_bindings=True
+    )
     with pytest.raises(ValueError, match="requires model"):
         validate_evaluation_inputs(
             project,
@@ -306,8 +400,23 @@ async def test_sdk_frozen_inference_is_accepted_without_a_legacy_pipeline(
     runs = store.load_snapshot().experiment_executions
     assert runs
     run = runs[0].model_copy(update={"state": "succeeded"})
-    assert check_inference_receipt(run, {}).state == "needs_input"
+    waiting = check_inference_receipt(run, {})
+    assert waiting.state == "waiting_receipt"
+    assert waiting.platform_task_id == run.platform_task_id
+    assert not waiting.registered_report_ids
     assert check_inference_receipt(run, {}, sdk_receipts=paths).state == "succeeded"
+    assert check_inference_receipt(waiting, {}, sdk_receipts=paths).state == (
+        "waiting_analysis"
+    )
+    historical = run.model_copy(
+        update={"state": "needs_input", "waiting_reason": MISSING_INFERENCE_RECEIPT}
+    )
+    assert check_inference_receipt(historical, {}).state == "waiting_receipt"
+    recovered = check_inference_receipt(historical, {}, sdk_receipts=paths)
+    assert recovered.state == "waiting_analysis"
+    assert recovered.waiting_reason is None
+    mismatch = historical.model_copy(update={"waiting_reason": "Model mismatch"})
+    assert check_inference_receipt(mismatch, {}, sdk_receipts=paths) == mismatch
     metadata = deepcopy(request.arguments)
     changed_graph = deepcopy(inference_graph)
     changed_graph["nodes"][0]["data"]["config"]["model_path"] = "/other"
@@ -426,15 +535,6 @@ async def test_sdk_evaluation_plan_capture_checks_frozen_paths(
         trusted_platform=True,
         auto_run=False,
     )
-    await runtime.version_call(
-        scope,
-        VersionToolRequest(
-            action="bind_execution_metadata",
-            arguments={"task_id": "sdk-evaluation", "workflow": inference_graph},
-        ),
-        "metadata",
-        context,
-    )
     rows = [
         {
             "id": project.plan.tasks[0].id,
@@ -450,7 +550,31 @@ async def test_sdk_evaluation_plan_capture_checks_frozen_paths(
         "read_workspace_text",
         AsyncMock(return_value=json.dumps({"tasks": rows})),
     )
-    assert await runtime._capture_plan_progress(active, runtime._store(scope)) == rows
+    store = runtime._store(scope)
+    assert await runtime._capture_plan_progress(active, store) == rows
+    pending = store.load_snapshot().experiment_executions
+    assert pending and pending[0].state == "waiting_receipt"
+    assert not pending[0].registered_report_ids
+
+    reader = AsyncMock(return_value=inference_graph)
+    assert runtime.versions is not None
+    archive = SdkWorkflowArchive(
+        reader,
+        runtime.versions,
+        runtime.register_external_task,
+        on_archived=runtime._resume_archived_project_task,
+    )
+    runtime._sdk_workflow_archive = archive
+    authenticated = replace(context, cookie="session=owner")
+    archive.schedule(store, authenticated, store.load_snapshot().external_tasks)
+    await asyncio.gather(*archive._workers.values())
+    reader.assert_awaited_once_with(
+        "sdk-evaluation", replace(authenticated, x_cluster=project.cluster)
+    )
+    assert [task.task_id for task in store.load_snapshot().external_tasks] == [
+        "sdk-evaluation"
+    ]
+    assert version_runtime[1].submissions == []
     snapshot = await runtime.get_snapshot(scope, context)
     assert snapshot.experiment_executions
     run = snapshot.experiment_executions[0]
@@ -584,6 +708,8 @@ async def test_selected_eval_submission_requires_its_own_inference_receipt(
         (run,) = snapshot.experiment_executions
         assert run.platform_task_id == identity
         assert run.state == ("needs_input" if identity == "score-only" else "succeeded")
+        if identity == "score-only":
+            assert sdk_inference_receipts(store, project, {task.id})[identity] is None
 
     saved = store.load_snapshot()
     assert saved.experiment_executions
@@ -689,10 +815,10 @@ async def test_blocked_model_eval_projects_a_new_signed_retry(
         trusted_platform=True,
         auto_run=False,
     )
-    blocked = await current_run()
-    assert blocked.state == "needs_input"
-    assert blocked.platform_task_id == "new-evaluation"
-    assert blocked.waiting_reason
+    waiting = await current_run()
+    assert waiting.state == "waiting_receipt"
+    assert waiting.platform_task_id == "new-evaluation"
+    assert waiting.waiting_reason
 
     inference_graph["nodes"][1]["data"]["config"]["command"] = (
         "python3 evaluate_inference.py --endpoint '$param' "

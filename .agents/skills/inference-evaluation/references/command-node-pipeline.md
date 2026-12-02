@@ -26,6 +26,8 @@ SDK 身份和关联上下文。SDK 解释器已安装轻量准备函数：业务
 添加 `"model_source":{"type":"clone"}` 时，model_path 填中心仓模型标识；
 添加 `"model_source":{"type":"download","download_source":"huggingface"}` 时填外部仓模型名称。
 下载源还支持 modelscope，省略时默认 huggingface。model_source 只写入评测配置 JSON。
+Train 产出 LoRA 时，model_path 填上游登记的适配器路径，例如 `/workspace/train/run/final_model`，
+并按 [模型来源契约](input-contract.md) 配置 `type="checkpoint"`、`kind="lora"` 和实际基模。
 
 max_model_len 可按模型约束指定。平台实时校验资源；不支持时修正明确的配置，不切换节点类型。
 served_model_name 来自服务契约，默认 default，不从 checkpoint 路径猜测。
@@ -76,10 +78,12 @@ workflow = json.loads(Path(validated_workflow_path).read_text(encoding="utf-8"))
 SDK 提交该实际图时使用上下文提供的
 out_id，并设置 `max_retries=0`；一次成功的 create 之后分别保存平台 task_id 和业务产物位置。
 超时、断连或响应无法解析且没有 task_id 时，提交结果待确认，不能自动重投。
-storage 使用 Inference → CPU；
+storage 和 checkpoint 的 full 模型使用 Inference → CPU；
 clone 使用 CloneAndCacheModel → Inference → CPU；
-download 使用 DownloadAndCacheModel → Inference → CPU。
-准备节点的 model_path 输出连接 Inference.model_path。
+download 使用 DownloadAndCacheModel → Inference → CPU；
+checkpoint 的 lora 适配器使用 ModelMergeLoraNode → Inference → CPU。
+准备节点的 model_path 或 merged_model_path 输出连接 Inference.model_path。
+LoRA 评测的合并模型写入本轮评测目录，评分回执记录原适配器路径。
 服务端连接 Inference.endpoint 与 CustomCommandCPUNode.param，CPU 通过
 直接的小写 `$param` 请求内部服务。CPU 不启动或安装 vLLM，不需要外部部署 API Key。
 需要同步画布时使用同一份冻结 DSL，提交的是校验 Tool 保存到返回路径的实际图。

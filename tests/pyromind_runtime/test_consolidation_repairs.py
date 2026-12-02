@@ -1,7 +1,10 @@
 import json
 from datetime import timedelta
 
-from pyromind_runtime.application.consolidation_repairs import plan_repair
+from pyromind_runtime.application.consolidation_repairs import (
+    plan_repair,
+    repair_recipe_path,
+)
 from pyromind_runtime.domain.base import utc_now
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.commands import CommandReceipt
@@ -34,8 +37,8 @@ def test_repair_waits_for_author_then_reports_persistent_gap():
     assert "主会话直接补齐" in command.content[0].model_dump_json()
     assert next_repair()[1] == command
     assert "1086" in command.content[0].model_dump_json()
-    assert "prepare_pipeline" in command.content[0].model_dump_json()
-    assert "df_submit_pipeline" not in command.content[0].model_dump_json()
+    assert "verify_pipeline_locally" in command.content[0].model_dump_json()
+    assert "submit_workflow" not in command.content[0].model_dump_json()
     permission = snapshot.model_copy(update={"status": "waiting_for_confirmation"})
     assert "待授权" in next_repair(state=permission)[0].message
     active = snapshot.model_copy(update={"status": "running"})
@@ -78,5 +81,11 @@ def test_dataset_repair_checks_export_against_accepted_train_fields():
     assert command and isinstance(command.content[0], TextContent)
     guidance, facts = command.content[0].text.rsplit("\n", 1)
     assert json.loads(facts)["train_input_fields"] == fields
-    assert "提交小样前在本地导出一行，对照 train_input_fields" in guidance
+    assert "在沙箱先导出一行，对照 train_input_fields" in guidance
     assert "修正 Dataset 导出" in guidance
+    assert "train_fields=train_input_fields" in guidance
+    assert "train_uses_validation=inputs.train_uses_validation" in guidance
+    assert "replay_of_task_id=development_task.task_id" in guidance
+    assert "dataset_local_runs" in guidance
+    assert "local-replay.json" in guidance
+    assert repair_recipe_path("sha256:" + "4" * 64, "dataset") in guidance

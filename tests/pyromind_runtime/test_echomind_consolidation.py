@@ -233,6 +233,98 @@ def test_train_only_plan_compiles_without_training_validation(
     )
 
 
+def test_consolidation_binds_train_adapter_to_eval_merge(project, context, proposal):
+    base_config = proposal.train_runtime
+    adapter_train = {
+        **base_config,
+        "artifact_selection": "lora_adapter",
+        "output_uri": "/workspace/runs/{graph_run_id}/{stage_run_id}/lora",
+        "output_node_id": "2",
+        "workflow": {
+            "nodes": [
+                *base_config["workflow"]["nodes"],
+                {
+                    "id": "2",
+                    "data": {
+                        "nodeType": "ModelTrainSFTNode",
+                        "config": {"output_path": ""},
+                    },
+                },
+                {
+                    "id": "4",
+                    "data": {
+                        "nodeType": "PyroMindWandbConfigBuilderNode",
+                        "config": {},
+                    },
+                },
+            ],
+            "edges": [
+                {
+                    "source": "4",
+                    "sourceHandle": "wandb_config",
+                    "target": "2",
+                    "targetHandle": "wandb_config",
+                }
+            ],
+        },
+    }
+    merge = "nodes[1].data.config"
+    evaluation = {
+        **proposal.evaluator_runtime,
+        "workflow": {
+            "nodes": [
+                *proposal.evaluator_runtime["workflow"]["nodes"],
+                {
+                    "id": "2",
+                    "data": {
+                        "nodeType": "ModelMergeLoraNode",
+                        "config": {
+                            "lora_path": "",
+                            "model_path": "",
+                            "output_path": "",
+                        },
+                    },
+                },
+                {"id": "3", "data": {"nodeType": "VLLMInference", "config": {}}},
+            ],
+            "edges": [
+                {
+                    "source": "2",
+                    "sourceHandle": "merged_model_path",
+                    "target": "3",
+                    "targetHandle": "model_path",
+                }
+            ],
+        },
+        "workflow_bindings": {
+            f"{merge}.lora_path": "candidate_model",
+            f"{merge}.model_path": "base_model",
+        },
+        "workflow_templates": {
+            f"{merge}.output_path": (
+                "/workspace/runs/{graph_run_id}/{stage_run_id}/merged"
+            )
+        },
+    }
+    result = compile_consolidation(
+        project,
+        context,
+        proposal.model_copy(
+            update={"train_runtime": adapter_train, "evaluator_runtime": evaluation}
+        ),
+    )
+    _, train, eval_node = result.nodes
+    assert train.config["train_runtime"]["artifact_selection"] == "lora_adapter"
+    assert eval_node.inputs["base_model"].binding.value == context.base_model
+    assert eval_node.inputs["candidate_model"].binding.node_id == train.id
+    with pytest.raises(ValueError, match="Eval 的模型绑定与 Train 产物不匹配"):
+        compile_consolidation(
+            project,
+            context,
+            proposal.model_copy(update={"train_runtime": adapter_train}),
+        )
+
+
 @pytest.mark.parametrize("legacy_replay", [False, True])
 def test_reviews_and_applies_original_project(
     legacy_replay,
@@ -466,10 +558,16 @@ def test_script_compilation_reports_missing_recipe_or_accepts_agent_output(
     assert context.evidence == revised.evidence
     assert revised.source_batch == raw
 
+    scripts = [{"artifact_id": "v42", "logical_key": "prepare/export.py", "version": 2}]
     monkeypatch.setattr(
         echomind_script_consolidation,
         "consolidation_references",
-        Mock(return_value={"train": {"runtime_candidate": proposal.train_runtime}}),
+        Mock(
+            return_value={
+                "train": {"runtime_candidate": proposal.train_runtime},
+                "dataset": {"research_scripts": scripts},
+            }
+        ),
     )
     monkeypatch.setattr(
         echomind_script_consolidation,
@@ -486,7 +584,11 @@ def test_script_compilation_reports_missing_recipe_or_accepts_agent_output(
     monkeypatch.setattr(
         echomind_script_consolidation,
         "_workflow_receipt",
-        Mock(return_value=Mock(workflow=_workflow(command="historical prepare"))),
+        Mock(
+            return_value=Mock(
+                workflow=_workflow(command="historical prepare"), dataset_recipe=None
+            )
+        ),
     )
     recipe = ConsolidationRecipe(
         evidence_sha256=revised.evidence_sha256,
@@ -510,6 +612,7 @@ def test_script_compilation_reports_missing_recipe_or_accepts_agent_output(
         "eval": "ready",
     }
     assert review.draft is None
+    assert review.assets["dataset_research_scripts"] == scripts
     assert [item.stage for item in review.blockers] == ["dataset"]
     if authored_dataset:
         assert review.blockers[0].code == "dataset_replay_required"

@@ -5,9 +5,16 @@ import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from string import Formatter
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, computed_field
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    computed_field,
+    model_validator,
+)
 
 from pyromind_agent_server.echomind_dataset_runtime import DatasetWorkflowConfig
 from pyromind_agent_server.echomind_development_lineage import (
@@ -110,6 +117,9 @@ class ConsolidationStageStatus(BaseModel):
     status: Literal["ready", "blocked"]
     verification: Literal["static", "replayed"] | None = None
     verification_task_ids: tuple[str, ...] = ()
+    verification_local_run_ids: tuple[str, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
 
 
 class TrainReaderProbe(BaseModel):
@@ -134,12 +144,23 @@ class ConsolidationDatasetReplay(BaseModel):
         default=None, exclude_if=lambda v: v is None
     )
     dataset_runtime_sha256: str
-    task_ids: tuple[str, str]
+    task_ids: tuple[str, str] | tuple[()] = ()
+    local_run_ids: tuple[str, str] | tuple[()] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
     source_kinds: tuple[str, str]
     source_fingerprints: tuple[str, str]
     train_fingerprints: tuple[str, str]
     train_rows: tuple[int, int]
     val_rows: tuple[int, int]
+
+    @model_validator(mode="after")
+    def verify_proof_source(self) -> ConsolidationDatasetReplay:
+        if bool(self.task_ids) == bool(self.local_run_ids):
+            raise ValueError("Dataset proof must use one source of replay evidence.")
+        if self.local_run_ids and self.local_run_ids[0] == self.local_run_ids[1]:
+            raise ValueError("Dataset proof requires two different local runs.")
+        return self
 
 
 class _ReviewedReplay(BaseModel):
@@ -168,6 +189,9 @@ class ConsolidationRecipe(BaseModel):
 
     evidence_sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     dataset_runtime: JsonObject | None = None
+    dataset_local_runs: tuple[
+        Annotated[str, Field(min_length=1, max_length=4000)], ...
+    ] = Field(default=(), max_length=2)
     train_runtime: JsonObject | None = None
     evaluator_runtime: JsonObject | None = None
 
@@ -188,6 +212,11 @@ _EXECUTORS = {
     "dataset": "dataset_runtime",
     "train": "train_runtime",
     "evaluator": "evaluator_runtime",
+}
+_TRAIN_VALIDATION_INPUTS = {
+    "training_validation",
+    "fixed_train_validation",
+    "validation_dataset",
 }
 _MESSAGES = "echomind://schemas/messages-dataset/v1"
 _MODEL = "echomind://schemas/model/v1"
@@ -314,7 +343,7 @@ def consolidation_context(
     }
     fixed_train = _approved_path(
         by_type["train"],
-        names={"training_validation", "fixed_train_validation"},
+        names=_TRAIN_VALIDATION_INPUTS,
         optional=True,
     )
     if fixed_train:
@@ -344,7 +373,9 @@ def _confirmed_train_only(
         return False
     dataset_inputs = {"train_dataset", "train_data", "train_messages"}
     names = {item.name for item in task.inputs}
-    if not (names & dataset_inputs) or names - dataset_inputs - {"base_model", "model"}:
+    if not (names & dataset_inputs) or names & (
+        _TRAIN_VALIDATION_INPUTS | {"val_messages"}
+    ):
         return False
     nodes, edges = receipt.workflow.get("nodes"), receipt.workflow.get("edges")
     if not isinstance(nodes, list) or not isinstance(edges, list):
@@ -430,7 +461,10 @@ def _input(contract: ProjectNodeOutput, **binding: str) -> ProjectNodeInput:
 
 
 def _stage_inputs_outputs(
-    kind: str, context: ConsolidationContext, stage_nodes: dict[str, ProjectNode]
+    kind: str,
+    context: ConsolidationContext,
+    stage_nodes: dict[str, ProjectNode],
+    config: JsonObject,
 ) -> tuple[dict[str, ProjectNodeInput], dict[str, ProjectNodeOutput]]:
     dataset, train = stage_nodes["dataset"], stage_nodes["train"]
     if kind == "dataset":
@@ -458,14 +492,20 @@ def _stage_inputs_outputs(
                 _VAL_ROWS, kind="node_output", node_id=dataset.id, port="val_messages"
             )
         return inputs, {"trained_model": _TRAINED_MODEL}
-    return {
+    inputs = {
         "candidate_model": _input(
             _TRAINED_MODEL, kind="node_output", node_id=train.id, port="trained_model"
         ),
         "validation_dataset": _input(
             _VAL_ROWS, kind="literal", value=context.validation_dataset
         ),
-    }, {"eval_report": _REPORT}
+    }
+    bindings = config.get("workflow_bindings")
+    if isinstance(bindings, dict) and "base_model" in bindings.values():
+        inputs["base_model"] = _input(
+            _TRAINED_MODEL, kind="literal", value=context.base_model
+        )
+    return inputs, {"eval_report": _REPORT}
 
 
 def compile_consolidation(
@@ -491,8 +531,15 @@ def compile_consolidation(
     for node in project.graph.nodes:
         executor = _EXECUTORS[node.type]
         config, provenance = configs[node.type]
-        inputs, outputs = _stage_inputs_outputs(node.type, context, stage_nodes)
-        _validate_stage_config(node, config, inputs, provenance.task_id)
+        inputs, outputs = _stage_inputs_outputs(node.type, context, stage_nodes, config)
+        rendered = _validate_stage_config(node, config, inputs, provenance.task_id)
+        selection = proposal.train_runtime.get("artifact_selection")
+        if node.type == "evaluator" and selection in ("merged_model", "lora_adapter"):
+            assert rendered is not None
+            _validate_evaluation_model_handoff(
+                rendered,
+                lora=selection == "lora_adapter",
+            )
         node_config = {
             **node.config,
             executor: config,
@@ -554,7 +601,7 @@ def validate_consolidation_stage(
         "train": context.evidence.train,
         "eval": context.evidence.eval,
     }
-    inputs, _ = _stage_inputs_outputs(node.type, context, nodes)
+    inputs, _ = _stage_inputs_outputs(node.type, context, nodes, config)
     return _validate_stage_config(node, config, inputs, receipts[stage].task_id)
 
 
@@ -695,6 +742,48 @@ def _validate_workflow_render(
     if output_uri not in rendered_nodes:
         raise ValueError(f"Stage {node.id} workflow must bind its run-specific output.")
     return rendered
+
+
+def _validate_evaluation_model_handoff(workflow: JsonObject, *, lora: bool) -> None:
+    nodes = workflow.get("nodes")
+    edges = workflow.get("edges")
+    assert isinstance(nodes, list) and isinstance(edges, list)
+    merges = []
+    serving_ids = set()
+    for node in nodes:
+        if (
+            not isinstance(node, dict)
+            or not isinstance(node_id := node.get("id"), str)
+            or not isinstance(data := node.get("data"), dict)
+        ):
+            continue
+        if data.get("nodeType") == "VLLMInference":
+            serving_ids.add(node_id)
+        if data.get("nodeType") == "ModelMergeLoraNode" and isinstance(
+            config := data.get("config"), dict
+        ):
+            if (
+                config.get("lora_path")
+                == "/workspace/consolidation-probe/candidate_model"
+            ):
+                merges.append((node_id, config.get("model_path")))
+    if lora and len(merges) == 1:
+        source, base = merges[0]
+        if base == "/workspace/consolidation-probe/base_model" and any(
+            isinstance(edge, dict)
+            and edge.get("source") == source
+            and edge.get("sourceHandle") == "merged_model_path"
+            and isinstance(target := edge.get("target"), str)
+            and target in serving_ids
+            and edge.get("targetHandle") == "model_path"
+            for edge in edges
+        ):
+            return
+    elif not lora and not merges:
+        return
+    raise ValueError(
+        "Eval 的模型绑定与 Train 产物不匹配。LoRA 需要在 Eval 内用原基模合并后推理。"
+    )
 
 
 def apply_consolidation(

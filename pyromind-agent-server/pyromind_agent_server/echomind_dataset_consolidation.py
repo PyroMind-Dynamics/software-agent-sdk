@@ -178,7 +178,7 @@ def extract_dataset_recipe(
                 _dataset_blocker(
                     "dataset_recipe_required",
                     "已找到数据处理工作流，尚缺从本轮输入到训练数据的可重放配方。"
-                    "Agent 需关联输入准备、处理和导出脚本，并用两批不同的小样验证。",
+                    "Agent 需关联输入准备、处理和导出脚本，在会话沙箱验证两批小样。",
                 ),
             ),
         )

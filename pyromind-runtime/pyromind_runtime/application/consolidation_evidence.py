@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from hashlib import sha256
 from typing import Literal
 
@@ -39,6 +39,18 @@ _TASK_ID = re.compile(r"[0-9]{1,64}")
 
 class ConsolidationEvidenceError(ValueError):
     pass
+
+
+class ConsolidationWorkflowArchiveMissing(ConsolidationEvidenceError):
+    stage: Stage = "dataset"
+
+    def __init__(self, task_id: str) -> None:
+        self.task_id = task_id
+        super().__init__(
+            f"Dataset task {task_id} succeeded, but its submitted Studio workflow "
+            "has not been archived. Retry with the Project owner's platform "
+            "session in the Project cluster."
+        )
 
 
 class ConsolidationStageEvidence(ContractModel):
@@ -105,7 +117,8 @@ def select_consolidation_evidence(
                     revision=pipeline.execution_revision,
                 )
             )
-    for receipt in store.load_workflow_execution_requests().values():
+    receipts = store.load_workflow_execution_requests().values()
+    for receipt in receipts:
         task_id = receipt.task_id or ""
         task = tasks.get(task_id)
         if (
@@ -166,6 +179,13 @@ def select_consolidation_evidence(
             )
         )
 
+    if approved_project is not None:
+        missing = _missing_dataset_archive(
+            tasks, scoped, receipts, approved_project.cluster, selected.get("dataset")
+        )
+        if missing is not None:
+            raise ConsolidationWorkflowArchiveMissing(missing)
+
     return ConsolidationEvidence(
         conversation_id=snapshot.conversation_id,
         dataset=_select_stage(
@@ -174,6 +194,39 @@ def select_consolidation_evidence(
         train=_select_stage("train", candidates["train"], selected.get("train")),
         eval=_select_stage("eval", candidates["eval"], selected.get("eval")),
     )
+
+
+def _missing_dataset_archive(
+    tasks: dict[str, ExternalTaskState],
+    scoped: dict[str, str],
+    receipts: Iterable[WorkflowExecutionRequest],
+    project_cluster: str | None,
+    task_id: str | None,
+) -> str | None:
+    eligible = []
+    for identifier, stage in scoped.items():
+        task = tasks[identifier]
+        correlation = task.correlation
+        if (
+            stage == "dataset"
+            and (task_id is None or identifier == task_id)
+            and task.kind == "data_preparation"
+            and correlation is not None
+            and correlation.task_kind == "data_preparation"
+            and correlation.cluster
+            and (project_cluster is None or correlation.cluster == project_cluster)
+            and (task.x_cluster is None or task.x_cluster == correlation.cluster)
+        ):
+            eligible.append(identifier)
+    if len(eligible) != 1:
+        return None
+    identifier = eligible[0]
+    if any(
+        receipt.task_id == identifier or receipt.request_id == f"sdk:{identifier}"
+        for receipt in receipts
+    ):
+        return None
+    return identifier
 
 
 def _approved_sdk_tasks(

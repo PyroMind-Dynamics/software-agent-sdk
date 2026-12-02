@@ -262,6 +262,8 @@ def submit_workflow(
     name: str | None = None,
 ) -> TrainingTaskCreateResponse:
     """Call SDK create once; association and Project updates remain caller-owned."""
+    if os.environ.get("PYROMIND_TASK_CONTEXTS") == "{}":
+        raise ValueError("This execution context does not allow Studio submissions")
     if not out_id.strip():
         raise ValueError("out_id must come from the current execution context")
     workflow_name = name or workflow.get("name")

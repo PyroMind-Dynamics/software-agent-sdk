@@ -268,12 +268,14 @@ def _build_dataflow_command(
     reuse_assessment: dict[str, Any] | None = None,
     support_file_name: str | None = None,
     cluster: str | None = None,
+    local_python: str | None = None,
 ) -> str:
-    """Assemble the shell command executed inside the CustomCommandNode Pod."""
-    pod_input = _pod_path(input_path)
-    pod_output_dir = _pod_path(output_dir)
+    """Assemble the DataFlow command for Studio or the existing sandbox runtime."""
+    storage_mount = "/workspace" if local_python is not None else "/target-workspace"
+    pod_input = f"{storage_mount}{input_path}"
+    pod_output_dir = f"{storage_mount}{output_dir}"
     if runtime_storage_dir:
-        pod_runtime_dir = _pod_path(runtime_storage_dir)
+        pod_runtime_dir = f"{storage_mount}{runtime_storage_dir}"
     else:
         pod_runtime_dir = (
             f"{pod_output_dir}/{runtime_dir_name}"
@@ -282,7 +284,8 @@ def _build_dataflow_command(
         )
     frozen_script = f"{pod_output_dir}/{frozen_script_name}"
     output_file = f"{pod_output_dir}/processed.jsonl"
-    venv_python = "/tmp/df-venv/bin/python"
+    python = local_python or "/tmp/df-venv/bin/python"
+    venv_python = shlex.quote(python)
     setup_log = f"{pod_output_dir}/setup.log"
     pipeline_log = f"{pod_output_dir}/pipeline.log"
     validation_log = f"{pod_output_dir}/validation.log"
@@ -356,9 +359,14 @@ def _build_dataflow_command(
             f"test -f {shlex.quote(f'{pod_runtime_dir}/{filename}')}"
             for filename in required_runtime_files
         ],
-        f"python3 -m venv /tmp/df-venv > {shlex.quote(setup_log)} 2>&1",
-        install,
     ]
+    if local_python is None:
+        setup_steps.extend(
+            [
+                f"python3 -m venv /tmp/df-venv > {shlex.quote(setup_log)} 2>&1",
+                install,
+            ]
+        )
     fingerprint_tool = f"{pod_runtime_dir}/source_fingerprint.py"
     setup_steps.append(
         "source_fingerprint_before=$("
@@ -428,7 +436,7 @@ print(root)
                 "image_root=$("
                 + shlex.join(
                     [
-                        venv_python,
+                        python,
                         "-c",
                         image_root_source,
                         pod_input,

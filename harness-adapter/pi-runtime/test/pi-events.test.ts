@@ -217,4 +217,15 @@ test("a marked project reply streams safe fragments with the final message ident
   assert.equal(delta("[[echomind:reply]]公开前缀<thi").payload.project_reply_delta, "公开前缀");
   assert.equal(delta("nk>internal").payload.project_reply_delta, undefined);
   assert.equal(finish("[[echomind:reply]]公开前缀<think>internal").payload.project_reply, null);
+
+  const answer = "数据准备已完成，已校验 `<think>依据</think>`，训练也已经提交。";
+  start();
+  assert.equal(delta("[[echomind:reply]]数据准备已完成，已校验 `<thi").payload.project_reply_delta,
+    "数据准备已完成，已校验 `");
+  assert.equal(delta("nk>依据</think>`，训练也已经提交。").payload.project_reply_delta, undefined);
+  assert.equal(finish("[[echomind:reply]]" + answer).payload.project_reply, answer);
+
+  start();
+  assert.equal(finish("[[echomind:reply]]" + answer + "\n<think>internal</think>").payload.project_reply, undefined);
+  assert.equal(finish("[[echomind:reply]]公开前缀 `<think>internal</think>").payload.project_reply, undefined);
 });

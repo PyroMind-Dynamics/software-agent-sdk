@@ -102,6 +102,47 @@ def test_train_rejects_two_sources_for_one_port(vision_train):
     assert _train_runtime_candidate(vision_train, "a" * 32, "21") is None
 
 
+@pytest.mark.parametrize("archived_merge", [False, True])
+def test_train_publishes_adapter_when_eval_merges(vision_train, archived_merge):
+    if not archived_merge:
+        vision_train["nodes"].pop()
+        vision_train["edges"].pop()
+    conversation = "a" * 32
+    recipe = _train_runtime_candidate(
+        vision_train, conversation, "21", lora_adapter=True
+    )
+    assert recipe
+    assert recipe["artifact_selection"] == "lora_adapter"
+    assert recipe["output_node_id"] == "train"
+    output_uri = recipe["output_uri"]
+    assert isinstance(output_uri, str)
+    assert output_uri.endswith("{graph_run_id}/{stage_run_id}/lora")
+    workflow = recipe["workflow"]
+    assert isinstance(workflow, dict)
+    assert "ModelMergeLoraNode" not in str(workflow)
+    assert "merged" not in str(workflow)
+    spec = TrainWorkflowSpec.model_validate(
+        {
+            "task_name": "probe",
+            "conversation_id": conversation,
+            "cluster": "test",
+            "workflow": workflow,
+            "bindings": recipe["workflow_bindings"],
+            "inputs": {
+                "base_model": "/workspace/base",
+                "train_dataset": "/workspace/current/train.jsonl",
+            },
+            "artifact_selection": recipe["artifact_selection"],
+            "output_node_id": recipe["output_node_id"],
+            "output_uri": output_uri.format(graph_run_id="run", stage_run_id="stage"),
+        }
+    )
+    assert spec.workflow
+    effective = prepare_workflow_for_submission(spec.workflow, spec=spec)
+    train = next(node for node in effective["nodes"] if node["id"] == "train")
+    assert train["data"]["config"]["output_path"] == spec.output_uri
+
+
 def test_text_dataset_with_direct_train_path(vision_train):
     vision_train["edges"].pop(0)
     vision_train["nodes"] = [n for n in vision_train["nodes"] if n["id"] != "path"]

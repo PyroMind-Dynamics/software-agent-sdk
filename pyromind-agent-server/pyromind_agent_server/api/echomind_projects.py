@@ -51,6 +51,7 @@ from pyromind_agent_server.echomind_consolidation import (
     ConsolidationProposal,
     ConsolidationRecipe,
     ConsolidationReview,
+    ConsolidationStageName,
     apply_consolidation,
     consolidation_context,
 )
@@ -176,6 +177,9 @@ from pyromind_common.tools.utils.platform_env import (
 from pyromind_common.tools.utils.pyromind_api_client import (
     get_api_key,
     get_pyromind_api_client,
+)
+from pyromind_runtime.application.consolidation_evidence import (
+    ConsolidationWorkflowArchiveMissing,
 )
 from pyromind_runtime.application.consolidation_repairs import (
     ConsolidationRepair,
@@ -546,32 +550,62 @@ async def draft_echomind_runtime_contract(
     )
 
 
+def _needs_approved_consolidation_plan(
+    store: FileProductStore, project_id: str
+) -> bool:
+    project_key = project_id.replace("-", "")
+    snapshot = store.load_snapshot()
+    if any(
+        (correlation := task.correlation) is not None
+        and correlation.signature
+        and correlation.execution
+        and correlation.execution.project_id.replace("-", "") == project_key
+        for task in snapshot.external_tasks
+    ):
+        return True
+    return any(
+        receipt.request_id.startswith("sdk:")
+        and receipt.correlation
+        and receipt.correlation.execution
+        for receipt in store.load_workflow_execution_requests().values()
+    )
+
+
 async def _load_consolidation_context(
     request: Request, project: ProjectInfo, task_ids: dict[str, str]
 ) -> ConsolidationContext:
     try:
         conversation = project.project.conversation_id
         root = get_conversation_service(request).conversations_dir
-        receipts = await asyncio.to_thread(
-            FileProductStore(root / conversation).load_workflow_execution_requests
-        )
+        context = context_for_profile(request, ECHOMIND_PRODUCT_PROFILE)
+        runtime = None
         approved = None
-        if any(
-            item.request_id.startswith("sdk:")
-            and item.correlation
-            and item.correlation.execution
-            for item in receipts.values()
+        if await asyncio.to_thread(
+            _needs_approved_consolidation_plan,
+            FileProductStore(root / conversation),
+            project.project.project_id,
         ):
-            approved = await get_product_runtime(request).get_project(
-                conversation, context_for_profile(request, ECHOMIND_PRODUCT_PROFILE)
+            runtime = get_product_runtime(request)
+            approved = await runtime.get_project(conversation, context)
+
+        def load_evidence() -> ConsolidationContext:
+            return consolidation_context(
+                project, root, task_ids=task_ids, approved_project=approved
             )
-        return await asyncio.to_thread(
-            consolidation_context,
-            project,
-            root,
-            task_ids=task_ids,
-            approved_project=approved,
-        )
+
+        try:
+            return await asyncio.to_thread(load_evidence)
+        except ConsolidationWorkflowArchiveMissing as exc:
+            if (
+                runtime is None
+                or not (context.cookie or context.authorization)
+                or context.x_cluster != project.project.cluster
+                or not await runtime.recover_consolidation_workflow(
+                    conversation, exc.task_id, context
+                )
+            ):
+                raise
+            return await asyncio.to_thread(load_evidence)
     except (FileNotFoundError, PermissionError) as exc:
         raise HTTPException(
             404, detail="Project execution evidence not found."
@@ -579,6 +613,16 @@ async def _load_consolidation_context(
     except ValidationError as exc:
         raise HTTPException(
             409, detail="Project execution evidence is invalid."
+        ) from exc
+    except ConsolidationWorkflowArchiveMissing as exc:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail={
+                "code": "workflow_archive_missing",
+                "stage": exc.stage,
+                "task_id": exc.task_id,
+                "message": str(exc),
+            },
         ) from exc
     except ValueError as exc:
         raise HTTPException(409, detail=str(exc)) from exc
@@ -789,7 +833,12 @@ async def _read_repair_recipes(
     invalid: list[ConsolidationBlocker] = []
     revisions: dict[str, str] = {}
     conversation = context.evidence.conversation_id
-    for stage in ("train", "eval"):
+    fields: dict[ConsolidationStageName, str] = {
+        "dataset": "dataset_local_runs",
+        "train": "train_runtime",
+        "eval": "evaluator_runtime",
+    }
+    for stage, field in fields.items():
         prefix = f"consolidation-{context.evidence_sha256[7:]}-{stage}-"
         if not any(r.command_id.startswith(prefix) for r in receipts):
             continue
@@ -801,7 +850,6 @@ async def _read_repair_recipes(
         if source is None:
             continue
         revisions[stage] = sha256(source.encode()).hexdigest()
-        field = "evaluator_runtime" if stage == "eval" else f"{stage}_runtime"
         try:
             patch = ConsolidationRecipe.model_validate_json(source)
             if (
@@ -809,8 +857,8 @@ async def _read_repair_recipes(
                 or patch.model_fields_set != {"evidence_sha256", field}
             ):
                 raise ValueError("补丁必须只包含当前证据摘要与本节点配置")
-            value = patch.model_dump()[field]
-            if not isinstance(value, dict):
+            value = patch.model_dump(mode="json")[field]
+            if not value:
                 raise ValueError("节点配置为空")
             recipe_fields[field] = value
         except ValueError as exc:
@@ -937,11 +985,20 @@ async def generate_echomind_consolidation(
                 "base_model": context.base_model,
                 "fixed_eval": context.validation_dataset,
                 "training_validation": context.training_validation,
+                "train_uses_validation": context.train_uses_validation,
             },
             "assets": review.assets.get(stage),
             "train_input_fields": review.assets.get("train_input_fields"),
             "train_development_input": review.assets.get("train_development_input"),
         }
+        if stage == "dataset" and (
+            scripts := review.assets.get("dataset_research_scripts")
+        ):
+            facts["dataset_research_scripts"] = scripts
+        if stage == "dataset" and (
+            recipe_evidence := review.assets.get("dataset_research_recipe")
+        ):
+            facts["dataset_research_recipe"] = recipe_evidence
         repair, command = plan_repair(
             stage=stage,
             evidence=context.evidence_sha256,
@@ -1005,6 +1062,8 @@ async def request_echomind_consolidation(
             ),
             consolidation.evidence,
             approved_project=consolidation.approved_project,
+            versions=runtime.versions,
+            request_context=context,
         )
         train_reference = references.get("train")
         if isinstance(train_reference, dict) and "runtime_candidate" in train_reference:
@@ -1145,7 +1204,9 @@ def _consolidation_prompt(
         "要转义。只引用已核验的平台可读资产，不把凭据写进配置或命令。\n\n"
         "Dataset 从 source_batch 处理真实源数据，输出 train_messages.jsonl 和"
         " val_messages.jsonl。绑定 {source_batch} 和 {output_uri}。从本 Project 的"
-        "已确认数据格式、标签策略、切分规则和成功回执提取实现。确有预处理时，将"
+        "已确认数据格式、标签策略、切分规则和成功回执提取实现。研发登记的脚本可在"
+        " references.dataset.research_scripts 查到，使用 artifact_id 读取对应版本。"
+        "确有预处理时，将"
         "整理源数据、生成中间清单和下游处理编入执行器支持的工作流。当前执行器直接"
         "提交平台工作流。若需要在提交前额外执行一次沙箱命令，注明该执行能力缺口。"
         "每轮使用独立中间目录，按实际挂载映射 Storage 路径。已封批的采集数据可按"
@@ -1156,17 +1217,21 @@ def _consolidation_prompt(
         "仅用于追溯。原图标注缺少可执行步骤、已确认标签或受支持的授权引用时，"
         "明确报告缺口和待补证据，结束本轮提案准备。\n\n"
         "Train 绑定 train_dataset、validation_dataset、base_model，保留已验证的模型训练"
-        "流程。优先核对并复用 references.train.runtime_candidate。缺少候选时，"
-        "按已脱敏的 references.train.workflow 生成。按产物绑定输出节点、参数和路径。"
-        "W&B 只复用参考中的占位符和"
-        " wandb_credential_task_id。\n\n"
-        "Eval 绑定 candidate_model 及 validation_dataset，直接评测 Train 刚产出的"
-        "模型和已确认的独立验证集。优先复用 references.eval.workflow 的节点及连线，"
+        "配置。优先复用 references.train.runtime_candidate。"
+        "按真实产物绑定节点、参数和路径。Eval 图内合并 LoRA 时，"
+        "Train 用 artifact_selection=lora_adapter，output_node_id 填训练节点 ID，"
+        "output_parameter 用 output_path，output_uri 填本轮训练输出目录。"
+        "Eval 直接加载完整模型时，沿用完整模型配置。"
+        "W&B 只复用参考中的占位符和 wandb_credential_task_id。\n\n"
+        "Eval 绑定 candidate_model 及 validation_dataset，评测本轮 Train 登记的模型。"
+        "LoRA 绑定到 ModelMergeLoraNode.lora_path，model_path 绑定同一 base_model，"
+        "在本轮独立目录合并后连到 VLLM。完整模型直接连到 VLLM。"
+        "优先复用 references.eval.workflow 的节点及连线，"
         "以及 references.eval.assets 中的版本化参数和脚本。"
         "用参数化的命令重建 CPU 步骤。"
         "保留研发时验证过的数据映射、评分规则、脚本和报告资源。"
         "脚本、配置、报告资源的路径必须真实且平台可读。将 {candidate_model}"
-        " 用于 VLLM 模型输入和评分命令的 --model-reference，将 {validation_dataset}"
+        " 用于评分命令的 --model-reference，将 {validation_dataset}"
         " 用于 --dataset-path。命令使用 --run-id {graph_run_id}。output_uri 指向写入的"
         " report.json，artifact_selection 用 evaluation_report。用"
         ' `report_path="{output_uri}"`，传 `--output-dir "$(dirname "$report_path")"`，'

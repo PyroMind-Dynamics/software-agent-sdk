@@ -52,7 +52,10 @@ from pyromind_common.tools.workflow.task_submission import (
     submit_workflow_task,
 )
 from pyromind_runtime.domain.context import RequestContext
-from pyromind_runtime.domain.storage_paths import to_storage_api_path
+from pyromind_runtime.domain.storage_paths import (
+    from_storage_api_path,
+    to_storage_api_path,
+)
 from pyromind_runtime.domain.task_correlation import TaskCorrelation
 from pyromind_runtime.domain.workflow_execution import WorkflowExecutionRequest
 from pyromind_runtime.infrastructure.file_product_store import (
@@ -61,6 +64,7 @@ from pyromind_runtime.infrastructure.file_product_store import (
 )
 from pyromind_runtime.ports.storage import (
     EvaluationStorageMissingError,
+    EvidenceRangeReader,
     WorkflowStorageReader,
     WorkflowStorageResolver,
 )
@@ -362,7 +366,8 @@ class PlatformTrainWorkflowBackend:
                 status = _status(task)
                 output_uri = (
                     _node_output_uri(client=client, task_id=task_id, spec=spec)
-                    if status == "succeeded" and spec.artifact_selection is None
+                    if status == "succeeded"
+                    and spec.artifact_selection in {None, "lora_adapter"}
                     else None
                 )
         finally:
@@ -377,6 +382,7 @@ class PlatformTrainWorkflowBackend:
                 credential_store=self.credential_store,
                 recorded_storage=self.recorded_storage,
                 observed_model_files=observed_model_files,
+                node_output_uri=output_uri,
             )
             if output_uri is None:
                 return TrainTaskState(
@@ -431,6 +437,7 @@ def _verified_artifact_uri(
     credential_store: RuntimeCredentialStore | None = None,
     recorded_storage: WorkflowStorageResolver | None = None,
     observed_model_files: list[str] | None = None,
+    node_output_uri: str | None = None,
 ) -> str | None:
     assert spec.output_uri is not None
     storage = build_runtime_storage(
@@ -442,6 +449,11 @@ def _verified_artifact_uri(
         recorded_storage=recorded_storage,
     )
     path = to_storage_api_path(spec.output_uri)
+    if spec.artifact_selection == "lora_adapter":
+        adapter = _verified_lora_output(storage, path, node_output_uri)
+        if adapter and observed_model_files is not None:
+            observed_model_files.append("adapter_config.json")
+        return adapter
     if spec.artifact_selection == "evaluation_report":
         try:
             report = json.loads(storage.read(path))
@@ -533,6 +545,37 @@ def _is_lora_adapter(files: set[str]) -> bool:
     return "adapter_config.json" in files and bool(
         files & {"adapter_model.safetensors", "adapter_model.bin"}
     )
+
+
+def _verified_lora_output(
+    storage: WorkflowStorageReader, output_root: str, node_output_uri: str | None
+) -> str | None:
+    if not node_output_uri:
+        return None
+    if node_output_uri.startswith("/target-workspace/"):
+        node_output_uri = node_output_uri.removeprefix("/target-workspace")
+    try:
+        path = to_storage_api_path(node_output_uri)
+        if not PurePosixPath(path).is_relative_to(output_root):
+            return None
+        files = storage.list(path)
+        if not _is_lora_adapter(files):
+            return None
+        config = json.loads(storage.read(f"{path}/adapter_config.json"))
+        if not isinstance(config, dict) or not config:
+            return None
+        weight = (
+            "adapter_model.safetensors"
+            if "adapter_model.safetensors" in files
+            else "adapter_model.bin"
+        )
+        if isinstance(storage, EvidenceRangeReader) and not storage.read_evidence_range(
+            f"{path}/{weight}", 0, 1
+        ):
+            return None
+    except (EvaluationStorageMissingError, ValueError):
+        return None
+    return from_storage_api_path(path)
 
 
 def _verify_dataset_credential_receipt(
@@ -819,10 +862,15 @@ def _node_output_uri(
     parameters = output.get("parameters")
     if not isinstance(parameters, list):
         return None
+    output_parameter = (
+        "model_output_path"
+        if spec.artifact_selection == "lora_adapter"
+        else spec.output_parameter
+    )
     for item in parameters:
         if not isinstance(item, Mapping):
             continue
-        if item.get("name") != spec.output_parameter:
+        if item.get("name") != output_parameter:
             continue
         value = item.get("value")
         if isinstance(value, str) and value.strip():

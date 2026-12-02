@@ -76,7 +76,13 @@ class TrainWorkflowSpec(BaseModel):
     output_uri: str | None = Field(default=None, max_length=4000)
     artifact_uri: str | None = Field(default=None, max_length=4000)
     artifact_selection: (
-        Literal["latest_lora_checkpoint", "merged_model", "evaluation_report"] | None
+        Literal[
+            "latest_lora_checkpoint",
+            "lora_adapter",
+            "merged_model",
+            "evaluation_report",
+        ]
+        | None
     ) = None
     output_node_id: str | None = Field(default=None, max_length=128)
     output_parameter: str = Field(default="output_path", min_length=1, max_length=128)
@@ -88,6 +94,8 @@ class TrainWorkflowSpec(BaseModel):
     def validate_workflow_source(self) -> TrainWorkflowSpec:
         if self.artifact_selection is not None and self.output_uri is None:
             raise ValueError("Artifact selection requires a configured output URI")
+        if self.artifact_selection == "lora_adapter" and self.output_node_id is None:
+            raise ValueError("LoRA adapter selection requires the Train node ID")
         if (self.workflow is None) == (self.workflow_path is None):
             raise ValueError("Workflow runtime requires exactly one source")
         if (self.command_template is None) != (self.command_binding_path is None):
@@ -367,6 +375,7 @@ class TrainRuntimeExecutor:
         if artifact_selection not in (
             None,
             "latest_lora_checkpoint",
+            "lora_adapter",
             "merged_model",
             "evaluation_report",
         ):

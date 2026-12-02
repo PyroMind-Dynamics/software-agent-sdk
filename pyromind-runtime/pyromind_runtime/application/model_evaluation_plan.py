@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shlex
+from collections.abc import Mapping
 from pathlib import PurePosixPath
 from typing import NamedTuple
 
@@ -19,7 +20,7 @@ from pyromind_runtime.domain.storage_paths import (
 )
 
 
-_MODEL_INPUTS = {"model", "merged_model", "checkpoint"}
+_MODEL_INPUTS = {"model", "merged_model", "checkpoint", "lora_adapter"}
 MODEL_EVALUATION_DATA_INPUTS = {
     "dataset",
     "val_dataset",
@@ -28,6 +29,9 @@ MODEL_EVALUATION_DATA_INPUTS = {
     "eval_data",
     "evaluation_dataset",
 }
+MISSING_INFERENCE_RECEIPT = "缺少目标模型在指定数据集上的推理回执。"
+_WAITING_INFERENCE_RECEIPT = "平台评测已成功，正在核验实际执行的工作流。"
+_INVALID_INFERENCE_RECEIPT = "已归档的工作流无法验证目标模型和数据集的推理。"
 
 
 def evaluation_role(item: PlanInput) -> str | None:
@@ -78,7 +82,7 @@ def verified_input_path(item: PlanInput, outputs: dict) -> str | None:
     value = outputs.get(item.output_name)
     if not isinstance(value, str) or not value:
         return None
-    if evaluation_role(item) == "model":
+    if evaluation_role(item) == "model" and item.output_name != "lora_adapter":
         selected = outputs.get("selected_checkpoint")
         if isinstance(selected, str) and selected:
             try:
@@ -154,6 +158,35 @@ def validate_evaluation_inputs(
             raise ValueError(f"{task.id} requires {item.name} at {expected}")
 
 
+def requires_lora_merge(task: ExperimentTask) -> bool:
+    return any(
+        evaluation_role(item) == "model" and item.output_name == "lora_adapter"
+        for item in task.inputs
+    )
+
+
+def planned_lora_bases(project: ProjectView, task: ExperimentTask) -> frozenset[str]:
+    upstream = {
+        item.task_id for item in task.inputs if evaluation_role(item) == "model"
+    }
+    train_stages = {stage.id for stage in project.plan.stages if stage.kind == "train"}
+    base_resources = {
+        item.resource_id for item in task.inputs if item.name == "base_model"
+    }
+    for train in project.plan.tasks:
+        if train.id in upstream and train.stage_id in train_stages:
+            base_resources.update(
+                item.resource_id
+                for item in train.inputs
+                if item.name in {"model", "base_model"}
+            )
+    return frozenset(
+        to_storage_api_path(resource.storage_path)
+        for resource in project.plan.resources
+        if resource.id in base_resources and resource.storage_path
+    )
+
+
 def submission_paths(
     tool_name: str | None, args: JsonObject, pipelines: dict[str, PipelineRun]
 ) -> tuple[str, str]:
@@ -181,30 +214,68 @@ def check_inference_receipt(
     run: ExperimentExecutionView,
     receipts: dict[str, PipelineRun],
     *,
-    sdk_receipts: dict[str, tuple[str, str]] | None = None,
+    sdk_receipts: Mapping[str, tuple[str, str] | None] | None = None,
     require_receipt: bool = False,
 ) -> ExperimentExecutionView:
-    if run.platform_task_id and sdk_receipts and run.platform_task_id in sdk_receipts:
-        return run
-    receipt = receipts.get(run.platform_task_id) if run.platform_task_id else None
-    if not inference_paths(receipt) and (
-        require_receipt or receipt is not None or run.state == "succeeded"
+    legacy_wait = (
+        run.state == "needs_input" and run.waiting_reason == MISSING_INFERENCE_RECEIPT
+    )
+    if run.state in {"failed", "cancelled"} or (
+        run.state == "needs_input" and not legacy_wait
     ):
-        return run.model_copy(
-            update={
-                "state": "needs_input",
-                "report_state": "not_started",
-                "report_uri": None,
-                "artifacts": (),
-                "waiting_reason": "缺少目标模型在指定数据集上的推理回执。",
-            }
-        )
-    return run
+        return run
+    task_id = run.platform_task_id
+    receipt = receipts.get(task_id) if task_id else None
+    if inference_paths(receipt) or (
+        task_id and sdk_receipts and sdk_receipts.get(task_id)
+    ):
+        if run.state == "waiting_receipt" or legacy_wait:
+            return run.model_copy(
+                update={"state": "waiting_analysis", "waiting_reason": None}
+            )
+        return run
+    archived = receipt is not None or bool(
+        task_id and sdk_receipts and task_id in sdk_receipts
+    )
+    if not (
+        require_receipt
+        or archived
+        or legacy_wait
+        or run.state in {"succeeded", "waiting_receipt"}
+    ):
+        return run
+    waiting = bool(task_id) and not archived
+    reason = (
+        _WAITING_INFERENCE_RECEIPT
+        if waiting
+        else _INVALID_INFERENCE_RECEIPT
+        if archived
+        else MISSING_INFERENCE_RECEIPT
+    )
+    return run.model_copy(
+        update={
+            "state": "waiting_receipt" if waiting else "needs_input",
+            "report_state": "not_started",
+            "report_uri": None,
+            "artifacts": (),
+            "waiting_reason": reason,
+        }
+    )
 
 
-def sdk_inference_paths(workflow: JsonObject) -> tuple[str, str] | None:
+def sdk_inference_paths(
+    workflow: JsonObject,
+    *,
+    require_lora_merge: bool = False,
+    expected_lora_bases: frozenset[str] = frozenset(),
+) -> tuple[str, str] | None:
     """Recognize the frozen inference topology emitted by the SDK evaluation helper."""
-    paths = {(match.model, match.dataset) for match in _sdk_inference_matches(workflow)}
+    matches = _sdk_inference_matches(
+        workflow,
+        require_lora_merge=require_lora_merge,
+        expected_lora_bases=expected_lora_bases,
+    )
+    paths = {(match.model, match.dataset) for match in matches}
     return next(iter(paths)) if len(paths) == 1 else None
 
 
@@ -228,19 +299,97 @@ def sdk_evaluation_node(workflow: JsonObject) -> SDKInferenceNode | None:
     return match._replace(output_dir=output)
 
 
-def _sdk_inference_matches(workflow: JsonObject) -> set[SDKInferenceNode]:
+def _sdk_inference_matches(
+    workflow: JsonObject,
+    *,
+    require_lora_merge: bool = False,
+    expected_lora_bases: frozenset[str] = frozenset(),
+) -> set[SDKInferenceNode]:
     nodes = workflow.get("nodes")
     edges = workflow.get("edges")
     if not isinstance(nodes, list) or not isinstance(edges, list):
         return set()
     graph_nodes = {
-        str(node["id"]): node
+        key: (node_id(node), config)
         for node in nodes
         if isinstance(node, dict)
-        and isinstance(node.get("id"), str)
-        and isinstance(node.get("data"), dict)
+        and isinstance(key := node.get("id"), str)
+        and isinstance(config := node.get("data"), dict)
     }
-    data = {identity: node["data"] for identity, node in graph_nodes.items()}
+    data = {identity: config for identity, (_, config) in graph_nodes.items()}
+    if len(data) != len(nodes):
+        return set()
+
+    def sources(node: object, port: str) -> list[tuple[object, object]]:
+        return [
+            (edge.get("source"), edge.get("sourceHandle"))
+            for edge in edges
+            if isinstance(edge, dict)
+            and edge.get("target") == node
+            and edge.get("targetHandle") == port
+        ]
+
+    def sourced_model(
+        connection: tuple[object, object], *, allow_merge: bool
+    ) -> str | None:
+        node, port = connection
+        if not isinstance(node, str) or node not in data:
+            return None
+        source = data[node]
+        config = source.get("config")
+        if not isinstance(config, dict):
+            return None
+        node_type = source.get("nodeType")
+        if (
+            node_type == "ModelMergeLoraNode"
+            and allow_merge
+            and port == "merged_model_path"
+        ):
+            if sources(node, "lora_path") or sources(node, "output_path"):
+                return None
+            adapter, output = config.get("lora_path"), config.get("output_path")
+            if not isinstance(adapter, str) or not isinstance(output, str):
+                return None
+            base = model_input(node, config, allow_merge=False)
+            if base is None:
+                return None
+            adapter_path, output_path = (
+                to_storage_api_path(adapter),
+                to_storage_api_path(output),
+            )
+            base_path = to_storage_api_path(base) if base.startswith("/") else None
+            if (
+                output_path in {adapter_path, base_path}
+                or expected_lora_bases
+                and expected_lora_bases != {base_path}
+            ):
+                return None
+            return adapter
+        if not allow_merge or not require_lora_merge:
+            field = {
+                "CloneAndCacheModel": "model",
+                "DownloadAndCacheModel": "modelname",
+            }.get(str(node_type))
+            if field and port == "model_path" and not sources(node, field):
+                value = config.get(field)
+                if isinstance(value, str) and value:
+                    return value
+        return None
+
+    def model_input(node: object, config: dict, *, allow_merge: bool) -> str | None:
+        literal = config.get("model_path")
+        connections = sources(node, "model_path")
+        if not connections:
+            if (
+                isinstance(literal, str)
+                and literal
+                and not (allow_merge and require_lora_merge)
+            ):
+                return literal
+        elif len(connections) == 1 and literal in (None, ""):
+            return sourced_model(connections[0], allow_merge=allow_merge)
+        return None
+
     matches: set[SDKInferenceNode] = set()
     for edge in edges:
         if not isinstance(edge, dict) or (
@@ -260,6 +409,9 @@ def _sdk_inference_matches(workflow: JsonObject) -> set[SDKInferenceNode]:
             or scoring.get("nodeType") != "CustomCommandCPUNode"
             or not isinstance(serving_config, dict)
             or not isinstance(scoring_config, dict)
+            or scoring_config.get("param") not in (None, "")
+            or sources(edge.get("target"), "param")
+            != [(edge.get("source"), "endpoint")]
         ):
             continue
         command = scoring_config.get("command")
@@ -278,30 +430,19 @@ def _sdk_inference_matches(workflow: JsonObject) -> set[SDKInferenceNode]:
             continue
         flags = dict(zip(arguments[2::2], arguments[3::2], strict=True))
         model, dataset = flags.get("--model-reference"), flags.get("--dataset-path")
-        if not model or not dataset or flags.get("--endpoint") != "$param":
-            continue
-        actual_model = serving_config.get("model_path")
-        if not actual_model:
-            sources = [
-                data.get(str(source.get("source")))
-                for source in edges
-                if isinstance(source, dict)
-                and source.get("target") == edge.get("source")
-                and source.get("targetHandle") == "model_path"
-                and source.get("sourceHandle") in {"model_path", "merged_model_path"}
-            ]
-            if len(sources) == 1 and isinstance(source := sources[0], dict):
-                config = source.get("config")
-                field = {
-                    "ModelMergeLoraNode": "lora_path",
-                    "CloneAndCacheModel": "model",
-                    "DownloadAndCacheModel": "modelname",
-                }.get(str(source.get("nodeType")))
-                if isinstance(config, dict) and field:
-                    actual_model = config.get(field)
-        if not isinstance(actual_model, str):
+        if (
+            len(flags) != (len(arguments) - 2) // 2
+            or not model
+            or not dataset
+            or flags.get("--endpoint") != "$param"
+        ):
             continue
         try:
+            actual_model = model_input(
+                edge.get("source"), serving_config, allow_merge=True
+            )
+            if actual_model is None:
+                continue
             if model.startswith("/") and actual_model.startswith("/"):
                 same = to_storage_api_path(model) == to_storage_api_path(actual_model)
             else:
@@ -312,7 +453,7 @@ def _sdk_inference_matches(workflow: JsonObject) -> set[SDKInferenceNode]:
         if same:
             matches.add(
                 SDKInferenceNode(
-                    node_id(graph_nodes[str(edge.get("target"))]),
+                    graph_nodes[str(edge.get("target"))][0],
                     model,
                     dataset,
                     flags.get("--output-dir"),

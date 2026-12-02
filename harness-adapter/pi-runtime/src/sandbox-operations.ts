@@ -359,7 +359,7 @@ export interface FallbackSandboxFileClientOptions {
   endpoints?: SandboxEndpointSession;
 }
 
-function isWorkflowPlan(path: string): boolean {
+export function isWorkflowPlan(path: string): boolean {
   return path === "public_data/workflowPLAN.json" || path.endsWith("/public_data/workflowPLAN.json");
 }
 
@@ -513,6 +513,7 @@ export function createSandboxFileOperations(
   client: SandboxFileClientLike,
   mirror?: SandboxReadMirror,
   signal?: AbortSignal,
+  validatePlan?: (content: string) => Promise<unknown>,
 ): SandboxFileOperations {
   let cached: { path: string; buffer: Buffer } | undefined;
   const readBytes = async (path: string): Promise<Buffer> => {
@@ -552,7 +553,9 @@ export function createSandboxFileOperations(
       } catch {
         throw new Error("The workflow plan is incomplete or invalid JSON. Read the plan and write a complete document.");
       }
+      await validatePlan?.(content);
     }
+    signal?.throwIfAborted();
     await client.write(path, content, signal);
     if (!isPlan) return;
     const expected = Buffer.from(content);

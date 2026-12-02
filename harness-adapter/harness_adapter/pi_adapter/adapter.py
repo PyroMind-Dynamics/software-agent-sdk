@@ -89,6 +89,7 @@ from pyromind_common.workflow_canvas.models import (
 )
 from pyromind_common.workflow_canvas.store import FileWorkflowCanvasStore
 from pyromind_runtime.application.pipeline_runs import PipelineRuns
+from pyromind_runtime.application.plan_execution import validate_plan_write
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.commands import (
     CancelCommand,
@@ -2346,6 +2347,12 @@ class PiAdapter:
     async def _runner_request(
         self, session: _PiSession, method: str, params: dict[str, Any]
     ) -> Any:
+        if method == "workflow.plan_write.validate":
+            content = params.get("content")
+            if not isinstance(content, str):
+                raise ValueError("workflow plan write requires text")
+            validate_plan_write(content)
+            return {}
         if method == "external_task.waiting":
             run_id = params.get("run_id")
             if not isinstance(run_id, str) or not run_id:

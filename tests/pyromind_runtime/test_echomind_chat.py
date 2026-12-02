@@ -34,6 +34,7 @@ from pyromind_runtime.domain.errors import ProductRuntimeError
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.snapshot import TimelineMessage
+from pyromind_runtime.domain.stage_analysis import StageAnalysisJob
 from pyromind_runtime.domain.versions import (
     SaveVersion,
     SnapshotSource,
@@ -180,6 +181,7 @@ async def test_bound_report_delivery_stays_in_main_agent(
             plan_sequence=1,
             task_id="train",
             task_name="模型训练",
+            stage_id="train",
             role_id="main",
             state="succeeded",
             report_state="registering",
@@ -226,8 +228,36 @@ async def test_bound_report_delivery_stays_in_main_agent(
                 }
             ),
         )
+        analysis = versions.save(
+            project,
+            "analysis",
+            SaveVersion(
+                kind="report",
+                logical_key="stage-analysis/train",
+                parents=[
+                    VersionParent(version_id=artifact.id, relation="derived_from")
+                ],
+                source=SnapshotSource(text='{"summary":"分析已完成。"}'),
+            ),
+            ctx,
+        )
+        runtime._record_stage_analysis(
+            manager,
+            StageAnalysisJob(
+                job_id="analysis",
+                project_id=run.project_id,
+                plan_sequence=1,
+                stage_id="train",
+                role="train_analysis",
+                run_ids=(run.run_id,),
+                artifact_ids=(artifact.id,),
+                report_ids=(artifact.id,),
+                status="ready",
+                report_version_id=analysis.id,
+            ),
+        )
         for _ in range(2):
-            await runtime._queue_report_handoffs(manager, (artifact, html))
+            await runtime._queue_report_handoffs(manager, (artifact, html, analysis))
         assert not requests
         assert [q["kind"] for q in manager.load_snapshot().experiment_queue or ()] == [
             "report_handoff"
@@ -253,7 +283,7 @@ async def test_bound_report_delivery_stays_in_main_agent(
             "训练已完成。" in prompt
             and f"#echomind-report={artifact.id}&file={html.id}" in prompt
         )
-        await runtime._queue_report_handoffs(manager, (artifact, html))
+        await runtime._queue_report_handoffs(manager, (artifact, html, analysis))
         assert not manager.load_snapshot().experiment_queue
         if not open_first:
             assert await runtime.echomind_chat.snapshot(cid, ctx) is None

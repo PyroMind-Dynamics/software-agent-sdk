@@ -659,16 +659,24 @@ def test_edp_render_and_aggregate_prepare_without_auth_tokens(
     assert "AUTH_TOKEN" not in command
 
 
+@pytest.mark.parametrize("source_type", ["storage", "checkpoint", "lora_adapter"])
 def test_evaluation_freezes_inference_and_reuses_original_configs(
-    sdk_files, sdk_staging, sdk_run_id, sdk_validator, processing_scripts
+    sdk_files, sdk_staging, sdk_run_id, sdk_validator, processing_scripts, source_type
 ):
     (sdk_files.root / "dataset.json").write_text(
         json.dumps({"user_prompt_field": "prompt", "reference_field": "answer"})
     )
+    lora = source_type != "storage"
+    source = {"type": source_type}
+    if lora:
+        source.update(base_model="/workspace/models/base", model_type="qwen3vl")
+    if source_type == "checkpoint":
+        source["kind"] = "lora"
     (sdk_files.root / "evaluation.json").write_text(
         json.dumps(
             {
                 "mode": "agent_rubric",
+                "model_source": source,
                 "rubrics": [
                     {
                         "name": "exact",
@@ -683,7 +691,7 @@ def test_evaluation_freezes_inference_and_reuses_original_configs(
     options = EvaluationOptions(
         operation="inference",
         input_path="/workspace/input.jsonl",
-        model_path="/workspace/model",
+        model_path="/workspace/train/final_model" if lora else "/workspace/model",
         dataset_config_path="dataset.json",
         evaluation_config_path="evaluation.json",
     )
@@ -696,8 +704,42 @@ def test_evaluation_freezes_inference_and_reuses_original_configs(
         run_id=sdk_run_id,
         validator=sdk_validator,
     )
-    assert len(graph["nodes"]) == 2
-    original = (sdk_staging.local / "evaluation_config.json").read_bytes()
+    kinds = {node["data"]["nodeType"]: node for node in graph["nodes"]}
+    if lora:
+        merge = kinds["ModelMergeLoraNode"]["data"]["config"]
+        assert merge["lora_path"] == "/workspace/train/final_model"
+        assert merge["model_path"] == "/workspace/models/base"
+        assert merge["model_type"] == "qwen3vl"
+        assert merge["output_path"] == "/workspace/jobs/one/merged-model"
+        assert any(
+            edge["sourceHandle"] == "merged_model_path"
+            and edge["targetHandle"] == "model_path"
+            and edge["target"] == kinds["VLLMInference"]["id"]
+            for edge in graph["edges"]
+        )
+        assert (
+            "--model-reference /train/final_model "
+            in kinds["CustomCommandCPUNode"]["data"]["config"]["command"]
+        )
+    else:
+        assert list(kinds) == ["VLLMInference", "CustomCommandCPUNode"]
+    config_path = sdk_staging.local / "evaluation_config.json"
+    definition_path = sdk_staging.local / "evaluation-definition.json"
+    config = json.loads(config_path.read_bytes())
+    if lora:
+        assert config["model_source"]["type"] == "checkpoint"
+        assert config["model_source"]["kind"] == "lora"
+        assert config["model_source"]["model_type"] == "qwen3vl"
+    if source_type == "lora_adapter":
+        # Reproduce files frozen by the older SDK before normalizing the source.
+        config["model_source"]["type"] = "lora_adapter"
+        config["model_source"].pop("kind")
+        definition = json.loads(definition_path.read_bytes())
+        definition["evaluation_config"] = config
+        for path, document in ((config_path, config), (definition_path, definition)):
+            path.write_text(json.dumps(document, ensure_ascii=False, sort_keys=True))
+    original = config_path.read_bytes()
+    original_definition = definition_path.read_bytes()
     (sdk_files.root / "evaluation.json").write_text("changed")
     resume = EvaluationOptions(
         operation="resume",
@@ -714,7 +756,8 @@ def test_evaluation_freezes_inference_and_reuses_original_configs(
         run_id=sdk_run_id,
         validator=sdk_validator,
     )
-    assert (sdk_staging.local / "evaluation_config.json").read_bytes() == original
+    assert config_path.read_bytes() == original
+    assert definition_path.read_bytes() == original_definition
     worker = next(
         node
         for node in resumed_graph["nodes"]
@@ -722,6 +765,13 @@ def test_evaluation_freezes_inference_and_reuses_original_configs(
     )
     assert worker["data"]["config"]["cpu"] == 8
     assert worker["data"]["config"]["memory"] == 64
+    if lora:
+        resumed_merge = next(
+            node["data"]["config"]
+            for node in resumed_graph["nodes"]
+            if node["data"]["nodeType"] == "ModelMergeLoraNode"
+        )
+        assert resumed_merge == kinds["ModelMergeLoraNode"]["data"]["config"]
     assert len(list((sdk_staging.local / "workflows").glob("*.py"))) == 2
     other_run = UUID("22222222-2222-2222-2222-222222222222")
     with pytest.raises(ValueError, match="belongs to another run"):

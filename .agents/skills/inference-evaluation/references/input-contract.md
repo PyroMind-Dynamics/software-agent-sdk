@@ -6,6 +6,12 @@
 `{"type":"clone"}` 时是中心仓模型标识；
 `{"type":"download","download_source":"modelscope"}` 时是外部仓模型名称。
 download_source 支持 huggingface（默认）、modelscope。
+完整 checkpoint 使用 `{"type":"checkpoint","kind":"full"}`，model_path 填该模型的 Storage 绝对路径。
+LoRA 使用 `{"type":"checkpoint","kind":"lora","base_model":"/workspace/models/实际基模"}`，
+model_path 填 Train 登记或选模记录中的适配器原路径，例如 `/workspace/training/run/final_model`。
+有已核验且合并节点支持的 Train loader 时，在同一对象填写 `model_type`。
+合并节点支持 `auto`、`qwen3vl` 和 `qwen3.5`。
+历史配置中的 `type="lora_adapter"` 仍可读取，SDK 会将其归一为 `checkpoint` 和 `kind="lora"`。
 容器挂载前缀、Clone 目标目录和 Download 缓存目录由工具处理；
 准备节点的 model_path 输出绑定下游，不把模型仓库标识伪装成 Storage 路径。
 
