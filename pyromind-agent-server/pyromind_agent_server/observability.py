@@ -73,6 +73,9 @@ class LangfuseExecutionObserver:
                     ),
                 }
             )
+            user_name = os.getenv("PYROMIND_OBSERVABILITY_USER_NAME", "").strip()
+            if user_name:
+                span.set_attribute("langfuse.observation.metadata.user_name", user_name)
             environment = os.getenv("LANGFUSE_TRACING_ENVIRONMENT")
             if environment:
                 span.set_attribute("langfuse.environment", environment)
