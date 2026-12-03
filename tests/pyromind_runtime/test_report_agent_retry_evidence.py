@@ -160,12 +160,31 @@ async def test_report_submission_reuses_the_verified_dataset_output():
     async def prepare(handle, role, evidence, context, tool):
         assert evidence["known_outputs"] == {"sft_train_messages": path}
         assert evidence["unresolved_output_names"] == []
+        assert evidence["output_directories"] == []
+        rejection = await tool("list_evidence", {"path": "/workspace/current"})
+        assert "A file does not authorize its parent directory" in rejection["error"]
+        storage.list.assert_not_called()
         assert "text" in await tool("read_evidence", {"path": path})
+        rejection = await tool(
+            "submit_report",
+            {
+                "report": {
+                    "schema_version": 1,
+                    "checks": [{"name": "valid", "passed": True}],
+                }
+            },
+        )
+        assert rejection["error"] == "invalid_report"
+        assert rejection["field"] == "checks"
+        assert "booleans" in rejection["expected"]
+        assert rejection["example"] == {"checks": {"counts_match_plan": True}}
+        storage.write.assert_not_called()
         assert await tool(
             "submit_report",
             {
                 "report": {
                     "schema_version": 1,
+                    "checks": {"counts_match_plan": True},
                     "files": [
                         {
                             "name": "train",

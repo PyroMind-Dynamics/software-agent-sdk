@@ -24,6 +24,14 @@ test("stage child reads evidence and submits with its own tool set", async t => 
   const { config, peer, requests } = await fixture(t, (body, response) => {
     assert.deepEqual(body.tools.map((v: any) => v.function.name).sort(),
       ["list_evidence", "read_evidence", "submit_report"]);
+    const submission = body.tools.find((v: any) => v.function.name === "submit_report").function;
+    const report = submission.parameters.properties.report;
+    assert.equal(report.type, "object");
+    assert.equal(report.additionalProperties, true);
+    assert.equal(report.properties.checks.type, "object");
+    assert.equal(report.properties.checks.maxProperties, 32);
+    assert.equal((Object.values(report.properties.checks.patternProperties)[0] as { type: string }).type, "boolean");
+    assert.equal(report.properties.findings.items.type, "string");
     if (calls.length === 0) return toolBatch(response, "read_evidence");
     if (calls.length === 1) return toolBatch(response, "submit_report", "read_evidence");
     return text(response, "Delivered");

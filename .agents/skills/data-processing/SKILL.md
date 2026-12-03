@@ -125,10 +125,13 @@ print(proof)
 接口信息不足时只查询当前解释器中的目标方法，不扫描 `/tmp` 下的多个 SDK 版本或整份源码。
 `Platform SDK setup failed` 表示终端前置准备失败，不据此修改业务脚本或重装 DataFlow。
 
-获准执行 Project Dataset 后，读取校验工具返回的实际图路径。
+获准执行 Project Dataset 后，读取校验工具返回的实际图路径，并遵循
+[任务关联与等待约定](../workflow-execution/references/submission-context.md)。
 `project_id`、`plan_task_id`、`attempt` 来自当前授权的 Project 任务上下文；
 `plan_task_id` 是计划任务 ID，不是平台任务号，`attempt` 不默认填 1。
 缺少该次提交关联或仍被依赖阻塞时停止提交，保持 pending 等 Runtime 接续，不能用普通会话关联替代。
+提交前完成计划、脚本和配置修改；提交调用输出任务 ID 和状态后结束当前轮次，
+回调恢复后再更新账本。
 
 ```python
 import json

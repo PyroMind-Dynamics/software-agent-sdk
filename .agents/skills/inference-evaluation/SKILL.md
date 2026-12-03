@@ -99,8 +99,13 @@ output_schema 或 convert_format。不另提交工作流调试或正式工作流
 
 ### 提交本次评测
 
-`validated_workflow_path` 是校验工具返回的实际图；Prepare Init 与 Eval 都选择
-当前 `evaluation` 关联值。Project 任务使用对应 task/attempt 提供的完整关联值。
+提交前按[任务关联与等待约定](../workflow-execution/references/submission-context.md)
+选择上下文并完成计划、脚本和配置修改。Project 评测使用匹配 project/task/attempt 的
+`out_ids["evaluation"]`；未就绪或缺少关联值时不提交，也不退回通用上下文。
+提交调用输出任务 ID 和状态后结束当前轮次，回调恢复后再更新账本。
+
+`validated_workflow_path` 是校验工具返回的实际图。以下示例仅用于非 Project 评测，
+例如准备阶段独立基线；Project 评测使用上述约定中的选取示例替换 `out_id` 赋值。
 
 ```python
 import json
