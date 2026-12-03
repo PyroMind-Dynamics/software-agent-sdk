@@ -259,6 +259,9 @@ class _ProjectTaskContext(BaseModel):
     task_id: str
     attempt: int = Field(ge=1, strict=True)
     out_ids: dict[str, str]
+    is_current_turn: bool = False
+    blocked_by: list[str] = Field(default_factory=list)
+    waiting_for: list[str] = Field(default_factory=list)
 
 
 def project_task_out_id(
@@ -307,6 +310,29 @@ def submit_workflow(
         raise ValueError("This execution context does not allow Studio submissions")
     if not out_id.strip():
         raise ValueError("out_id must come from the current execution context")
+    try:
+        executions = TypeAdapter(list[_ProjectTaskContext]).validate_json(
+            os.environ.get("PYROMIND_PROJECT_EXECUTIONS", "[]")
+        )
+    except ValidationError:
+        raise ValueError(
+            "Invalid Project execution context; refresh the current runtime context"
+        ) from None
+    if executions and not any(
+        entry.is_current_turn
+        and not entry.blocked_by
+        and not entry.waiting_for
+        and out_id in entry.out_ids.values()
+        for entry in executions
+    ):
+        raise ValueError(
+            "Project submission requires an out_id from the matching task and "
+            "attempt marked is_current_turn in PYROMIND_PROJECT_EXECUTIONS, "
+            "not PYROMIND_TASK_CONTEXTS or another ready task. "
+            "If out_ids is empty or the task is blocked_by or waiting_for, "
+            "end the turn and wait for Runtime scheduling; refresh the context "
+            "when resuming."
+        )
     workflow_name = name or workflow.get("name")
     if not isinstance(workflow_name, str) or not workflow_name.strip():
         raise ValueError("Workflow name must not be empty")

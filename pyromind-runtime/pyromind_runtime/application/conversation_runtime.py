@@ -2477,6 +2477,43 @@ class ConversationRuntime:
         cluster = project.cluster if project and project.cluster else context.x_cluster
         snapshot = store.load_snapshot()
         local_only = consolidation_repair_active(snapshot)
+        submission_target = None
+        turn = (snapshot.task_runs or {}).get(snapshot.active_run_id or "")
+        if project is not None and turn is not None:
+            task_id = None
+            attempt = 1
+            if turn.task_id == f"project-start:{project.project_id}":
+                entry_task = (
+                    await self.get_preparation(conversation_id, context)
+                ).entry_task
+                task_id = entry_task.request_id if entry_task else None
+            elif turn.task_id.startswith("project-continue:"):
+                task_id = self._continuation_task(project, snapshot, turn.task_id)
+                current = (
+                    self._plan_attempt(snapshot, project, task_id) if task_id else None
+                )
+                attempt = (current.plan_attempt or 1) if current else 1
+            else:
+                external = next(
+                    (
+                        item
+                        for item in snapshot.external_tasks
+                        if item.task_id == turn.task_id
+                    ),
+                    None,
+                )
+                submission_target = (
+                    external.correlation.execution
+                    if external and external.correlation
+                    else None
+                )
+            if task_id is not None:
+                submission_target = ProjectTaskReference(
+                    project_id=project.project_id,
+                    task_id=task_id,
+                    attempt=attempt,
+                    plan_sequence=project.plan_sequence,
+                )
 
         def out_ids(execution: ProjectTaskReference | None = None) -> dict[str, str]:
             if local_only:
@@ -2549,6 +2586,7 @@ class ConversationRuntime:
                     "project_id": execution.project_id,
                     "task_id": execution.task_id,
                     "attempt": execution.attempt,
+                    "is_current_turn": execution == submission_target,
                     "platform_task_ids": identities,
                     "out_ids": contexts,
                 }

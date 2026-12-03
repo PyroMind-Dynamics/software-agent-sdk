@@ -1107,3 +1107,117 @@ async def test_all_issued_sdk_task_kinds_can_join_the_persisted_task_contract(tm
             assert task.kind == expected
     finally:
         await runtime.close()
+
+
+@pytest.mark.parametrize(
+    "turn", ["start", "continue", "retry", "callback", "stale_callback", "unscoped"]
+)
+async def test_sdk_submission_context_marks_only_the_dispatched_task_attempt(
+    sdk_project_runtime, monkeypatch, turn
+):
+    runtime, context, original = sdk_project_runtime
+    first = original.plan.tasks[0]
+    project = original.model_copy(
+        update={
+            "plan": original.plan.model_copy(
+                update={
+                    "tasks": (
+                        *original.plan.tasks,
+                        first.model_copy(update={"id": "other"}),
+                    )
+                }
+            )
+        }
+    )
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    store = runtime._store(project.conversation_id)
+    attempt = 2 if turn in {"retry", "stale_callback"} else 1
+    if attempt == 2:
+        run = next(
+            iter(
+                plan_executions(
+                    project,
+                    [
+                        {
+                            "id": first.id,
+                            "stage_id": first.stage_id,
+                            "attempt": attempt,
+                            "business_status": "pending",
+                        }
+                    ],
+                )
+            )
+        )
+        runtime._record_execution(store, run)
+    command = f"project-start:{project.project_id}"
+    if turn in {"continue", "retry"}:
+        command = runtime._continuation_id(project, first.id, attempt)
+    elif turn in {"callback", "stale_callback"}:
+        command = "platform-task"
+        address = store.issue_task_correlation(
+            TaskCorrelation(
+                conversation_id=project.conversation_id,
+                task_kind="workflow_run",
+                execution=ProjectTaskReference(
+                    project_id=project.project_id,
+                    task_id=first.id,
+                    attempt=1,
+                    plan_sequence=project.plan_sequence,
+                ),
+            )
+        )
+        store.append(
+            ProductEvent(
+                conversation_id=project.conversation_id,
+                type="external_task.submitted",
+                payload={
+                    "task_id": command,
+                    "kind": "workflow_run",
+                    "status": "succeeded",
+                    "correlation": address.model_dump(mode="json"),
+                    "submitted_at": "2026-12-03T00:00:00Z",
+                    "updated_at": "2026-12-03T00:01:00Z",
+                },
+            )
+        )
+    elif turn == "unscoped":
+        command = "chat-message:user"
+    store.append(
+        ProductEvent(
+            conversation_id=project.conversation_id,
+            type="task.queued",
+            payload={
+                "task_id": command,
+                "kind": "test",
+                "origin_turn_id": "approved-turn",
+            },
+        )
+    )
+    store.append(
+        ProductEvent(
+            conversation_id=project.conversation_id,
+            type="status.changed",
+            run_id="current-turn",
+            task_id=command,
+            payload={"status": "running"},
+        )
+    )
+    environment = await runtime.platform_sdk_context(project.conversation_id, context)
+    entries = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])
+    targets = [entry for entry in entries if entry["is_current_turn"]]
+    if turn in {"stale_callback", "unscoped"}:
+        assert targets == []
+    else:
+        assert [(entry["task_id"], entry["attempt"]) for entry in targets] == [
+            (first.id, attempt)
+        ]
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    client = Mock()
+    other = next(entry for entry in entries if entry["task_id"] == "other")
+    assert other["out_ids"]
+    with pytest.raises(ValueError, match="is_current_turn"):
+        submit_workflow(
+            client, {"name": "wrong-task"}, out_id=other["out_ids"]["workflow_run"]
+        )
+    client.studio.create.assert_not_called()
