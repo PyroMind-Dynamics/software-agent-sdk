@@ -8,8 +8,27 @@ import pytest
 from pyromind_sdk.client.workflow import DslConverter
 
 from pyromind_common.platform.evaluation import stage_evaluation
-from pyromind_common.platform.evaluation_core import EvaluationOptions
+from pyromind_common.platform.evaluation_core import (
+    EvaluationOptions,
+    _validate_report_ui_bundle,
+)
 from pyromind_common.platform.preparation import LocalFiles, StagingDirectory
+
+
+def test_missing_report_runtime_names_the_missing_script(tmp_path):
+    with pytest.raises(FileNotFoundError) as caught:
+        _validate_report_ui_bundle(tmp_path)
+    assert str(tmp_path / "build_report_ui.py") in str(caught.value)
+
+
+def test_report_runtime_check_preserves_the_failure_reason(tmp_path):
+    (tmp_path / "build_report_ui.py").write_text(
+        "raise RuntimeError('dependency unavailable')\n"
+    )
+    with pytest.raises(ValueError, match="dependency unavailable") as caught:
+        _validate_report_ui_bundle(tmp_path)
+    assert str(tmp_path) in str(caught.value)
+    assert "bundle is stale" not in str(caught.value)
 
 
 @pytest.mark.parametrize(

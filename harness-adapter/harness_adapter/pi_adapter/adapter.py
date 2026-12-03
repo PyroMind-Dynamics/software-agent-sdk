@@ -306,10 +306,12 @@ def _sandbox_system_prompt(
     environment = _ACTOR_SYSTEM_PROMPT if fixed_actor else _SANDBOX_SYSTEM_PROMPT
     return (
         f"{environment.replace('{root}', root)}\n\n"
-        f"The skills tree is unpacked inside this sandbox (not outside the "
-        f"workspace) at {skills}. Every terminal call starts at the workspace "
-        "root, so .agents/skills/<skill>/... works as written, and "
-        f"{skills}/<skill>/... works after a cd. Never run find / or scan the "
+        f"Conversation root: {workspace}\nStorage root: {root}\n"
+        f"Every terminal call starts at {workspace}. Relative tool paths, "
+        "including public_data/, resolve under this conversation root.\n"
+        f"Skills are at {skills}: .agents/skills/<skill>/... works from the "
+        f"conversation root, and {skills}/<skill>/... works after a cd. "
+        "Never run find / or scan the "
         "Storage mount to locate a skill script or a dataset: the skill "
         "documentation names the path to use."
     )

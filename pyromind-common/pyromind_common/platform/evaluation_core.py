@@ -36,8 +36,11 @@ INFERENCE_RUNTIME_FILENAMES = (
 
 
 def _validate_report_ui_bundle(runtime_dir: Path) -> None:
+    script = runtime_dir / "build_report_ui.py"
+    if not script.is_file():
+        raise FileNotFoundError(f"Evaluation runtime script not found: {script}")
     result = subprocess.run(
-        [sys.executable, str(runtime_dir / "build_report_ui.py"), "--check"],
+        [sys.executable, str(script), "--check"],
         capture_output=True,
         text=True,
         timeout=30,
@@ -45,8 +48,9 @@ def _validate_report_ui_bundle(runtime_dir: Path) -> None:
     )
     if result.returncode != 0:
         raise ValueError(
-            "evaluation report UI bundle is stale or its build check failed; run "
-            ".agents/skills/inference-evaluation/scripts/build_report_ui.py"
+            f"Evaluation report UI check failed in {runtime_dir} "
+            f"(exit {result.returncode}): "
+            + (result.stderr or result.stdout).strip()[-2000:]
         )
 
 

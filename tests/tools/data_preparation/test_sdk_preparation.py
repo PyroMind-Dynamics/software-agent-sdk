@@ -38,11 +38,25 @@ from pyromind_common.platform.workflows import prepare_workflow
 from pyromind_runtime.domain import storage_paths as product_paths
 
 
-def test_mounted_staging_uses_one_directory_for_local_and_platform_paths():
-    directory = "/workspace/data/runs/unique-run"
+@pytest.mark.parametrize(
+    ("directory", "expected"),
+    [
+        ("/workspace/data/runs/unique-run", "/data/runs/unique-run/pipeline.py"),
+        ("/workspace/public_data/run", "/public_data/run/pipeline.py"),
+        (
+            "/workspace/.pyromind-agent/conv/public_data/run",
+            "/.pyromind-agent/conv/public_data/run/pipeline.py",
+        ),
+    ],
+)
+def test_mounted_staging_uses_one_directory_for_local_and_platform_paths(
+    directory, expected
+):
     staging = StagingDirectory.mounted(directory)
     assert staging.local == Path(directory)
-    assert staging.storage_path("pipeline.py") == "/data/runs/unique-run/pipeline.py"
+    assert staging.storage_path("pipeline.py") == expected
+    assert product_paths.normalize_workspace_path(directory) == directory
+    assert product_paths.from_storage_api_path(expected) == directory + "/pipeline.py"
     for invalid in ("/data/run", "public_data/run", "/workspace/../other"):
         with pytest.raises(ValueError):
             StagingDirectory.mounted(invalid)
@@ -119,6 +133,7 @@ def test_new_pipeline_run_needs_a_new_local_freeze_directory(
         "/workspace/../outside",
         "public_data/a",
         "/public_data/a",
+        "/workspace/public_data/a",
         "/workspace/data\\a",
         "/workspace/data\nkey",
     ],

@@ -19,7 +19,11 @@ from pyromind_runtime.domain.stage_analysis import (
     StageAnalysisMetric,
     StageAnalysisResult,
 )
-from pyromind_runtime.domain.storage_paths import StoragePathError, to_storage_api_path
+from pyromind_runtime.domain.storage_paths import (
+    WORKSPACE_ROOT,
+    StoragePathError,
+    to_storage_api_path,
+)
 from pyromind_runtime.domain.versions import (
     ArtifactVersion,
     SaveVersion,
@@ -106,10 +110,6 @@ def ready_stage_analyses(
     versions_by_path: dict[str, list[ArtifactVersion]] = {}
     for item in versions.values():
         source = item.manifest.source.storage_ref
-        # A registered /workspace/public_data output is stored without /workspace.
-        # Only restore the prefix for trusted manifests, not for plan input.
-        if source and source.startswith("/public_data/"):
-            source = "/workspace" + source
         path = _storage_path(source)
         if path is not None:
             versions_by_path.setdefault(path, []).append(item)
@@ -147,10 +147,15 @@ def ready_stage_analyses(
                 value = outputs.get(output.name)
                 if not isinstance(value, str):
                     break
+                path = (
+                    _storage_path(value)
+                    if value.startswith(WORKSPACE_ROOT + "/")
+                    else None
+                )
                 candidates = (
                     [versions[value]]
                     if value in versions
-                    else versions_by_path.get(_storage_path(value) or "", [])
+                    else versions_by_path.get(path or "", [])
                 )
                 owned = [
                     item

@@ -1272,6 +1272,10 @@ async def test_sandbox_session_prompt_steers_storage_reads(
         assert "storage/<path>" not in prompt
         assert "/target-workspace" not in prompt
         assert DEFAULT_MOUNT_PATH in prompt
+        workspace = f"{DEFAULT_MOUNT_PATH}/.pyromind-agent/sandbox-prompt"
+        assert f"Conversation root: {workspace}\n" in prompt
+        assert f"Storage root: {DEFAULT_MOUNT_PATH}\n" in prompt
+        assert f"Every terminal call starts at {workspace}." in prompt
         assert (
             f"{DEFAULT_MOUNT_PATH}/.pyromind-agent/sandbox-prompt/.agents/skills"
             in prompt

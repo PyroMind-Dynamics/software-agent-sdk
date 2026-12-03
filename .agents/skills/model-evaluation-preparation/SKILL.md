@@ -16,8 +16,8 @@ description: 确认计划前，核对数据、训练或评测需求，补齐影�
 
 用户已提供的信息直接使用。用 read、terminal 查看数据，用 read 读取 knowledge/ 文档；
 Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载路径。
-有限预览不能说明全量数据已经验证。能查证的信息自行获取；无法确定、影响执行的
-信息且阻塞当前步骤时，用 ask_user 确认。训练配置、候选评测集与阈值等可调整的建议写进计划供审阅。presentation 是对象，不是 JSON 字符串。
+有限预览不能说明全量数据已经验证。只补齐当前决策所需的证据，足以执行或明确阻塞后即推进。
+阻塞当前步骤且无法查证的信息用 ask_user 确认。训练配置、候选评测集与阈值等可调整的建议写进计划供审阅。presentation 是对象，不是 JSON 字符串。
 缺少依据时不猜测，不把历史产物当作本轮确认或执行授权。
 提出训练参数或 GPU 资源建议时，读取 [训练配置决策](../training-resource-config/SKILL.md)，
 按任务、模型、数据和资源给出依据，并写入待审阅计划；训练执行仍在 Project 创建后开始。
@@ -35,7 +35,9 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 `source_path` 是已核对的代表性 JSONL 绝对路径；`model_path`、`model_source`、
 `task_prompt`、`gpu_product`、`gpu_count` 使用本轮已确认值。此例映射 `user_prompt`、
 `images`；实际为结构化消息时将数据映射改为 `{"messages_field": "messages"}`。
-终端保持当前会话起始目录；同一 UUID 的配置输入在 `inputs/`，冻结输出在 `runs/`。
+下例可保存为 `public_data/init/stage.py`，在终端起始目录执行
+`"$PYROMIND_SDK_PYTHON" public_data/init/stage.py`。
+`Path.cwd()` 是宿主提供的 Conversation root；同一 UUID 的配置输入在 `inputs/`，冻结输出在 `runs/`。
 
 ```python
 import hashlib
@@ -133,7 +135,7 @@ stage.kind 选择节点 id，task.kind 选择该节点的任务 id，task.stage_
 
 按实际交付声明 outputs 和 kind。需要主报告时使用 kind="report"；仅交付模型、数据或预测时直接声明对应产物。
 
-计划写明目标、真实输入、已确认约束、任务目的与交付物；实现细节留到执行时决定。
+计划写明目标、真实输入、已确认约束、任务目的与交付物；节点构造器、DSL 参数等实现细节留到执行时决定。
 entry_task_id 选择首先执行的任务，它必须通过 resource_id 引用有实际位置的资源。
 重要信息放入 constraints 或任务 description，不再复制另一份 facts。
 

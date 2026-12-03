@@ -111,8 +111,8 @@ reference annotations and visual Judge decisions after solver predictions exist.
 Ask only for a choice blocking
 the current step. After Init, propose reversible implementation choices in the
 reviewable plan. Save the smallest plan meeting the requested scope with the
-supplied inputs. Put extensions requiring additional data, work or budget in its
-notes for later. Ask only when every in-scope plan is blocked. Use rubric-elicitation
+supplied inputs. Describe optional extensions in the reply.
+Ask only when every in-scope plan is blocked. Use rubric-elicitation
 when the selected RL route needs human judgment.
 
 Capture the authorized actions, inputs, outputs and acceptance conditions. For

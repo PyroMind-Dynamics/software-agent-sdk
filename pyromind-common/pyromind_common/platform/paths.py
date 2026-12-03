@@ -65,11 +65,6 @@ def _parts(value: str, *, field: str) -> list[str]:
     parts = [part for part in path.parts if part not in {"", "/", "."}]
     if not parts:
         raise StoragePathError(f"{field} must not be the Storage root.")
-    if parts[0] == PUBLIC_WORKSPACE_DIRNAME:
-        raise StoragePathError(
-            f"{field}: 'public_data/...' is a conversation workspace path, "
-            "not a user Storage path."
-        )
     return parts
 
 

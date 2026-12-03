@@ -51,8 +51,9 @@ export function createTerminalTool(
     name: "terminal",
     label: "terminal",
     description: "Run a Bash command or script. Each call starts at the workspace root. " +
-      "The result contains stdout and stderr, with the tail shown for long output. " +
-      "Redirect large results to a workspace file when you need to inspect them later.",
+      "The result contains stdout and stderr, with long output tailed automatically. " +
+      "Run scripts directly to preserve their exit status. " +
+      "Redirect large results to a workspace file when you need to inspect them in full.",
     parameters: {
       ...native.parameters,
       properties: { ...native.parameters.properties, timeout },

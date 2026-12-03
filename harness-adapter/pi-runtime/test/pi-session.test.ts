@@ -4,7 +4,93 @@ import { mkdtemp, mkdir, writeFile, rm, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { createPiSession, modelRetrySettings } from "../src/pi-session.js";
 import type { JsonlRpcPeer } from "../src/rpc-peer.js";
-import { fixture, text } from "./fixtures/no-spin.js";
+import { fixture, frame, text } from "./fixtures/no-spin.js";
+
+for (const [window, configured, threshold] of [
+  [1_000_000, undefined, 100_000],
+  [1_000_000, "32000", 32_000],
+  [64_000, "100000", 47_616],
+] as const) {
+  test(`native compaction continues tool execution at ${threshold} tokens within a ${window} window`, async (t) => {
+    const previous = process.env.PYROMIND_PI_COMPACTION_THRESHOLD_TOKENS;
+    if (configured === undefined) delete process.env.PYROMIND_PI_COMPACTION_THRESHOLD_TOKENS;
+    else process.env.PYROMIND_PI_COMPACTION_THRESHOLD_TOKENS = configured;
+    t.after(() => {
+      if (previous === undefined) delete process.env.PYROMIND_PI_COMPACTION_THRESHOLD_TOKENS;
+      else process.env.PYROMIND_PI_COMPACTION_THRESHOLD_TOKENS = previous;
+    });
+    let responses = 0;
+    let summaries = 0;
+    const summary = "Goal: inspect both inputs. Constraint: CPU only. Task: task-42.";
+    const { config, peer, requests, root } = await fixture(t, (body, response) => {
+      const budget = body.max_tokens ?? body.max_completion_tokens;
+      if (budget <= 16_384) {
+        assert.ok(budget > 0);
+        summaries++;
+        return text(response, summary);
+      }
+      if (++responses > 2) return text(response, "Completed.");
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      frame(response, { role: "assistant", tool_calls: [{ index: 0,
+        id: `call-${responses}`, type: "function",
+        function: { name: "evidence", arguments: "{}" },
+      }] });
+      frame(response, {}, "tool_calls");
+      response.end("data: [DONE]\n\n");
+    });
+    t.after(() => rm(root, { recursive: true, force: true }));
+    let executions = 0;
+    t.mock.method(peer, "request", async (method: string) => {
+      assert.equal(method, "tool.execute");
+      const evidence = ++executions === 1 ? "EARLY_EVIDENCE\n" : "RECENT_EVIDENCE\n";
+      return { is_error: false, content: [{ type: "text",
+        text: evidence.repeat(Math.ceil(threshold * (executions === 1 ? 2 : 2.6) / evidence.length)),
+      }] };
+    });
+    const params = { ...config, tool_allowlist: ["evidence"],
+      model: { ...(config.model as object), context_window: window },
+    };
+    const { session } = await createPiSession(params, peer);
+    try {
+      assert.equal(session.model?.contextWindow, window);
+      await session.prompt("Inspect both inputs. CPU only. Task: task-42.");
+      assert.equal(executions, 2);
+      assert.equal(summaries, 1, JSON.stringify({ usage: session.getContextUsage(),
+        requests: requests.map(body => [body.max_tokens ?? body.max_completion_tokens, JSON.stringify(body.messages).length]),
+      }));
+      assert.equal(responses, 3);
+      assert.ok(session.sessionManager.getEntries().some(entry => entry.type === "compaction"));
+      const messages = requests.at(-1).messages;
+      assert.ok(JSON.stringify(messages).includes(summary));
+      const call = messages.find((message: { tool_calls?: unknown[] }) => message.tool_calls?.length);
+      assert.equal(call.tool_calls[0].id, "call-2");
+      assert.equal(messages.find((message: { role: string }) => message.role === "tool").tool_call_id, "call-2");
+      assert.ok(JSON.stringify(messages).includes("RECENT_EVIDENCE"));
+      assert.ok(!JSON.stringify(messages).includes("EARLY_EVIDENCE"));
+    } finally { session.dispose(); }
+    const restored = await createPiSession(params, peer);
+    try {
+      await restored.session.prompt("Continue using the same task.");
+      assert.ok(JSON.stringify(requests.at(-1).messages).includes(summary));
+      assert.equal(executions, 2);
+    } finally { restored.session.dispose(); }
+  });
+}
+
+test("invalid compaction thresholds fail before any model request", async (t) => {
+  const previous = process.env.PYROMIND_PI_COMPACTION_THRESHOLD_TOKENS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PYROMIND_PI_COMPACTION_THRESHOLD_TOKENS;
+    else process.env.PYROMIND_PI_COMPACTION_THRESHOLD_TOKENS = previous;
+  });
+  const { config, peer, requests, root } = await fixture(t, (_, response) => text(response, "Ready."));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const value of ["0", "-1", "1.5", "NaN", "Infinity", "9007199254740992"]) {
+    process.env.PYROMIND_PI_COMPACTION_THRESHOLD_TOKENS = value;
+    await assert.rejects(createPiSession(config, peer), /must be a positive safe integer/);
+  }
+  assert.equal(requests.length, 0);
+});
 
 test("the first notification of each phase uses its prompt and skills without touching the sandbox", async (t) => {
   const { config, peer, requests, root } = await fixture(t, (_, response) => text(response, "Ready."));

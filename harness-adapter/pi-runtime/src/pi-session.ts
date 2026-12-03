@@ -18,6 +18,7 @@ import {
   type AgentEndEvent,
   type AgentSession,
   createAgentSession,
+  DEFAULT_COMPACTION_SETTINGS,
   DefaultResourceLoader,
   SessionManager,
   SettingsManager,
@@ -211,6 +212,10 @@ export async function createPiSession(
   subagents?: SubagentHost;
 }> {
   const config = parseConfig(params);
+  const contextBudget = Number(process.env.PYROMIND_PI_COMPACTION_THRESHOLD_TOKENS?.trim() || 100_000);
+  if (!Number.isSafeInteger(contextBudget) || contextBudget <= 0) {
+    throw new Error("PYROMIND_PI_COMPACTION_THRESHOLD_TOKENS must be a positive safe integer");
+  }
   const enableDelegation = config.toolAllowlist?.includes("subagent") ?? true;
   const nativeDelivery = enableDelegation && !!config.delegatedRoles?.length;
   if (nativeDelivery) subagentLiveness();
@@ -437,7 +442,10 @@ export async function createPiSession(
   }) : undefined;
   const subagentExtension = subagents ? (await import("pi-subagents")).default : undefined;
   const settingsManager = SettingsManager.inMemory({
-    compaction: { enabled: true, reserveTokens: 0, keepRecentTokens: 20_000 },
+    compaction: {
+      ...DEFAULT_COMPACTION_SETTINGS,
+      reserveTokens: Math.max(DEFAULT_COMPACTION_SETTINGS.reserveTokens, model.contextWindow - contextBudget),
+    },
     retry: modelRetrySettings(),
     defaultThinkingLevel: config.thinkingLevel,
   });
@@ -450,6 +458,14 @@ export async function createPiSession(
     noExtensions: !enableDelegation,
     extensionFactories: [
       (pi) => langfusePlugin(pi, recorder),
+      (pi) => {
+        pi.on("session_before_compact", ({ preparation }) => {
+          // Pi also uses the threshold reserve as its summary output budget.
+          preparation.settings.reserveTokens = Math.min(
+            preparation.settings.reserveTokens, DEFAULT_COMPACTION_SETTINGS.reserveTokens,
+          );
+        });
+      },
       ...(subagents && subagentExtension ? [subagents.extension,
       (pi: ExtensionAPI) => subagentExtension(subagents.pluginApi(nativeDelivery
         ? nativeSubagentApi(pi, sessionOptions, subagents.filterCompletion)

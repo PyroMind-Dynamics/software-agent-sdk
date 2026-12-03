@@ -165,6 +165,7 @@ def test_runner_environment_forwards_operator_tunables(monkeypatch) -> None:
     monkeypatch.setenv("PYROMIND_PI_TERMINAL_TRACE", "1")
     monkeypatch.setenv("PYROMIND_PI_MODEL_MAX_RETRIES", "1")
     monkeypatch.setenv("PYROMIND_PI_MODEL_RETRY_BASE_DELAY_MS", "500")
+    monkeypatch.setenv("PYROMIND_PI_COMPACTION_THRESHOLD_TOKENS", "100000")
     monkeypatch.setenv("PYROMIND_PI_MODEL_IDLE_TIMEOUT_MS", "120000")
     monkeypatch.setenv("PYROMIND_PI_MAX_OUTPUT_TOKENS", "2048")
 
@@ -176,6 +177,7 @@ def test_runner_environment_forwards_operator_tunables(monkeypatch) -> None:
     assert environment["PYROMIND_PI_TERMINAL_TRACE"] == "1"
     assert environment["PYROMIND_PI_MODEL_MAX_RETRIES"] == "1"
     assert environment["PYROMIND_PI_MODEL_RETRY_BASE_DELAY_MS"] == "500"
+    assert environment["PYROMIND_PI_COMPACTION_THRESHOLD_TOKENS"] == "100000"
     assert environment["PYROMIND_PI_MODEL_IDLE_TIMEOUT_MS"] == "120000"
     assert environment["PYROMIND_PI_MAX_OUTPUT_TOKENS"] == "2048"
 

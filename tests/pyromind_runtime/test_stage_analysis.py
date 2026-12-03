@@ -176,7 +176,10 @@ def test_started_evaluation_waits_for_next_task_or_report():
     assert node(baseline, registering, candidate).business_status == "running"
 
 
-def test_dataset_analysis_uses_this_attempt_and_requires_every_artifact():
+@pytest.mark.parametrize(
+    "stored", ["/public_data/output/train-v2.jsonl", "/output/train-v2.jsonl"]
+)
+def test_dataset_analysis_uses_this_attempt_and_requires_every_artifact(stored):
     project = ProjectView.model_validate(
         {
             "project_id": "p",
@@ -277,7 +280,6 @@ def test_dataset_analysis_uses_this_attempt_and_requires_every_artifact():
     assert not ready_stage_analyses(
         project, paths, runs, (), (old_train, val, report), []
     )
-    stored = "/public_data/output/train-v2.jsonl"
     public_train = train.model_copy(
         update={
             "manifest": train.manifest.model_copy(

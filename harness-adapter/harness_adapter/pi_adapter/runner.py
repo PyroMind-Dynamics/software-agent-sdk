@@ -351,6 +351,7 @@ def _runner_environment() -> dict[str, str]:
         "PYROMIND_PI_TERMINAL_TRACE",
         "PYROMIND_PI_MODEL_MAX_RETRIES",
         "PYROMIND_PI_MODEL_RETRY_BASE_DELAY_MS",
+        "PYROMIND_PI_COMPACTION_THRESHOLD_TOKENS",
         "LANGFUSE_PUBLIC_KEY",
         "LANGFUSE_SECRET_KEY",
         "LANGFUSE_HOST",
