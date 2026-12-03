@@ -19,7 +19,7 @@ import {
   startObservation,
 } from "@langfuse/tracing";
 import { type SpanContext, TraceFlags } from "@opentelemetry/api";
-import { AlwaysOnSampler, NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
+import { AlwaysOnSampler, NodeTracerProvider, type IdGenerator } from "@opentelemetry/sdk-trace-node";
 
 const EXTENSION_NAME = "@langfuse/pi-observability-plugin";
 const EXTENSION_VERSION = "0.1.2";
@@ -415,6 +415,7 @@ export function createRuntime(
   resolveTraceAttributes: () => TraceAttributes,
   recorder?: ObservationRecorder,
   installAsDefault = true,
+  idGenerator?: IdGenerator,
 ): Runtime {
   const redactSecrets = createSecretRedactor(config.publicKey, config.secretKey);
   const processor = new LangfuseSpanProcessor({
@@ -437,6 +438,7 @@ export function createRuntime(
   const provider = new NodeTracerProvider({
     spanProcessors: [processor],
     sampler: new AlwaysOnSampler(),
+    idGenerator,
     spanLimits: { attributeValueLengthLimit: Infinity, attributeCountLimit: Infinity },
   });
   if (installAsDefault) setLangfuseTracerProvider(provider);

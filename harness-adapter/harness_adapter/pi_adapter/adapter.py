@@ -65,6 +65,7 @@ from harness_adapter.pi_adapter.sdk_environment import (
     SDK_REMOTE_STORAGE_TOOL_NAMES,
     PlatformSDKSetupError,
 )
+from harness_adapter.pi_adapter.stage_report_observations import StageReportObservations
 from harness_adapter.pi_adapter.terminal_backend import validate_pi_terminal_backend
 from harness_adapter.pi_adapter.tool_output import (
     parse_business_tool_output_filename,
@@ -447,6 +448,7 @@ class PiAdapter:
             knowledge_candidate if knowledge_candidate.is_dir() else None
         )
         self._sessions: dict[str, _PiSession] = {}
+        self._stage_report_observations = StageReportObservations()
         self._permissions = TerminalPermissionPolicy()
         self._lock = asyncio.Lock()
         self._apply_workspace_quota = apply_workspace_quota
@@ -630,8 +632,36 @@ class PiAdapter:
         async def ignore(_value: Any) -> None:
             pass
 
+        project_id = evidence.get("project_id")
+        plan_sequence = evidence.get("plan_sequence")
+        stage_id = evidence.get("stage_id")
+        group = (
+            (handle.session_id, project_id, plan_sequence, stage_id)
+            if isinstance(project_id, str)
+            and type(plan_sequence) is int
+            and isinstance(stage_id, str)
+            else None
+        )
+        phase = "Analysis" if mode == "stage_analysis" else "Delivery"
+        parent: JsonObject | None = None
+        timing_open = False
+
+        async def request(method: str, params: JsonObject) -> JsonObject:
+            nonlocal parent, timing_open
+            if method == "stage.observation.begin" and group is not None:
+                if parent is None:
+                    parent = self._stage_report_observations.begin(group, phase, role)
+                    timing_open = True
+                return parent
+            if method == "stage.observation.end" and group is not None:
+                if timing_open:
+                    self._stage_report_observations.finish(group, phase)
+                    timing_open = False
+                return {}
+            return await tool(method, params)
+
         runner = PiRunnerProcess(
-            request_handler=tool, event_handler=ignore, exit_handler=ignore
+            request_handler=request, event_handler=ignore, exit_handler=ignore
         )
         try:
             async with asyncio.timeout(600 if mode == "stage_delivery" else 55):
@@ -640,9 +670,7 @@ class PiAdapter:
                         "mode": mode,
                         "role": role,
                         "conversation_id": handle.session_id,
-                        "stage_observation_directory": str(
-                            session.workspace_root / ".observability" / "stage-reports"
-                        ),
+                        "stage_observation_grouped": group is not None,
                         "model": {
                             **session.config["model"],
                             "api_key": _api_key(session.model_configuration),
@@ -654,7 +682,11 @@ class PiAdapter:
                 raise ValueError("Invalid stage analysis response")
             return result
         finally:
-            await runner.close()
+            try:
+                await runner.close()
+            finally:
+                if timing_open and group is not None:
+                    self._stage_report_observations.finish(group, phase)
 
     async def read_submission_receipt(
         self,
@@ -2080,6 +2112,7 @@ class PiAdapter:
             self._cancel_permissions(session, "Session closed")
             if session.runner is not None:
                 await session.runner.close()
+            await self._stage_report_observations.close(handle.session_id)
             await self._pause_sandbox(session)
         finally:
             self._interrupt_session_inputs(session)

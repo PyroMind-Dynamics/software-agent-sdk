@@ -2,7 +2,7 @@ import { PiAgentRuntime } from "./agent-runtime.js";
 import { deliverStage } from "./stage-delivery.js";
 import { analyzeStage } from "./stage-analysis.js";
 import { JsonlRpcPeer } from "./rpc-peer.js";
-import { startStageObservation, type StageObservation } from "./observability/stage-observation.js";
+import { exportStageReport, startStageObservation, type StageObservation } from "./observability/stage-observation.js";
 import type { JsonObject } from "./protocol.js";
 
 const peer = new JsonlRpcPeer(process.stdin, process.stdout);
@@ -17,9 +17,14 @@ peer.listen(async (method, params) => {
     }
     throw new Error("Stage analysis runner accepts only one request");
   }
+  if (method === "start" && params.mode === "stage_report_observations") {
+    stageStarted = true;
+    await exportStageReport(params);
+    return {};
+  }
   if (method === "start" && (params.mode === "stage_analysis" || params.mode === "stage_delivery")) {
     stageStarted = true;
-    observation = startStageObservation(params.mode, params);
+    observation = await startStageObservation(params.mode, params, peer);
     let status: "completed" | "error" = "error";
     let result: JsonObject | undefined;
     try {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { createServer, type ServerResponse } from "node:http";
-import { join } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
 import { deliverStage } from "../src/stage-delivery.js";
@@ -102,7 +102,7 @@ test("stage runners share one report and keep retries inside their phase", async
   t.after(() => { collector.closeAllConnections(); collector.close(); });
   const address = collector.address() as { port: number };
   const modelSecret = "CREDENTIAL_stage_report_test";
-  const { config, root } = await fixture(t, (body, response) => {
+  const { config } = await fixture(t, (body, response) => {
     if (!body.tools?.length) return text(response, '{"summary":"Ready","findings":[]}');
     const priorTools = body.messages.filter((message: { role: string }) => message.role === "tool").length;
     const call = priorTools === 0
@@ -114,29 +114,46 @@ test("stage runners share one report and keep retries inside their phase", async
     frame(response, {}, "tool_calls");
     response.end("data: [DONE]\n\n");
   });
-  async function runStage(mode: "stage_delivery" | "stage_analysis") {
+  const evidence = { project_id: "stage-project", plan_sequence: 1, stage_id: "data", job_id: "stage-job",
+    text: `bound stage evidence ${modelSecret}`, authorization: "separate-test-authorization" };
+  const traceId = randomBytes(16).toString("hex");
+  const reportId = randomBytes(8).toString("hex");
+  const timings = {
+    Analysis: { name: "Analysis", role: "dataset_analysis", span_id: randomBytes(8).toString("hex"), start_ms: Infinity, end_ms: 0 },
+    Delivery: { name: "Delivery", role: "dataset_analysis", span_id: randomBytes(8).toString("hex"), start_ms: Infinity, end_ms: 0 },
+  };
+  function runRunner() {
     const runner = spawn(process.execPath, ["dist/index.js"], { env: { ...process.env,
       LANGFUSE_PUBLIC_KEY: "pk-lf-stage-test", LANGFUSE_SECRET_KEY: "sk-lf-stage-test",
       LANGFUSE_BASE_URL: `http://127.0.0.1:${address.port}`, LANGFUSE_TRACING_ENABLED: "true",
     } });
     t.after(() => runner.kill());
+    return runner;
+  }
+  async function runStage(mode: "stage_delivery" | "stage_analysis") {
+    const runner = runRunner();
+    const phase = mode === "stage_delivery" ? timings.Delivery : timings.Analysis;
     const lines = createInterface({ input: runner.stdout });
     let submissions = 0;
     runner.stdin.write(JSON.stringify({ protocolVersion: 2, type: "request", method: "start", requestId: "stage",
-      params: { mode, role: "dataset_analysis", conversation_id: "stage-observation-test", model: { ...config.model, api_key: modelSecret },
-        stage_observation_directory: join(root, "stage-observations"),
-        evidence: { project_id: "stage-project", plan_sequence: 1, stage_id: "data", job_id: "stage-job",
-          text: `bound stage evidence ${modelSecret}`, authorization: "separate-test-authorization" } },
+      params: { mode, role: phase.role, conversation_id: "stage-observation-test", model: { ...config.model, api_key: modelSecret },
+        stage_observation_grouped: true, evidence },
     }) + "\n");
     for await (const line of lines) {
       const frame = JSON.parse(line);
       if (frame.type === "request") {
-        assert.ok(["read_evidence", "submit_report"].includes(frame.method));
-        const result = frame.method === "read_evidence"
-          ? { text: `verified source rows ${modelSecret}`, next_offset: null }
-          : ++submissions === 1
-            ? { error: "invalid_report", field: "files" }
-            : { accepted: true };
+        assert.ok(["read_evidence", "submit_report", "stage.observation.begin", "stage.observation.end"].includes(frame.method));
+        let result = {};
+        if (frame.method === "stage.observation.begin") {
+          phase.start_ms = Math.min(phase.start_ms, Date.now());
+          result = { traceId, spanId: phase.span_id };
+        } else if (frame.method === "stage.observation.end") {
+          phase.end_ms = Math.max(phase.end_ms, Date.now());
+        } else if (frame.method === "read_evidence") {
+          result = { text: `verified source rows ${modelSecret}`, next_offset: null };
+        } else {
+          result = ++submissions === 1 ? { error: "invalid_report", field: "files" } : { accepted: true };
+        }
         runner.stdin.write(JSON.stringify({ protocolVersion: 2, type: "response", requestId: frame.requestId,
           result,
         }) + "\n");
@@ -149,6 +166,16 @@ test("stage runners share one report and keep retries inside their phase", async
     runner.stdin.end();
   }
   await Promise.all([runStage("stage_delivery"), runStage("stage_analysis"), runStage("stage_delivery")]);
+  const exporter = runRunner();
+  const results = createInterface({ input: exporter.stdout })[Symbol.asyncIterator]();
+  exporter.stdin.end(JSON.stringify({ protocolVersion: 2, type: "request", method: "start", requestId: "report",
+    params: { mode: "stage_report_observations", ...evidence, conversation_id: "stage-observation-test",
+      trace_id: traceId, span_id: reportId, phases: Object.values(timings) },
+  }) + "\n");
+  assert.deepEqual(JSON.parse((await results.next()).value), {
+    protocolVersion: 2, type: "response", requestId: "report", result: {},
+  });
+  await results.return?.();
   const spans = batches.flatMap(body => JSON.parse(body).resourceSpans.flatMap((resource: any) =>
     resource.scopeSpans.flatMap((scope: any) => scope.spans)));
   const reportRoots = spans.filter(span => !span.parentSpanId);
@@ -159,15 +186,21 @@ test("stage runners share one report and keep retries inside their phase", async
     assert.ok(attr?.value?.stringValue, `${span.name} ${key}`);
     return JSON.parse(attr.value.stringValue);
   };
+  const millis = (nanos: string) => Number(BigInt(nanos) / 1_000_000n);
+  assert.equal(millis(report.startTimeUnixNano), Math.min(...Object.values(timings).map(phase => phase.start_ms)));
+  assert.equal(millis(report.endTimeUnixNano), Math.max(...Object.values(timings).map(phase => phase.end_ms)));
   assert.deepEqual(io(report, "output"), { phase_observation_types: ["Analysis", "Delivery"] });
   const phases = spans.filter(span => span.parentSpanId === report.spanId);
   assert.deepEqual(phases.map(span => span.name).sort(), ["Analysis", "Delivery"]);
   for (const phase of phases) {
+    assert.ok(millis(phase.endTimeUnixNano) > millis(phase.startTimeUnixNano));
     assert.equal(io(phase, "input").role, "dataset_analysis");
     assert.equal(io(phase, "output").attempt_observation, `${phase.name} attempt`);
     const attempts = spans.filter(span => span.parentSpanId === phase.spanId);
     assert.equal(attempts.length, phase.name === "Delivery" ? 2 : 1);
     for (const attempt of attempts) {
+      assert.ok(millis(attempt.startTimeUnixNano) >= millis(phase.startTimeUnixNano));
+      assert.ok(millis(attempt.endTimeUnixNano) <= millis(phase.endTimeUnixNano));
       assert.equal(attempt.name, `${phase.name} attempt`);
       const children = spans.filter(span => span.parentSpanId === attempt.spanId);
       const generations = children.filter(span => span.name === "LLM Call");

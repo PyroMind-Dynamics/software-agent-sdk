@@ -1,13 +1,12 @@
-import { createHash, randomUUID } from "node:crypto";
-import { linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import type { Context, Message } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { LangfuseOtelSpanAttributes, startObservation } from "@langfuse/tracing";
 import type { LangfuseGeneration, LangfuseSpan, LangfuseTool } from "@langfuse/tracing";
 import { isSpanContextValid, TraceFlags, type SpanContext } from "@opentelemetry/api";
+import { RandomIdGenerator } from "@opentelemetry/sdk-trace-node";
 import { isRecord, type JsonObject, type JsonValue } from "../protocol.js";
-import { buildCostDetails, buildUsageDetails, createRuntime, loadConfig, truncateText } from "./langfuse-plugin.js";
+import type { JsonlRpcPeer } from "../rpc-peer.js";
+import { buildCostDetails, buildUsageDetails, createRuntime, loadConfig, truncateText, type LangfuseConfig } from "./langfuse-plugin.js";
 import { observationRunKind, redact } from "./recorder.js";
 
 type StageMode = "stage_delivery" | "stage_analysis";
@@ -50,108 +49,124 @@ function traceModelInput(context: Context): Record<string, unknown> {
   };
 }
 
-function readAnchor(path: string): SpanContext {
-  const saved: SpanContext = JSON.parse(readFileSync(path, "utf8"));
-  if (!isSpanContextValid(saved)) throw new Error("Invalid stage report span context");
-  return { ...saved, traceFlags: TraceFlags.SAMPLED, isRemote: true };
+function traceAttributes(config: LangfuseConfig, conversationId: JsonValue | undefined) {
+  return {
+    [LangfuseOtelSpanAttributes.TRACE_NAME]: REPORT_NAME,
+    [LangfuseOtelSpanAttributes.TRACE_TAGS]: ["pi", ...(observationRunKind() === "scripted_test" ? ["scripted-test"] : [])],
+    ...(typeof conversationId === "string" ? { [LangfuseOtelSpanAttributes.TRACE_SESSION_ID]: conversationId } : {}),
+    ...(config.userId ? { [LangfuseOtelSpanAttributes.TRACE_USER_ID]: config.userId } : {}),
+  };
 }
 
-function reportAnchor(path: string | undefined, start: () => LangfuseSpan): SpanContext {
-  if (path) {
-    try {
-      return readAnchor(path);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
+function reportMetadata(input: JsonObject) {
+  const userName = process.env.PYROMIND_OBSERVABILITY_USER_NAME?.trim();
+  return { ...input, run_kind: observationRunKind(), ...(userName ? { user_name: userName } : {}) };
+}
+
+function startReport(input: JsonObject, role: JsonValue | undefined, startTime?: Date): LangfuseSpan {
+  return startObservation(REPORT_NAME, {
+    input, output: { phase_observation_types: ["Analysis", "Delivery"] },
+    metadata: { ...reportMetadata(input), subagent_role: role },
+  }, { asType: "agent", startTime });
+}
+
+function startPhase(input: JsonObject, role: JsonValue | undefined, phase: string, parent: SpanContext, startTime?: Date): LangfuseSpan {
+  return startObservation(phase, {
+    input: { ...input, role }, output: { attempt_observation: `${phase} attempt` },
+    metadata: { ...reportMetadata(input), subagent_role: role, subagent_phase: phase.toLowerCase() },
+  }, { asType: "span", parentSpanContext: parent, startTime });
+}
+
+function parentContext(value: JsonValue): SpanContext {
+  if (!isRecord(value) || typeof value.traceId !== "string" || typeof value.spanId !== "string") {
+    throw new Error("Missing Stage Report phase context");
   }
-  const span = start();
-  const context = span.otelSpan.spanContext();
-  if (path) {
-    // The first runner publishes the complete context. Other runners reuse it
-    // without exporting another observation with the same name and parent.
-    const candidate = `${path}.${randomUUID()}.tmp`;
-    writeFileSync(candidate, JSON.stringify(context), { mode: 0o600, flag: "wx" });
-    try {
-      linkSync(candidate, path);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      return readAnchor(path);
-    } finally {
-      unlinkSync(candidate);
-    }
-  }
-  span.end();
+  const context = { traceId: value.traceId, spanId: value.spanId, traceFlags: TraceFlags.SAMPLED, isRemote: true };
+  if (!isSpanContextValid(context)) throw new Error("Invalid Stage Report phase context");
   return context;
 }
 
-export function startStageObservation(mode: StageMode, request: JsonObject): StageObservation | undefined {
+export async function startStageObservation(mode: StageMode, request: JsonObject, peer: JsonlRpcPeer): Promise<StageObservation | undefined> {
   try {
     const config = loadConfig();
     if (!config) return undefined;
     const phase = mode === "stage_delivery" ? "Delivery" : "Analysis";
-    const runKind = observationRunKind();
-    const userName = process.env.PYROMIND_OBSERVABILITY_USER_NAME?.trim();
-    const runtime = createRuntime(config, () => ({
-      [LangfuseOtelSpanAttributes.TRACE_NAME]: REPORT_NAME,
-      [LangfuseOtelSpanAttributes.TRACE_TAGS]: ["pi", ...(runKind === "scripted_test" ? ["scripted-test"] : [])],
-      ...(typeof request.conversation_id === "string" ? {
-        [LangfuseOtelSpanAttributes.TRACE_SESSION_ID]: request.conversation_id,
-      } : {}),
-      ...(config.userId ? { [LangfuseOtelSpanAttributes.TRACE_USER_ID]: config.userId } : {}),
-    }));
     const evidence = isRecord(request.evidence) ? request.evidence : {};
     const modelKey = isRecord(request.model) ? request.model.api_key : undefined;
     const secrets = [config.publicKey, config.secretKey, ...(typeof modelKey === "string" ? [modelKey] : [])];
-    const metadata = {
-      conversation_id: request.conversation_id,
-      project_id: evidence.project_id,
-      plan_sequence: evidence.plan_sequence,
-      stage_id: evidence.stage_id,
-      subagent_role: request.role,
-      run_kind: runKind,
-      ...(userName ? { user_name: userName } : {}),
-    };
-    const directory = request.stage_observation_directory;
-    let group: string | undefined;
-    if (typeof directory === "string" && typeof evidence.project_id === "string" &&
-        typeof evidence.stage_id === "string" && Number.isSafeInteger(evidence.plan_sequence)) {
-      mkdirSync(directory, { recursive: true, mode: 0o700 });
-      const identity = createHash("sha256").update(JSON.stringify([
-        config.baseUrl, config.publicKey, config.environment, runKind,
-        metadata.conversation_id, metadata.project_id, metadata.plan_sequence, metadata.stage_id,
-      ])).digest("hex");
-      group = join(directory, identity);
-    }
     const groupInput = {
-      project_id: evidence.project_id,
       conversation_id: request.conversation_id,
+      project_id: evidence.project_id,
       plan_sequence: evidence.plan_sequence,
       stage_id: evidence.stage_id,
     };
-    const report = reportAnchor(group && `${group}.root.json`, () =>
-      startObservation(REPORT_NAME, {
-        input: groupInput, output: { phase_observation_types: ["Analysis", "Delivery"] }, metadata,
-      }, { asType: "agent" }));
-    const phaseContext = reportAnchor(group && `${group}.${phase}.json`, () =>
-      startObservation(phase, {
-        input: { ...groupInput, role: request.role },
-        output: { attempt_observation: `${phase} attempt` },
-        metadata: { ...metadata, subagent_phase: phase.toLowerCase() },
-      }, { asType: "span", parentSpanContext: report }));
+    const grouped = request.stage_observation_grouped === true;
+    const remoteParent = grouped
+      ? parentContext(await peer.request("stage.observation.begin", {}, AbortSignal.timeout(500)))
+      : undefined;
+    const runtime = createRuntime(config, () => traceAttributes(config, request.conversation_id));
+    const report = remoteParent ? undefined : startReport(groupInput, request.role);
+    const phaseSpan = report && startPhase(groupInput, request.role, phase, report.otelSpan.spanContext());
     const attempt = startObservation(`${phase} attempt`, {
       input: tracePayload({ role: request.role, evidence }, secrets),
       metadata: {
-        ...metadata,
+        ...reportMetadata(groupInput),
+        subagent_role: request.role,
         job_id: evidence.job_id,
         run_id: evidence.run_id,
         run_ids: evidence.run_ids,
         subagent_phase: phase.toLowerCase(),
       },
-    }, { asType: "agent", parentSpanContext: phaseContext });
-    return new StageObservation(attempt, () => runtime.provider.shutdown(), secrets);
+    }, { asType: "agent", parentSpanContext: remoteParent ?? phaseSpan?.otelSpan.spanContext() });
+    return new StageObservation(attempt, async () => {
+      const completed = grouped
+        ? peer.request("stage.observation.end", {}, AbortSignal.timeout(500))
+          .catch(() => console.error("[pi-langfuse] Could not record stage completion"))
+        : undefined;
+      phaseSpan?.end();
+      report?.end();
+      await runtime.provider.shutdown();
+      await completed;
+    }, secrets);
   } catch {
     console.error("[pi-langfuse] Could not start stage observation");
     return undefined;
+  }
+}
+
+export async function exportStageReport(request: JsonObject): Promise<void> {
+  const config = loadConfig();
+  if (!config || !Array.isArray(request.phases) || !request.phases.length) return;
+  const groupInput = {
+    conversation_id: request.conversation_id,
+    project_id: request.project_id,
+    plan_sequence: request.plan_sequence,
+    stage_id: request.stage_id,
+  };
+  const root = parentContext({ traceId: request.trace_id, spanId: request.span_id });
+  const phases = request.phases.map(phase => {
+    if (!isRecord(phase) || (phase.name !== "Analysis" && phase.name !== "Delivery") ||
+        typeof phase.start_ms !== "number" || typeof phase.end_ms !== "number" || phase.end_ms < phase.start_ms) {
+      throw new Error("Invalid Stage Report phase timing");
+    }
+    const context = parentContext({ traceId: root.traceId, spanId: phase.span_id });
+    return { name: phase.name, role: phase.role, start: phase.start_ms, end: phase.end_ms, spanId: context.spanId };
+  });
+  const spanIds = [root.spanId, ...phases.map(phase => phase.spanId)];
+  const idGenerator = new RandomIdGenerator();
+  const runtime = createRuntime(config, () => traceAttributes(config, request.conversation_id), undefined, true, {
+    generateTraceId: () => root.traceId,
+    generateSpanId: () => spanIds.shift() ?? idGenerator.generateSpanId(),
+  });
+  try {
+    const report = startReport(groupInput, phases[0].role, new Date(Math.min(...phases.map(phase => phase.start))));
+    for (const phase of phases) {
+      startPhase(groupInput, phase.role, phase.name, report.otelSpan.spanContext(), new Date(phase.start))
+        .end(new Date(phase.end));
+    }
+    report.end(new Date(Math.max(...phases.map(phase => phase.end))));
+  } finally {
+    await runtime.provider.shutdown();
   }
 }
 
