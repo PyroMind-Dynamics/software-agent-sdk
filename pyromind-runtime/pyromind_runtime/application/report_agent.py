@@ -106,7 +106,11 @@ async def prepare_report_outputs(
         if path not in paths and not any(
             PurePosixPath(path).is_relative_to(root) for root in roots
         ):
-            raise ValueError("Path outside the current task evidence")
+            raise ValueError(
+                "Path outside the current task evidence. A file does not authorize "
+                "its parent directory; read the exact evidence_paths or use an "
+                "authorized output_directories path."
+            )
         return path
 
     def execute(method: str, args: JsonObject) -> JsonObject:
@@ -236,7 +240,14 @@ async def prepare_report_outputs(
                     exc.code,
                     exc.field,
                 )
-            return {"error": exc.code, "field": exc.field}
+            feedback: JsonObject = {"error": exc.code, "field": exc.field}
+            if exc.code == "invalid_report" and exc.field == "checks":
+                feedback["expected"] = (
+                    "Object mapping up to 32 check names (1-100 characters) to "
+                    "booleans; put supporting observations in findings as strings."
+                )
+                feedback["example"] = {"checks": {"counts_match_plan": True}}
+            return feedback
         except (ValueError, LookupError) as exc:
             return {"error": str(exc)[:240]}
         except Exception:
