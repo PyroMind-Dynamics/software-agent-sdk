@@ -21,6 +21,7 @@ from requests.adapters import HTTPAdapter
 
 from pyromind_common.platform import evaluation, preparation, progress, workflows
 from pyromind_common.platform.evaluation_core import EvaluationConfig, EvaluationOptions
+from pyromind_common.platform.scene_options import PipelineOptions
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -47,6 +48,12 @@ def _example(path: str, heading: str, block_index: int | None = None) -> str:
         (MANUAL, "批量提交", "submit_workflow_batch", "workflow_run"),
         (MANUAL, "调试工作流", "submit_debug_workflow", "workflow_debug"),
         (
+            ".agents/skills/data-processing/SKILL.md",
+            "SDK 最小示例",
+            "submit_workflow",
+            "data_preparation",
+        ),
+        (
             ".agents/skills/workflow-execution/SKILL.md",
             "Submit the validated workflow",
             "submit_workflow",
@@ -71,6 +78,20 @@ def test_sdk_documentation_examples_use_real_clients_and_supplied_context(
         for name in ("workflow_run", "workflow_debug", "evaluation")
     }
     monkeypatch.setenv("PYROMIND_TASK_CONTEXTS", json.dumps(contexts))
+    project_out_id = "supplied-project-association/dataset:attempt-2"
+    monkeypatch.setenv(
+        "PYROMIND_PROJECT_EXECUTIONS",
+        json.dumps(
+            [
+                {
+                    "project_id": "current-project",
+                    "task_id": "prepare-data",
+                    "attempt": 2,
+                    "out_ids": {"data_preparation": project_out_id},
+                }
+            ]
+        ),
+    )
     monkeypatch.setenv("PYROMIND_API_KEY", "documentation-example-test-key")
     monkeypatch.setenv("PYROMIND_BASE_URL", "https://platform.example/api/v1")
     monkeypatch.setenv("PYROMIND_DEBUG_STATE_PATH", str(tmp_path / "budget.json"))
@@ -84,6 +105,9 @@ def test_sdk_documentation_examples_use_real_clients_and_supplied_context(
         "validated_workflow_paths": [str(workflow_path)],
         "task_id": "existing-task",
         "output_dir": "/workspace/agent-runs/example/output",
+        "project_id": "current-project",
+        "plan_task_id": "prepare-data",
+        "attempt": 2,
     }
     module = (
         StudioClient if method == "stop" else progress if kind is None else workflows
@@ -100,7 +124,8 @@ def test_sdk_documentation_examples_use_real_clients_and_supplied_context(
         return [result] if method == "submit_workflow_batch" else result
 
     monkeypatch.setattr(module, method, invoke)
-    exec(compile(_example(path, heading), path, "exec"), namespace)
+    block_index = 4 if kind == "data_preparation" else None
+    exec(compile(_example(path, heading, block_index), path, "exec"), namespace)
     output = capsys.readouterr().out
     assert len(calls) == 1
     call = calls[0]
@@ -121,12 +146,64 @@ def test_sdk_documentation_examples_use_real_clients_and_supplied_context(
         else:
             assert kind is not None
             assert call["client"] is client
-            assert call["out_id"] == contexts[kind]
+            assert call["out_id"] == (
+                project_out_id if kind == "data_preparation" else contexts[kind]
+            )
             key = "workflows" if method == "submit_workflow_batch" else "workflow"
             assert call[key] == ([workflow] if key == "workflows" else workflow)
             if method == "submit_debug_workflow":
                 assert call["validated"] is True
                 assert call["budget"].state_path == tmp_path / "budget.json"
+    network.assert_not_called()
+
+
+def test_dataset_preparation_example_saves_the_returned_graph_as_dsl(
+    tmp_path, monkeypatch, capsys
+):
+    (tmp_path / ".agents").symlink_to(ROOT / ".agents", target_is_directory=True)
+    (tmp_path / "pipeline.py").write_text("print('pipeline')\n")
+    (tmp_path / "export.py").write_text("print('export')\n")
+    monkeypatch.chdir(tmp_path)
+    network = Mock(side_effect=AssertionError("Preparation must not send requests"))
+    monkeypatch.setattr(requests.Session, "request", network)
+    monkeypatch.setattr(httpx.Client, "send", network)
+    monkeypatch.setattr(StudioClient, "create", network)
+
+    def mounted(cls, path):
+        local = Path(path)
+        relative = local.relative_to(tmp_path).as_posix()
+        return preparation.StagingDirectory(local, f"/workspace/example/{relative}")
+
+    monkeypatch.setattr(preparation.StagingDirectory, "mounted", classmethod(mounted))
+    namespace: dict[str, Any] = {
+        "options": PipelineOptions(
+            script_path="pipeline.py",
+            sft_export_script_path="export.py",
+            input_path="/workspace/source.jsonl",
+            model_profile="none",
+        ),
+        "train_fields": {
+            "image_field": "images",
+            "system_prompt_field": "system_prompt",
+            "user_prompt_field": "user_prompt",
+            "assistant_response_field": "gt",
+        },
+    }
+    path = ".agents/skills/data-processing/SKILL.md"
+    for index in (0, 1):
+        exec(compile(_example(path, "SDK 最小示例", index), path, "exec"), namespace)
+    metadata = json.loads(capsys.readouterr().out)
+    dsl_path = tmp_path / metadata["dsl_path"]
+    assert dsl_path.is_file()
+    graph = namespace["graph"]
+    converted = namespace["DslConverter"]().from_python(
+        dsl_path.read_text(), name=metadata["name"]
+    )
+    assert converted["name"] == graph["name"]
+    assert (
+        converted["nodes"][0]["data"]["config"] == graph["nodes"][0]["data"]["config"]
+    )
+    assert set(metadata) == {"dsl_path", "name"}
     network.assert_not_called()
 
 

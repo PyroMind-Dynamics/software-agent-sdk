@@ -1,5 +1,7 @@
 """Server-owned read-only Dataset verification on a mounted Storage volume."""
 
+import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,6 +24,7 @@ class DatasetReplayPaths:
     output_dir: str
     fixed_validation: str | None = None
     probe_train_reader: bool = True
+    train_fields: Mapping[str, str] | None = None
 
     def verification_command(self, mount_root: str) -> list[str]:
         verification = [
@@ -45,6 +48,10 @@ class DatasetReplayPaths:
         if self.fixed_validation:
             verification.extend(
                 ["--fixed-validation", mount_root + self.fixed_validation]
+            )
+        if self.train_fields:
+            verification.extend(
+                ["--train-fields", json.dumps(dict(self.train_fields), sort_keys=True)]
             )
         if not self.probe_train_reader:
             return ["python3", *verification]

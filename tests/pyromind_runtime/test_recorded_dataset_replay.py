@@ -25,11 +25,13 @@ from pyromind_common.platform.dataset_replay import (
     VERIFIER,
     DatasetReplayPaths,
 )
+from pyromind_common.platform.recipe import RecipeReceipt
 from pyromind_common.sdk.workspace.models import CommandResult
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
+from pyromind_runtime.domain.workflow_execution import DatasetRecipeReceipt
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.ports.storage import (
     DatasetReplayReader,
@@ -436,8 +438,19 @@ def test_actor_verification_rejects_oversized_output_and_cleans_spool(
 
 
 @pytest.mark.parametrize("entry", ["compile", "generate"])
+@pytest.mark.parametrize(
+    "train_fields",
+    [
+        {"messages_field": "messages"},
+        {
+            "image_field": "images",
+            "user_prompt_field": "user_prompt",
+            "assistant_response_field": "gt",
+        },
+    ],
+)
 async def test_replay_reader_reaches_each_workbench_compiler(
-    entry, tmp_path, monkeypatch, train_reader_probe
+    entry, train_fields, tmp_path, monkeypatch, train_reader_probe
 ):
     ctx = RequestContext(user_id="a", x_cluster="east")
     reader = Mock(spec=DatasetReplayReader)
@@ -445,12 +458,18 @@ async def test_replay_reader_reaches_each_workbench_compiler(
     reader.read.side_effect = lambda path: (
         split if path.endswith("/train_messages.jsonl") else b"verified-file"
     )
-    recipe = Mock()
-    recipe.source_path, recipe.output_directory, recipe.fixed_validation_path = (
-        "/workspace/source/b",
-        "/workspace/.pyromind-agent/self/output",
-        None,
-    )
+    payload = {
+        "source_path": "/workspace/source/b",
+        "output_directory": "/workspace/.pyromind-agent/self/output",
+        "command_template": "prepare {source_batch} {output_uri}",
+        "assets": [],
+        "uses_labeling_gateway": False,
+    }
+    payload["train_fields"] = train_fields
+    recipe = DatasetRecipeReceipt.model_validate_json(json.dumps(payload))
+    prepared = RecipeReceipt.model_validate_json(json.dumps(payload))
+    assert recipe.train_fields == prepared.train_fields == train_fields
+    assert "train_fields" in prepared.model_dump()
     snapshot = ConversationSnapshot(
         conversation_id="self", capabilities=HarnessCapabilities()
     )
@@ -532,5 +551,9 @@ async def test_replay_reader_reaches_each_workbench_compiler(
             "/source/b",
             "/.pyromind-agent/self/output",
             probe_train_reader=False,
+            train_fields=train_fields,
         )
     )
+    paths = reader.verify_splits.call_args.args[0]
+    command = paths.verification_command("/workspace")
+    assert json.loads(command[command.index("--train-fields") + 1]) == train_fields

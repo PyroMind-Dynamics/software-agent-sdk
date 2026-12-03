@@ -43,8 +43,6 @@ def test_actor_commands_drain_output_and_files_limit_reads(monkeypatch):
     def handle_request(_transport, req: httpx.Request) -> httpx.Response:
         assert req.headers["ate-target-actor"] == "dev/a"
         assert req.url.path.startswith("/actor-proxy/")
-        if req.url.path.endswith("/readyz"):
-            return httpx.Response(204)
         if req.url.path.endswith("/files"):
             return httpx.Response(200, content=stdout)
         seen.append(req)
@@ -83,7 +81,7 @@ def test_actor_commands_drain_output_and_files_limit_reads(monkeypatch):
         transport.read_file("/workspace/data", max_bytes=len(stdout) - 1)
 
 
-@pytest.mark.parametrize("outage", ["ready", "launch", "poll"])
+@pytest.mark.parametrize("outage", ["connect", "launch", "poll"])
 def test_actor_command_recovers_without_replaying_or_duplicating_output(
     monkeypatch, outage
 ):
@@ -96,23 +94,25 @@ def test_actor_command_recovers_without_replaying_or_duplicating_output(
         "harness_adapter.pi_adapter.actor_workspace.time",
         SimpleNamespace(monotonic=lambda: clock[0], sleep=advance),
     )
-    failures = 10 if outage == "ready" else 5
+    failures = 5
     attempts = 0
     launches = []
     offsets = []
 
     def handle_request(_transport, req: httpx.Request) -> httpx.Response:
         nonlocal attempts
-        ready = req.url.path == "/readyz"
-        if ready and outage != "ready":
-            return httpx.Response(204)
+        assert req.url.path != "/readyz"
         if req.method == "POST":
+            if outage == "connect":
+                attempts += 1
+                if attempts <= failures:
+                    raise httpx.ConnectError("connection refused", request=req)
             launches.append(json.loads(req.content)["run_id"])
             if outage == "launch":
                 raise httpx.ReadError("launch response lost", request=req)
             status, output, offset = "running", b"first", 5
         else:
-            if ready or outage != "ready":
+            if outage != "connect":
                 attempts += 1
                 if attempts <= failures:
                     if attempts % 3 == 0:
@@ -120,8 +120,6 @@ def test_actor_command_recovers_without_replaying_or_duplicating_output(
                     if attempts % 3 == 1:
                         raise httpx.ConnectError("connection lost", request=req)
                     return httpx.Response(503)
-            if ready:
-                return httpx.Response(204)
             assert req.url.path == f"/exec/{launches[0]}"
             offsets.append(int(req.url.params["stdout_offset"]))
             assert req.url.params["stderr_offset"] == "0"
@@ -154,8 +152,6 @@ def test_actor_command_recovers_without_replaying_or_duplicating_output(
     assert len(launches) == 1
     assert offsets == [0 if outage == "launch" else 5]
     assert attempts == failures + 1
-    if outage == "ready":
-        assert clock[0] > 11
 
 
 @pytest.mark.parametrize("status", [401, 404, 503])
@@ -174,9 +170,7 @@ def test_actor_readiness_stops_on_rejection_or_exhausted_reconnect_budget(
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle_request)
     with pytest.raises(httpx.HTTPStatusError) as caught:
-        ActorTransport("http://router.test", "dev/a").execute(
-            "echo untouched", "/workspace/test", 1
-        )
+        ActorTransport("http://router.test", "dev/a").ready()
     assert caught.value.response.status_code == status
     assert len(requests) == 1
 

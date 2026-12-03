@@ -72,7 +72,16 @@ function transient(error: unknown): boolean {
     error instanceof ActorRequestError && (error.status === 408 || error.status === 429 || error.status >= 500);
 }
 
-async function retryObservation<T>(observe: (signal: AbortSignal) => Promise<T>, signal: AbortSignal): Promise<T> {
+function connectionFailed(error: unknown): boolean {
+  const cause = error instanceof TypeError ? error.cause : undefined;
+  return isRecord(cause) && typeof cause.code === "string" &&
+    ["ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"].includes(cause.code);
+}
+
+async function retryObservation<T>(
+  observe: (signal: AbortSignal) => Promise<T>, signal: AbortSignal,
+  retryable: (error: unknown) => boolean = transient,
+): Promise<T> {
   const recovery = AbortSignal.timeout(RECOVERY_TIMEOUT_MS);
   const waiting = AbortSignal.any([signal, recovery]);
   let backoff = 250;
@@ -81,7 +90,7 @@ async function retryObservation<T>(observe: (signal: AbortSignal) => Promise<T>,
     try {
       return await observe(AbortSignal.any([waiting, AbortSignal.timeout(OBSERVATION_TIMEOUT_MS)]));
     } catch (error) {
-      if (waiting.aborted || !transient(error)) throw error;
+      if (waiting.aborted || !retryable(error)) throw error;
       await delay(backoff, undefined, { signal: waiting });
       backoff = Math.min(backoff * 2, MAX_RETRY_DELAY_MS);
     }
@@ -135,21 +144,23 @@ export async function runActorCommand(
   };
   let launchAttempted = false;
   try {
-    await retryObservation(async (attempt) => {
-      const response = await actorRequest(endpoint, actorUrl(endpoint, "/readyz"), { signal: attempt });
-      await response.body?.cancel();
-    }, signal);
     signal.throwIfAborted();
     deadline = AbortSignal.timeout((timeout + 5) * 1000);
     signal = AbortSignal.any([signal, deadline]);
     execution.phase = "starting";
-    launchAttempted = true;
     let view;
     try {
-      const response = await actorRequest(endpoint, actorUrl(endpoint, "/exec"), {
-        method: "POST", headers: { "Content-Type": "application/json" }, body,
-        signal: AbortSignal.any([signal, AbortSignal.timeout(OBSERVATION_TIMEOUT_MS)]),
-      });
+      const response = await retryObservation(async (attempt) => {
+        launchAttempted = true;
+        try {
+          return await actorRequest(endpoint, actorUrl(endpoint, "/exec"), {
+            method: "POST", headers: { "Content-Type": "application/json" }, body, signal: attempt,
+          });
+        } catch (error) {
+          if (connectionFailed(error)) launchAttempted = false;
+          throw error;
+        }
+      }, signal, connectionFailed);
       view = await state(response, id);
     } catch (error) {
       if (signal.aborted || !transient(error)) throw error;
@@ -189,6 +200,7 @@ export async function runActorCommand(
     }
   } catch (error) {
     const rejected = !launchAttempted ||
+      !execution.started && connectionFailed(error) ||
       !execution.started && error instanceof ActorRequestError && error.status < 500 && !transient(error);
     if (!execution.stopped) execution.stopped = rejected || await cancelRun(endpoint, url, id);
     if (!rejected) execution.started = true; // An accepted launch may have lost its response.

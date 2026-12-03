@@ -15,7 +15,7 @@ from typing import Any
 
 import httpx
 from filelock import FileLock
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from pyromind_sdk import PyroMindAPIClient
 from pyromind_sdk.client.base import PyroMindAPIError
 from pyromind_sdk.client.models import (
@@ -252,6 +252,47 @@ def _check_sft_answer_fields(workflow: dict[str, Any]) -> None:
                             "same assistant_response_field; prepare matching "
                             "datasets or correct the reader before submission."
                         )
+
+
+class _ProjectTaskContext(BaseModel):
+    project_id: str
+    task_id: str
+    attempt: int = Field(ge=1, strict=True)
+    out_ids: dict[str, str]
+
+
+def project_task_out_id(
+    *, project_id: str, task_id: str, attempt: int, task_kind: str
+) -> str:
+    """Read the current signed address for an explicit Project task attempt."""
+    if type(attempt) is not int or attempt < 1:
+        raise ValueError("Project task attempt must be a positive integer")
+    try:
+        executions = TypeAdapter(list[_ProjectTaskContext]).validate_json(
+            os.environ.get("PYROMIND_PROJECT_EXECUTIONS", "[]")
+        )
+    except ValidationError:
+        raise ValueError(
+            "Invalid Project execution context; refresh the current runtime context"
+        ) from None
+    matches = [
+        entry
+        for entry in executions
+        if (entry.project_id, entry.task_id, entry.attempt)
+        == (project_id, task_id, attempt)
+    ]
+    if len(matches) != 1:
+        raise ValueError(
+            "No unique current Project/task/attempt context; refresh the runtime "
+            "context and use its current attempt, without reusing an older attempt"
+        )
+    out_id = matches[0].out_ids.get(task_kind)
+    if not out_id or not out_id.strip():
+        raise ValueError(
+            "Project task has no submission context for this task_kind; check "
+            "prerequisites and pending tasks, then refresh the runtime context"
+        )
+    return out_id
 
 
 def submit_workflow(

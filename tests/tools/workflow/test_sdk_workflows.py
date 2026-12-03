@@ -23,10 +23,65 @@ from pyromind_common.platform.workflows import (
     WorkflowSubmissionUncertain,
     prepare_debug_workflow,
     prepare_workflow,
+    project_task_out_id,
     submit_debug_workflow,
     submit_workflow,
     submit_workflow_batch,
 )
+
+
+@pytest.mark.parametrize("case", ["current", "project", "task", "attempt"])
+def test_project_task_out_id_requires_exact_current_identity(case, monkeypatch):
+    entry = {
+        "project_id": "project",
+        "task_id": "dataset",
+        "attempt": 2,
+        "out_ids": {"data_preparation": "opaque-signed-project-context"},
+    }
+    monkeypatch.setenv("PYROMIND_PROJECT_EXECUTIONS", json.dumps([entry]))
+    arguments = {
+        "project_id": "other" if case == "project" else "project",
+        "task_id": "other" if case == "task" else "dataset",
+        "attempt": 1 if case == "attempt" else 2,
+        "task_kind": "data_preparation",
+    }
+    if case == "current":
+        assert project_task_out_id(**arguments) == entry["out_ids"]["data_preparation"]
+    else:
+        with pytest.raises(ValueError, match="current Project/task/attempt"):
+            project_task_out_id(**arguments)
+
+
+@pytest.mark.parametrize(
+    "case", ["missing", "invalid", "duplicate", "blocked", "pending", "kind"]
+)
+def test_project_task_out_id_cannot_bypass_unavailable_context(case, monkeypatch):
+    entry = {
+        "project_id": "project",
+        "task_id": "dataset",
+        "attempt": 1,
+        "out_ids": {"data_preparation": "signed-context"},
+    }
+    entries = [entry]
+    if case == "missing":
+        entries = []
+    elif case == "duplicate":
+        entries.append(entry)
+    elif case in {"blocked", "pending"}:
+        entry["out_ids"] = {}
+        entry["blocked_by" if case == "blocked" else "waiting_for"] = ["prior"]
+    elif case == "kind":
+        entry["out_ids"] = {"workflow_run": "other-signed-context"}
+    value = "sensitive-invalid-json" if case == "invalid" else json.dumps(entries)
+    monkeypatch.setenv("PYROMIND_PROJECT_EXECUTIONS", value)
+    with pytest.raises(ValueError) as failure:
+        project_task_out_id(
+            project_id="project",
+            task_id="dataset",
+            attempt=1,
+            task_kind="data_preparation",
+        )
+    assert "sensitive-invalid-json" not in str(failure.value)
 
 
 @pytest.mark.parametrize(

@@ -48,29 +48,37 @@ class ActorTransport:
 
     def ready(self) -> None:
         with self._client() as client:
-            self._get(client, "readyz")
+            self._request(client, "readyz")
 
-    def _get(
+    def _request(
         self,
         client: httpx.Client,
         path: str,
         *,
         params: dict[str, int] | None = None,
+        payload: dict[str, str | int | list[str]] | None = None,
         deadline: float = math.inf,
     ) -> httpx.Response:
         deadline = min(deadline, time.monotonic() + _RECONNECT_TIMEOUT)
         delay = 0.25
         while True:
             try:
-                return client.get(
+                return client.request(
+                    "POST" if payload is not None else "GET",
                     path,
                     params=params,
+                    json=payload,
                     timeout=min(
                         _REQUEST_TIMEOUT, max(0.001, deadline - time.monotonic())
                     ),
                 ).raise_for_status()
             except httpx.HTTPError as error:
-                if not _transient(error):
+                retryable = (
+                    isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout))
+                    if payload is not None
+                    else _transient(error)
+                )
+                if not retryable:
                     raise
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -108,28 +116,26 @@ class ActorTransport:
         seconds = max(1, min(math.ceil(timeout), 3600))
         run_id = uuid.uuid4().hex
         with self._client() as client:
-            self._get(client, "readyz")
             deadline = time.monotonic() + seconds + 10
             try:
-                view = (
-                    client.post(
-                        "exec",
-                        json={
-                            "run_id": run_id,
-                            "command": ["/bin/bash", "-c", command],
-                            "cwd": cwd,
-                            "timeout_seconds": seconds,
-                        },
-                        timeout=_REQUEST_TIMEOUT,
-                    )
-                    .raise_for_status()
-                    .json()
-                )
+                view = self._request(
+                    client,
+                    "exec",
+                    payload={
+                        "run_id": run_id,
+                        "command": ["/bin/bash", "-c", command],
+                        "cwd": cwd,
+                        "timeout_seconds": seconds,
+                    },
+                    deadline=deadline,
+                ).json()
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                raise
             except httpx.HTTPError as error:
                 if not _transient(error):
                     raise
                 # The launch may have succeeded even when its response was lost.
-                view = self._get(
+                view = self._request(
                     client,
                     f"exec/{run_id}",
                     params={"stdout_offset": 0, "stderr_offset": 0},
@@ -152,7 +158,7 @@ class ActorTransport:
                     raise TimeoutError("Actor did not return a final command result")
                 if not page_full and status == "running":
                     time.sleep(0.1)
-                view = self._get(
+                view = self._request(
                     client,
                     f"exec/{run_id}",
                     params={

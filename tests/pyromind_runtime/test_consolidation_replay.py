@@ -409,6 +409,7 @@ def test_text_replay_compiles_only_a_verified_pair(
                 fixed_validation_path=None,
                 replay_of_task_id="99" if change == "local_wrong_task" else "100",
                 prepared_gateway=gateway if local else None,
+                train_fields={"messages_field": "messages"},
             )
             template = prepared.command_template
             if change == "sdk_external_command_changed":
@@ -486,6 +487,7 @@ def test_text_replay_compiles_only_a_verified_pair(
                         "output_directory": uri,
                         "command_template": template,
                         "uses_labeling_gateway": False,
+                        "train_fields": {"messages_field": "messages"},
                         "assets": [
                             {"role": role, "path": asset_path, "sha256": sha}
                             for role, asset_path, sha in run_assets
@@ -519,7 +521,11 @@ def test_text_replay_compiles_only_a_verified_pair(
             }.get(change, "dataset_local_replay_invalid")
         return
     replay = verify_dataset_replays(
-        context, receipts, snapshots.__getitem__, lambda r: live[r.output_directory]
+        context,
+        receipts,
+        snapshots.__getitem__,
+        lambda r: live[r.output_directory],
+        train_fields={"messages_field": "messages"},
     )
     if change in ("original", "sdk_train_only"):
         assert (
@@ -584,8 +590,6 @@ def test_vision_train_requires_fields_from_the_connected_reader():
     runtime = {"workflow": {"nodes": nodes, "edges": edges}}
     assert train_reader_fields(runtime) == fields
     good = {
-        **_message("inspect"),
-        "images": ["pcb.png"],
         "pictures": ["pcb.png"],
         "system_prompt": "inspect PCB",
         "user_prompt": "describe",
@@ -596,10 +600,13 @@ def test_vision_train_requires_fields_from_the_connected_reader():
     assert _vision_export_issue(raw, sha, fields, split="train") is None
     with pytest.raises(ValueError, match="changed"):
         _vision_export_issue(raw + b" ", sha, fields, split="train")
-    incomplete = {**good, "pictures": ["other.png"], "gt": None}
+    incomplete = {**good, "pictures": [], "gt": None}
     rows = raw + b"\n" + json.dumps(incomplete).encode()
     issue = _vision_export_issue(
-        rows, hashlib.sha256(rows).hexdigest(), fields, split="val"
+        rows,
+        hashlib.sha256(rows).hexdigest(),
+        fields,
+        split="val",
     )
     assert (
         issue

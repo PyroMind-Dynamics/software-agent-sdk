@@ -5,6 +5,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from PIL import Image
 from pyromind_sdk.client.studio import StudioClient
 
 from pyromind_common.platform.preparation import (
@@ -15,6 +16,8 @@ from pyromind_common.platform.preparation import (
 )
 from pyromind_common.platform.recipe import read_prepared_dataset_recipe
 from pyromind_common.platform.scene_options import PipelineOptions
+from pyromind_runtime.application.sdk_execution_metadata import _verify_replay_command
+from pyromind_runtime.domain.workflow_execution import DatasetRecipeReceipt
 
 
 @pytest.mark.parametrize(
@@ -27,6 +30,8 @@ from pyromind_common.platform.scene_options import PipelineOptions
         (2, True, "training_messages", "1547", "cannot read training_messages"),
         (2, True, "messages", None, None),
         (6, True, "messages", None, "1-5 manifest rows"),
+        (1, False, "vision", None, None),
+        (1, False, "vision_missing_gt", None, "cannot read target"),
     ],
 )
 def test_local_replay_executes_frozen_recipe_and_only_marks_success(
@@ -50,12 +55,16 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
     # Map the two production mount spellings into this test's isolated filesystem.
     monkeypatch.setattr(StagingDirectory, "mounted", lambda path: staging)
     source = mount / "input.jsonl"
-    source.write_text(
-        "".join(
-            json.dumps({"id": number, "text": f"prompt {number}"}) + "\n"
-            for number in range(sample_count)
-        )
-    )
+    vision = field.startswith("vision")
+    source_rows = []
+    for number in range(sample_count):
+        row = {"id": number, "text": f"prompt {number}"}
+        if vision:
+            image = mount / f"image-{number}.png"
+            Image.new("RGB", (2, 2), (number, 0, 0)).save(image)
+            row["images"] = [str(image)]
+        source_rows.append(row)
+    source.write_text("".join(json.dumps(row) + "\n" for row in source_rows))
     copy_script = (
         "import sys\nfrom pathlib import Path\n"
         "source, destination = map(Path, sys.argv[1:]); "
@@ -65,16 +74,25 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
     (root / "pipeline.py").write_text(
         "import os\nassert os.environ.get('DF_API_KEY')\n" + copy_script
     )
+    export_fields = (
+        "    row['media'] = row.pop('images')\n"
+        "    row['question'] = row['text']\n"
+        "    row['instructions'] = ''\n"
+        + ("    row['target'] = 'answer'\n" if field == "vision" else "")
+        if vision
+        else '    row["messages"] = [{"role": "user", "content": row["text"]},\n'
+        '                       {"role": "assistant", "content": "answer"}]\n'
+    )
     (root / "export.py").write_text(
-        "import json, sys\n"
+        "import json, os, sys\n"
         "from pathlib import Path\n"
+        "print(os.environ['DF_API_KEY'], file=sys.stderr)\n"
         "source, output = map(Path, sys.argv[1:])\n"
         "rows = []\n"
         "for line in source.read_text().splitlines():\n"
         "    row = json.loads(line)\n"
-        '    row["messages"] = [{"role": "user", "content": row["text"]},\n'
-        '                       {"role": "assistant", "content": "answer"}]\n'
-        "    rows.append(json.dumps(row) + '\\n')\n"
+        + export_fields
+        + "    rows.append(json.dumps(row) + '\\n')\n"
         "(output / 'train_messages.jsonl').write_text(rows[0])\n"
         "(output / 'val_messages.jsonl').write_text(''.join(rows[1:]))\n"
     )
@@ -124,7 +142,16 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
             runtime_dir=processing_scripts / "preparation",
             run_id=sdk_run_id,
             train_uses_validation=uses_validation,
-            train_fields={"messages_field": field},
+            train_fields=(
+                {
+                    "image_field": "media",
+                    "user_prompt_field": "question",
+                    "assistant_response_field": "target",
+                    "system_prompt_field": "instructions",
+                }
+                if vision
+                else {"messages_field": field}
+            ),
         )
 
     marker = staging.local / "local-replay.json"
@@ -133,8 +160,11 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
             execute(replay=True)
         assert not staging.local.exists()
     if error:
-        with pytest.raises(ValueError, match=error):
+        with pytest.raises(ValueError, match=error) as exc:
             execute()
+        assert sdk_model_profiles["text"]["DF_API_KEY"] not in str(exc.value)
+        if error.startswith("cannot read"):
+            assert "at verification" in str(exc.value)
         assert not marker.exists()
         if error.endswith("rows"):
             assert not (staging.local / "processed.jsonl").exists()
@@ -145,7 +175,13 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
         assert not marker.exists()
         assert Path(outcome["output_dir"]) == staging.local
         assert Path(outcome["train_path"]).is_file()
-        assert outcome["validation_path"] and Path(outcome["validation_path"]).is_file()
+        if uses_validation:
+            assert (
+                outcome["validation_path"]
+                and Path(outcome["validation_path"]).is_file()
+            )
+        else:
+            assert outcome["validation_path"] is None
         persisted = json.dumps(outcome)
     else:
         assert isinstance(outcome, str) and Path(outcome) == marker
@@ -166,5 +202,8 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
     assert recipe.replay_of_task_id == original_task
     proof = json.loads((staging.local / "verification.json").read_text())
     assert proof["train_rows"] == 1 and proof["val_rows"] == sample_count - 1
+    _verify_replay_command(
+        result["workflow"], DatasetRecipeReceipt.model_validate(result["recipe"])
+    )
     with pytest.raises(FileExistsError):
         execute()

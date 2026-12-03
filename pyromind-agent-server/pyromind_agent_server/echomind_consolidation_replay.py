@@ -251,6 +251,7 @@ def recheck_dataset_replay(
         if recipe.fixed_validation_path
         else None,
         probe_train_reader=False,
+        train_fields=recipe.train_fields,
     )
     if isinstance(storage, DatasetReplayReader):
         code, output, error = storage.verify_splits(paths)
@@ -549,6 +550,11 @@ def _verify_replays(
     split_issue = None
     for run in reversed(runs):
         recipe = run.recipe
+        if not train_fields or recipe.train_fields != train_fields:
+            return _blocked(
+                "dataset_train_fields_mismatch",
+                "小样配方的读取字段与当前 Train 不一致，请使用当前读取字段重新验证。",
+            )
         try:
             runtime = dataset_recipe_runtime(
                 run.workflow, recipe, context, credential_task_id=run.credential_task_id
@@ -696,11 +702,7 @@ def _vision_export_issue(
         for role, name in fields.items():
             value = row.get(name)
             if role == "image_field":
-                valid = (
-                    isinstance(value, list)
-                    and bool(value)
-                    and value == row.get("images")
-                )
+                valid = isinstance(value, list) and bool(value)
             else:
                 valid = isinstance(value, str) and (
                     role == "system_prompt_field" or bool(value.strip())

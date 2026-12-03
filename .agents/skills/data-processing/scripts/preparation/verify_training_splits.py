@@ -186,10 +186,16 @@ def read_message_row(
     base: Path,
     mount: Path | None,
     image_sha: Callable[[Path], str] = decoded_image_sha,
+    *,
+    messages_field: str = "messages",
 ) -> set[str]:
-    messages = row.get("messages")
+    messages = row.get(messages_field)
     if not isinstance(messages, list) or not messages:
-        raise ValueError("Missing messages")
+        raise ValueError(
+            "Missing messages"
+            if messages_field == "messages"
+            else f"cannot read {messages_field}"
+        )
     expected_images = []
     placeholders = 0
     user_texts = set()
@@ -251,6 +257,69 @@ def read_message_row(
     return {"id:" + key for key in keys} | {"text:" + text for text in user_texts}
 
 
+def read_training_row(
+    row: dict,
+    base: Path,
+    mount: Path | None,
+    image_sha: Callable[[Path], str],
+    fields: dict[str, str],
+) -> set[str]:
+    if not fields or "messages_field" in fields:
+        return read_message_row(
+            row,
+            base,
+            mount,
+            image_sha,
+            messages_field=fields.get("messages_field", "messages"),
+        )
+    for role in (
+        "user_prompt_field",
+        "assistant_response_field",
+        "system_prompt_field",
+    ):
+        if role == "system_prompt_field" and role not in fields:
+            continue
+        value = row.get(fields[role])
+        if not isinstance(value, str) or (
+            role != "system_prompt_field" and not value.strip()
+        ):
+            raise ValueError(f"cannot read {fields[role]}")
+    images = row.get(fields["image_field"])
+    if not isinstance(images, list) or not images:
+        raise ValueError(f"cannot read {fields['image_field']}")
+    placeholders = row[fields["user_prompt_field"]].count("<image>")
+    if placeholders and placeholders != len(images):
+        raise ValueError("Vision image placeholders do not match training media")
+    paths = [media_path(image, base, mount) for image in images]
+    return {"media:" + digest(sorted(image_sha(path) for path in paths))}
+
+
+def validate_train_fields(fields: dict[str, str]) -> None:
+    roles = {
+        "messages_field",
+        "image_field",
+        "user_prompt_field",
+        "assistant_response_field",
+        "system_prompt_field",
+    }
+    if not isinstance(fields, dict) or any(
+        role not in roles or not isinstance(name, str) or not name.strip()
+        for role, name in fields.items()
+    ):
+        raise ValueError("Invalid Train reader fields")
+    if (
+        fields
+        and "messages_field" not in fields
+        and not {
+            "image_field",
+            "user_prompt_field",
+            "assistant_response_field",
+        }
+        <= fields.keys()
+    ):
+        raise ValueError("Vision reader requires image, prompt and answer fields")
+
+
 def verify(
     source: Path,
     output: Path,
@@ -259,7 +328,10 @@ def verify(
     image_sha: Callable[[Path], str] = decoded_image_sha,
     *,
     decode_fixed_media: bool = True,
+    train_fields: dict[str, str] | None = None,
 ) -> dict:
+    fields = train_fields if train_fields is not None else {}
+    validate_train_fields(fields)
     source = source.resolve(strict=True)
     output = output.resolve(strict=True)
     if output == source or output.is_relative_to(source):
@@ -279,7 +351,9 @@ def verify(
                 split_image_sha = file_sha
         for number, row in enumerate(rows(path), 1):
             try:
-                aliases = read_message_row(row, path.parent, mount, split_image_sha)
+                aliases = read_training_row(
+                    row, path.parent, mount, split_image_sha, fields
+                )
                 matches = {expected[a] for a in aliases if expected.get(a)}
                 if split == "val" and fixed_validation:
                     if matches:
@@ -452,6 +526,7 @@ def main() -> None:
     parser.add_argument("--approved-source", type=Path)
     parser.add_argument("--read-only", action="store_true")
     parser.add_argument("--mount-root", type=Path)
+    parser.add_argument("--train-fields", type=json.loads)
     parser.add_argument(
         "--defer-image-decode", nargs=3, type=int, metavar=("COUNT", "FILE", "TOTAL")
     )
@@ -485,6 +560,7 @@ def main() -> None:
         args.mount_root,
         deferred.collect if deferred else decoded_image_sha,
         decode_fixed_media=not args.defer_image_decode,
+        train_fields=args.train_fields,
     )
     if args.read_only:
         receipt["approved_source_member"] = approved_members(

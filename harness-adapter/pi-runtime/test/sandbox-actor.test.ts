@@ -39,7 +39,6 @@ test("terminal passes SDK env as data, reads all final pages and preserves nonze
   let id = "";
   t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
     const url = actorUrl(input, init);
-    if (url.pathname === "/proxy/readyz") return new Response(null);
     if (url.pathname === "/proxy/exec") {
       assert.equal(init.method, "POST");
       const request = JSON.parse(String(init.body));
@@ -84,7 +83,7 @@ test("aborting an Actor command confirms remote cancellation using the same run 
   await assert.rejects(terminal.exec("sleep 30", ".", { signal: controller.signal, onData() {} }),
     (error: unknown) => error instanceof SandboxTerminalExecutionError &&
       error.execution.error_code === "aborted" && error.execution.stopped);
-  assert.deepEqual(routes, ["/proxy/readyz", "/proxy/exec", "/proxy/exec/" + id + "/cancel", "/proxy/exec/" + id]);
+  assert.deepEqual(routes, ["/proxy/exec", "/proxy/exec/" + id + "/cancel", "/proxy/exec/" + id]);
 });
 
 test("workflow plan files use the Actor file API, creating missing parents and preserving bytes", async (t) => {
@@ -113,7 +112,7 @@ test("workflow plan files use the Actor file API, creating missing parents and p
     { read: unexpected, access: unexpected, write: unexpected }, { endpoints });
   await files.write(path, bytes);
   assert.deepEqual(await files.read(path), bytes);
-  assert.deepEqual(requests, ["PUT /proxy/files", "GET /proxy/readyz", "POST /proxy/exec", "PUT /proxy/files", "GET /proxy/files"]);
+  assert.deepEqual(requests, ["PUT /proxy/files", "POST /proxy/exec", "PUT /proxy/files", "GET /proxy/files"]);
 });
 
 test("Actor file reads retry the current endpoint before refreshing it", async (t) => {
@@ -293,26 +292,26 @@ test("a lost Actor launch response is recovered by run ID without a second launc
   assert.equal(polls, 3);
 });
 
-test("terminal waits for Actor recovery before launching a command", async (t) => {
-  let probes = 0;
+test("Actor launch retries connection failures with one run ID and no readiness probes", async (t) => {
+  let attempts = 0;
   let launches = 0;
+  const ids = new Set<string>();
   t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
     const url = actorUrl(input, init);
-    if (url.pathname === "/proxy/readyz") {
-      probes++;
-      if (probes === 1) throw new TypeError("fetch failed");
-      if (probes === 2) return new Response(null, { status: 503 });
-      if (probes === 3) throw new DOMException("request timed out", "TimeoutError");
-      return new Response(null);
-    }
-    assert.equal(probes, 4);
     assert.equal(url.pathname, "/proxy/exec");
+    const id = JSON.parse(String(init.body)).run_id;
+    ids.add(id);
+    if (++attempts < 4) {
+      throw new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } });
+    }
     launches++;
-    return runState(JSON.parse(String(init.body)).run_id, "succeeded");
+    return runState(id, "succeeded");
   });
   const terminal = new LazySandboxTerminalOperations(new SandboxEndpointSession(async () => endpoint));
   assert.equal((await terminal.exec("echo one", ".", { onData() {} })).exitCode, 0);
+  assert.equal(attempts, 4);
   assert.equal(launches, 1);
+  assert.equal(ids.size, 1);
 });
 
 test("polling survives repeated outages without replaying output or the command", async (t) => {
@@ -352,10 +351,10 @@ test("cancellation interrupts Actor recovery before any command is launched", as
   const controller = new AbortController();
   let requests = 0;
   t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
-    assert.equal(actorUrl(input, init).pathname, "/proxy/readyz");
+    assert.equal(actorUrl(input, init).pathname, "/proxy/exec");
     requests++;
     setImmediate(() => controller.abort());
-    throw new TypeError("fetch failed");
+    throw new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } });
   });
   const terminal = new LazySandboxTerminalOperations(new SandboxEndpointSession(async () => endpoint));
   await assert.rejects(terminal.exec("run", ".", { signal: controller.signal, onData() {} }),
@@ -364,11 +363,11 @@ test("cancellation interrupts Actor recovery before any command is launched", as
   assert.equal(requests, 1);
 });
 
-test("a rejected Actor readiness probe fails without retrying or canceling a run", async (t) => {
+test("a rejected Actor launch fails without retrying or canceling a run", async (t) => {
   for (const status of [401, 403, 404]) {
     let requests = 0;
     const fetch = t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
-      assert.equal(actorUrl(input, init).pathname, "/proxy/readyz");
+      assert.equal(actorUrl(input, init).pathname, "/proxy/exec");
       requests++;
       return new Response(null, { status });
     });
@@ -386,9 +385,9 @@ test("a persistent Actor outage exhausts recovery without starting a command", a
   t.mock.method(AbortSignal, "timeout", (ms: number) => timeout(ms === 30_000 ? 30 : ms));
   let requests = 0;
   t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
-    assert.equal(actorUrl(input, init).pathname, "/proxy/readyz");
+    assert.equal(actorUrl(input, init).pathname, "/proxy/exec");
     requests++;
-    return new Response(null, { status: 503 });
+    throw new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } });
   });
   const terminal = new LazySandboxTerminalOperations(new SandboxEndpointSession(async () => endpoint));
   await assert.rejects(terminal.exec("run", ".", { onData() {} }),
@@ -414,5 +413,5 @@ test("an uncertain launch is canceled when its run cannot be recovered", async (
   await assert.rejects(terminal.exec("run", ".", { onData() {} }),
     (error: unknown) => error instanceof SandboxTerminalExecutionError &&
       error.execution.started && error.execution.stopped);
-  assert.deepEqual(routes, ["/proxy/readyz", "/proxy/exec", "/proxy/exec/" + id, "/proxy/exec/" + id + "/cancel"]);
+  assert.deepEqual(routes, ["/proxy/exec", "/proxy/exec/" + id, "/proxy/exec/" + id + "/cancel"]);
 });

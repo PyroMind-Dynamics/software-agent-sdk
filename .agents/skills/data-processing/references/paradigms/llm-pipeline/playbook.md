@@ -81,6 +81,11 @@ Dataset 成功后核验正式产物，Train 直接读取这些文件，无需从
 
 ## 执行流程
 
+EchoMind 完整 Dataset 小样使用主 Skill 的 `run_pipeline_locally` 示例，一次运行准备、
+处理、导出和校验；不再额外运行下面的独立 `sandbox_sample.py` 小样。
+正式图用 `prepare_pipeline` 返回值，经 `DslConverter.to_python` 落盘后调用校验工具，
+完整衔接见主 Skill 的「SDK 最小示例」，不要假定准备函数已生成 `workflow.py`。
+
 1. 先确认结构：直接查看 `/workspace/<input_path>`（目录先 `ls`，再看 schema 和
    最多 3 条样例），`sandbox_sample.py` 直接以 `/workspace/<input_path>` 作为输入。
    Storage `source_path` 供全量提交与沙箱直读使用，不得复制 Sample
@@ -152,6 +157,9 @@ messages 时选择 `vision`。具体完成标准见 PCB 场景文档。
 ## 运行与完成条件
 
 - 只读取需求匹配的场景 case 及其模板；例如 DPO 不读取文本清洗等相邻模板。
+- 预标注已成功、仅导出或字段校验失败时，先复用该次 `processed.jsonl`，在新的检查目录运行
+  修正后的导出脚本并按 Train 契约核验。不要为排查导出错误反复调用标注模型。
+  Pipeline、模型或输入发生变化时，才重新验证相应小样。
 - 按 `failure_stage` 修复：`input_resolution` 只改用 `/workspace/...` 路径，
   `pipeline_resolution` 只修正工作区相对路径，`pipeline_execution` 根据 stderr/report
   修脚本；仅 `runtime_dependency` 可检查运行环境，且不得浏览 SDK 仓库源码。

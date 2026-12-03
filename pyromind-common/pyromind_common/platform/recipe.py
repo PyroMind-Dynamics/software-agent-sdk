@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import shlex
 from collections.abc import Mapping
@@ -10,7 +11,7 @@ from pathlib import Path, PurePosixPath
 from string import Formatter
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from pyromind_common.platform.paths import to_agent_storage_path
 from pyromind_common.platform.scene_options import BatchLabelSource
@@ -32,6 +33,9 @@ class RecipeReceipt(BaseModel):
     fixed_validation_path: str | None = None
     replay_of_task_id: str | None = None
     uses_labeling_gateway: bool
+    train_fields: dict[str, str] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 RECIPE_INPUT = "/__pyromind_recipe_input__"
@@ -156,6 +160,7 @@ def compose_recipe(
     prepared_gateway: bool | None = None,
     local_python: str | None = None,
     require_batch_split: bool = False,
+    train_fields: Mapping[str, str] | None = None,
 ) -> tuple[RecipeReceipt, str]:
     source_path = to_agent_storage_path(input_path)
     output_directory = to_agent_storage_path(output_dir)
@@ -188,6 +193,10 @@ def compose_recipe(
     runtime_python = shlex.quote(local_python or "/tmp/df-venv/bin/python")
     prepare_python = runtime_python if local_python is not None else "python3"
     body = [
+        "dataset_stage=asset_verification",
+        'trap \'dataset_exit=$?; if [ "$dataset_exit" -ne 0 ]; then '
+        'printf "\\nPYROMIND_DATASET_FAILURE stage=%s exit=%s\\n" '
+        '"$dataset_stage" "$dataset_exit" >&2; fi\' 0',
         f'recipe_source="{storage_mount}${{source_path#/workspace}}"',
         f'recipe_output="{storage_mount}${{output_path#/workspace}}"',
         'mkdir -p "$recipe_output"',
@@ -201,10 +210,17 @@ def compose_recipe(
     body.append(f'cp {paths["pipeline"]} "$recipe_output/pipeline.py"')
     if "support_file" in paths:
         body.append(f'cp {paths["support_file"]} "$recipe_output/job-spec.json"')
+
+    def stage(name: str, command: str) -> str:
+        return f"dataset_stage={name}\n{command}"
+
     if "prepare" in paths:
         body += [
             'recipe_input="$recipe_output/manifest.jsonl"',
-            f'{prepare_python} {paths["prepare"]} "$recipe_source" "$recipe_input"',
+            stage(
+                "input_preparation",
+                f'{prepare_python} {paths["prepare"]} "$recipe_source" "$recipe_input"',
+            ),
         ]
     else:
         body.append('recipe_input="$recipe_source"')
@@ -212,23 +228,32 @@ def compose_recipe(
         f"{storage_mount}{RECIPE_OUTPUT}", '"$recipe_output"'
     ).replace(f"{storage_mount}{RECIPE_INPUT}", '"$recipe_input"')
     pipeline_step = f"(\n{pipeline}\n)"
-    body.append(pipeline_step)
+    body.append(stage("processing", pipeline_step))
     fixed = ""
     if fixed_validation_path:
         fixed = shlex.quote(
             storage_mount + fixed_validation_path.removeprefix("/workspace")
         )
     body.append(
-        f"{runtime_python} {paths['export']} "
-        '"$recipe_output/processed.jsonl" "$recipe_output"'
-        + (f" {fixed}" if fixed else "")
+        stage(
+            "export",
+            f"{runtime_python} {paths['export']} "
+            '"$recipe_output/processed.jsonl" "$recipe_output"'
+            + (f" {fixed}" if fixed else ""),
+        )
     )
-    body.append(checks["verifier"])
+    body.append(stage("verification", checks["verifier"]))
     body.append(
         f"{runtime_python} {paths['verifier']} "
         '--source-batch "$recipe_source" '
         '--output-dir "$recipe_output"'
         + (f" --fixed-validation {fixed}" if fixed else "")
+        + (
+            " --train-fields "
+            + shlex.quote(json.dumps(dict(train_fields), sort_keys=True))
+            if train_fields
+            else ""
+        )
     )
 
     def escape(text: str) -> str:
@@ -249,6 +274,7 @@ def compose_recipe(
         fixed_validation_path=fixed_validation_path,
         uses_labeling_gateway=gateway,
         replay_of_task_id=replay_of_task_id,
+        train_fields=dict(train_fields) if train_fields else None,
     )
     development = _development_command(
         receipt,

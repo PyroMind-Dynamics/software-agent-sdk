@@ -54,24 +54,48 @@ python3 .agents/skills/data-processing/scripts/preparation/verify_training_split
 
 ## SDK 最小示例
 
-从当前会话目录运行；`files=LocalFiles(Path.cwd())`，`runtime_dir` 指向本 Skill 的 `scripts/preparation`，每个入口各用独立的新 UUID 和会话内挂载目录。
-按当前阶段只选对应入口。`options`、`sample_options`、`replay_options` 为已确认的 `PipelineOptions`；后两者用 full 模式、导出脚本和小样路径。`train_fields`、`train_uses_validation` 使用已确认的 Train 契约。
-
-准备平台图时只冻结文件，不执行小样或提交任务：
+从当前会话目录运行，先初始化路径；再按当前阶段只选一个入口。
+`options`、`sample_options`、`replay_options` 为已确认的 `PipelineOptions`；后两者用 full 模式、导出脚本和小样路径。`train_fields`、`train_uses_validation` 使用已确认的 Train 契约。
 
 ```python
+from pathlib import Path
+from uuid import uuid4
+from pyromind_common.platform.preparation import LocalFiles, StagingDirectory
+
+root = Path.cwd()
+files = LocalFiles(root)
+runtime_dir = root / ".agents/skills/data-processing/scripts/preparation"
+```
+
+准备平台图时只冻结文件，不执行小样或提交任务。`prepare_pipeline` 返回图对象，
+不会自动生成 `workflow.py`；使用 SDK 转换器将返回的图保存为 DSL：
+
+```python
+import json
+from pyromind_sdk.client.workflow import DslConverter
 from pyromind_common.platform.preparation import prepare_pipeline
+
+run_id = uuid4()
+staging = StagingDirectory.mounted(root / "public_data/data-preparation/full" / str(run_id))
 graph = prepare_pipeline(
     options, files=files, staging=staging, runtime_dir=runtime_dir,
-    run_id=run_id,
+    run_id=run_id, train_fields=train_fields,
 )
-print(graph["name"], staging.storage)
+dsl_path = staging.write("workflow.py", DslConverter().to_python(graph).encode("utf-8"))
+print(json.dumps({"dsl_path": str(dsl_path.relative_to(root)), "name": graph["name"]}))
 ```
+
+随后调用工具 `validate_workflow_dsl(dsl_path=上面返回的相对路径, name=上面返回的名称)`。
+这不是终端里的 Python 函数；只在校验成功并返回 `validated_workflow_path` 后提交。
+打印 DSL 路径、名称和必要的产物摘要即可，不打印完整图或其中的执行命令。
 
 研发时验证独立小样，使用本批的 `sample_id` 和新目录 `sample_staging`：
 
 ```python
 from pyromind_common.platform.preparation import run_pipeline_locally
+
+sample_id = uuid4()
+sample_staging = StagingDirectory.mounted(root / "public_data/data-preparation/sample" / str(sample_id))
 sample = run_pipeline_locally(
     sample_options, files=files, staging=sample_staging,
     runtime_dir=runtime_dir, run_id=sample_id, train_fields=train_fields,
@@ -85,6 +109,9 @@ Dataset 任务，每批用独立输入、`replay_id` 和新目录 `replay_stagin
 
 ```python
 from pyromind_common.platform.preparation import verify_pipeline_locally
+
+replay_id = uuid4()
+replay_staging = StagingDirectory.mounted(root / "public_data/data-preparation/replay" / str(replay_id))
 proof = verify_pipeline_locally(
     replay_options, files=files, staging=replay_staging,
     runtime_dir=runtime_dir, run_id=replay_id, train_fields=train_fields,
@@ -93,16 +120,26 @@ proof = verify_pipeline_locally(
 print(proof)
 ```
 
-获准平台执行后，读取校验工具返回的实际图路径；已有明确任务关联时原样使用该值：
+使用 `"$PYROMIND_SDK_PYTHON"` 执行准备或小样脚本，保留命令退出码，不用 `| tail`
+把失败变成成功。长日志重定向到已知文件，结束后单独读取日志末段。
+接口信息不足时只查询当前解释器中的目标方法，不扫描 `/tmp` 下的多个 SDK 版本或整份源码。
+`Platform SDK setup failed` 表示终端前置准备失败，不据此修改业务脚本或重装 DataFlow。
+
+获准执行 Project Dataset 后，读取校验工具返回的实际图路径。
+`project_id`、`plan_task_id`、`attempt` 来自当前授权的 Project 任务上下文；
+`plan_task_id` 是计划任务 ID，不是平台任务号，`attempt` 不默认填 1。
+缺少该次提交关联或仍被依赖阻塞时停止提交，保持 pending 等 Runtime 接续，不能用普通会话关联替代。
 
 ```python
 import json
-import os
 from pathlib import Path
 from pyromind_sdk import PyroMindAPIClient
-from pyromind_common.platform.workflows import submit_workflow
+from pyromind_common.platform.workflows import project_task_out_id, submit_workflow
 workflow = json.loads(Path(validated_workflow_path).read_text())
-out_id = json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["data_preparation"]
+out_id = project_task_out_id(
+    project_id=project_id, task_id=plan_task_id, attempt=attempt,
+    task_kind="data_preparation",
+)
 with PyroMindAPIClient(max_retries=0) as client:
     task = submit_workflow(client, workflow, out_id=out_id)
     print(task.task_id, task.status)

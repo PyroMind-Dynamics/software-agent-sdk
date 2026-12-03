@@ -6,6 +6,7 @@ import ast
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -286,6 +287,7 @@ def prepare_pipeline(
     staging: StagingDirectory,
     runtime_dir: Path,
     run_id: UUID,
+    train_fields: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Freeze a pipeline revision; bind worker credentials only during submission."""
     resumed = options.mode == "resume"
@@ -442,6 +444,7 @@ def prepare_pipeline(
             replay_of_task_id=options.replay_of_task_id,
             batch_label_source=options.batch_label_source,
             prepared_gateway=uses_gateway,
+            train_fields=train_fields,
         )
         staging.write(
             "dataset-recipe.json",
@@ -499,11 +502,7 @@ def _verify_local_train_splits(
                 if role == "messages_field":
                     valid = isinstance(value, list) and bool(value)
                 elif role == "image_field":
-                    valid = (
-                        isinstance(value, list)
-                        and bool(value)
-                        and value == row.get("images")
-                    )
+                    valid = isinstance(value, list) and bool(value)
                 else:
                     valid = isinstance(value, str) and (
                         role == "system_prompt_field" or bool(value.strip())
@@ -518,6 +517,46 @@ class LocalDatasetRun(TypedDict):
     validation_path: str | None
     recipe: dict[str, Any]
     workflow: dict[str, Any]
+
+
+def _local_dataset_failure(
+    result: subprocess.CompletedProcess[str],
+    directory: Path,
+    fields: Mapping[str, str],
+) -> ValueError:
+    stages = re.findall(
+        r"^PYROMIND_DATASET_FAILURE stage="
+        r"(asset_verification|input_preparation|processing|export|verification) "
+        r"exit=\d+$",
+        result.stderr,
+        re.MULTILINE,
+    )
+    stage = stages[-1] if stages else "execution"
+    diagnostics = (
+        "Replay requires 1-5 manifest rows",
+        "Replay needs at least 2 rows for the train/validation split",
+        "Missing messages",
+        "Missing user prompt or assistant supervision",
+        "Empty message supervision or prompt",
+        "Message image placeholders do not match top-level images",
+        "Message images do not match training media order",
+        "Vision image placeholders do not match training media",
+        "Sample does not identify one source record",
+        "Sample duplicated across training or validation",
+        "Exported splits do not cover the input batch exactly once",
+        "Fixed train-time validation has changed",
+        "Fixed validation overlaps with this batch",
+        "Media resolves outside Storage",
+        "Expected a regular Storage file without symlinks",
+        "Pillow is required to decode training images",
+        *(f"cannot read {name}" for name in fields.values()),
+    )
+    reason = next((text for text in diagnostics if text in result.stderr), None)
+    return ValueError(
+        f"Local Dataset execution failed at {stage} with exit {result.returncode}. "
+        + (f"{reason}. " if reason else "")
+        + f"Check the artifacts and logs under {directory}."
+    )
 
 
 def run_pipeline_locally(
@@ -546,7 +585,12 @@ def run_pipeline_locally(
         raise ValueError("Local Dataset execution needs a fresh mounted run directory")
     staging.local.mkdir(parents=True)
     graph = prepare_pipeline(
-        options, files=files, staging=staging, runtime_dir=runtime_dir, run_id=run_id
+        options,
+        files=files,
+        staging=staging,
+        runtime_dir=runtime_dir,
+        run_id=run_id,
+        train_fields=train_fields,
     )
     config = graph["nodes"][0]["data"]["config"]
     recipe = read_prepared_dataset_recipe(config["command"])
@@ -569,7 +613,10 @@ def run_pipeline_locally(
         check=False,
     )
     if result.returncode != 0:
-        raise ValueError("The sandbox could not prepare its CPU DataFlow runtime")
+        raise ValueError(
+            "Local Dataset runtime_preparation failed: "
+            "the sandbox could not prepare its CPU DataFlow runtime"
+        )
     runtime = json.loads(result.stdout)
     if not runtime.get("ready") or not isinstance(runtime.get("interpreter"), str):
         raise ValueError("The sandbox did not return a prepared DataFlow interpreter")
@@ -597,6 +644,7 @@ def run_pipeline_locally(
         require_batch_split=(
             train_uses_validation and recipe.fixed_validation_path is None
         ),
+        train_fields=train_fields,
     )
     execution = subprocess.run(
         ["sh", "-c", command],
@@ -609,16 +657,7 @@ def run_pipeline_locally(
     )
     environment.pop("param", None)
     if execution.returncode != 0:
-        for diagnostic in (
-            "Replay requires 1-5 manifest rows",
-            "Replay needs at least 2 rows for the train/validation split",
-        ):
-            if diagnostic in execution.stderr:
-                raise ValueError(diagnostic)
-        raise ValueError(
-            f"Local Dataset execution failed with exit {execution.returncode}. "
-            f"Check the artifacts and logs under {staging.local}."
-        )
+        raise _local_dataset_failure(execution, staging.local, train_fields or {})
     _verify_local_train_splits(
         staging.local, uses_validation=train_uses_validation, fields=train_fields or {}
     )

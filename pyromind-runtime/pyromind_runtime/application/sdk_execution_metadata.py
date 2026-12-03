@@ -304,6 +304,7 @@ def _verify_replay_command(workflow: JsonObject, recipe: DatasetRecipeReceipt) -
             if embedded is not None
             else None,
             development_environment='export DF_API_KEY="$param"',
+            train_fields=recipe.train_fields,
         )
     except (ValueError, KeyError, IndexError):
         raise invalid from None

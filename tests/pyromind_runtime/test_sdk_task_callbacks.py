@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from pyromind_agent_server.external_task_registry import WorkflowExternalTaskRegistry
-from pyromind_common.platform.workflows import submit_workflow
+from pyromind_common.platform.workflows import project_task_out_id, submit_workflow
 from pyromind_runtime.application import conversation_runtime
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.plan_execution import (
@@ -864,14 +864,36 @@ async def test_consolidation_turn_only_gets_sandbox_sdk_context(
 
 
 async def test_project_callbacks_bind_all_shards_and_preserve_a_newer_attempt(
-    sdk_project_runtime,
+    sdk_project_runtime, monkeypatch
 ):
     runtime, context, project = sdk_project_runtime
     scope = project.conversation_id
+    store = runtime._store(scope)
+    runtime._ensure_plan_attempt(store, project, project.plan.tasks[0].id)
     environment = await runtime.platform_sdk_context(scope, context)
     execution = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])[0]
+    await runtime.deliver_external_task_status(
+        scope,
+        task_id="unscoped-failure",
+        status="Failed",
+        correlation=correlation(environment, "data_preparation"),
+        trusted_platform=True,
+        auto_run=False,
+    )
+    executions = store.load_snapshot().experiment_executions
+    assert executions is not None and len(executions) == 1
+    queued = executions[0]
+    assert queued.state == "queued" and queued.platform_task_id is None
+    monkeypatch.setenv(
+        "PYROMIND_PROJECT_EXECUTIONS", environment["PYROMIND_PROJECT_EXECUTIONS"]
+    )
     first = TaskCorrelation.model_validate_json(
-        execution["out_ids"]["data_preparation"]
+        project_task_out_id(
+            project_id=project.project_id,
+            task_id=execution["task_id"],
+            attempt=execution["attempt"],
+            task_kind="data_preparation",
+        )
     )
     assert first.cluster == "test-cluster"
     assert first.execution is not None and first.execution.attempt == 1
@@ -884,13 +906,26 @@ async def test_project_callbacks_bind_all_shards_and_preserve_a_newer_attempt(
             trusted_platform=True,
         )
     await runtime.bind_plan_submission(scope, first.execution.task_id, 2, context)
-    second_execution = json.loads(
-        (await runtime.platform_sdk_context(scope, context))[
-            "PYROMIND_PROJECT_EXECUTIONS"
-        ]
-    )[0]
+    second_environment = await runtime.platform_sdk_context(scope, context)
+    second_execution = json.loads(second_environment["PYROMIND_PROJECT_EXECUTIONS"])[0]
+    monkeypatch.setenv(
+        "PYROMIND_PROJECT_EXECUTIONS",
+        second_environment["PYROMIND_PROJECT_EXECUTIONS"],
+    )
+    with pytest.raises(ValueError, match="current Project/task/attempt"):
+        project_task_out_id(
+            project_id=project.project_id,
+            task_id=execution["task_id"],
+            attempt=execution["attempt"],
+            task_kind="data_preparation",
+        )
     second = TaskCorrelation.model_validate_json(
-        second_execution["out_ids"]["data_preparation"]
+        project_task_out_id(
+            project_id=project.project_id,
+            task_id=second_execution["task_id"],
+            attempt=second_execution["attempt"],
+            task_kind="data_preparation",
+        )
     )
     assert second.execution is not None and second.execution.attempt == 2
     await runtime.deliver_external_task_status(
