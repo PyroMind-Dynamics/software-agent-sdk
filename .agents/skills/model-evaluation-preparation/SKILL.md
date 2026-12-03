@@ -164,5 +164,7 @@ entry_task_id 选择首先执行的任务，它必须通过 resource_id 引用�
 创建后将已批准的计划原样保存到 `public_data/workflowPLAN.json` 的 `plan` 字段，保留 `plan.tasks`，由主会话执行已确认的入口任务。
 执行中按任务 ID 更新 `runtime.tasks`，记录当前 `attempt` 和实际执行状态。
 例如，任务 `clean` 核验执行产物后，记录 `business_status: "completed"`、当前 `attempt` 和 `verified_outputs`。产物按计划声明的名称记录已核验的绝对路径。
-核对报告和真实产物再推进后续阶段；继续或重试复用原子会话及已有产物。
+例如 `"verified_outputs": {"train_messages": "/workspace/run/train.jsonl"}`，每个值只能是 `/workspace/` 绝对路径字符串，不能嵌套对象。
+条数、哈希等元数据另存证据文件，在 `evidence_paths` 中记录文件路径。
+执行产物就绪即可推进依赖任务，报告独立登记；继续或重试复用原子会话及已有产物。
 凭据只用当前运行环境，不写入计划、数据或报告。

@@ -64,6 +64,7 @@ def sft_graph(output_root, train_file):
         ("empty", "/workspace/run/adapter/final_model"),
         ("failed", None),
         ("unverified", None),
+        ("unarchived", None),
     ],
 )
 async def test_train_output_requires_exact_platform_port_and_storage(
@@ -146,7 +147,8 @@ async def test_train_output_requires_exact_platform_port_and_storage(
         fingerprint="hash",
         summary={} if scenario == "unverified" else {"metadata_source": "studio_task"},
     )
-    store.save_workflow_execution_request(receipt, expected_revision=None)
+    if scenario != "unarchived":
+        store.save_workflow_execution_request(receipt, expected_revision=None)
     context = RequestContext(
         user_id="owner", cookie="session=owner", x_cluster=project.cluster
     )
@@ -193,7 +195,16 @@ async def test_train_output_requires_exact_platform_port_and_storage(
             store, project, run, context, lambda _: Storage(), read_output
         )
 
-    if scenario in {"failed", "unverified"}:
+    if scenario == "unarchived":
+        with pytest.raises(ValueError, match="本轮训练工作流尚未归档"):
+            await resolve()
+        read_output.assert_not_awaited()
+        store.save_workflow_execution_request(receipt, expected_revision=None)
+        read_output.return_value = "/target-workspace/run/adapter/final_model"
+        assert await resolve() == {
+            "trained_model": "/workspace/run/adapter/final_model"
+        }
+    elif scenario in {"failed", "unverified"}:
         assert await resolve() is None
         read_output.assert_not_awaited()
     elif scenario in {"invalid", "missing", "wrong_base", "empty"}:

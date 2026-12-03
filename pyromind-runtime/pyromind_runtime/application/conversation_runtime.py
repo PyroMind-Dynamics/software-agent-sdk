@@ -3480,8 +3480,6 @@ class ConversationRuntime:
             if delegate and previous.report_evidence_key != run.report_evidence_key:
                 return run.model_copy(update={"report_state": "registering"})
             return previous
-        if not outputs_ready:
-            return run
         if not has_storage_credentials:
             return self._delivery_failed(run, "credentials_required")
         pending = run.model_copy(

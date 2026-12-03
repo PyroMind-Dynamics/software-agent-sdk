@@ -220,6 +220,7 @@ DATAFLOW_NODE_TYPE = "CustomCommandCPUNode"
 
 _LEGACY_RUNTIME_PACKAGES = (
     "numpy==1.26.4",
+    "scipy==1.13.1",
     "pandas==2.3.3",
     "pyarrow==20.0.0",
     "Pillow==12.1.1",
@@ -228,7 +229,7 @@ _LEGACY_RUNTIME_PACKAGES = (
     "cloudpickle",
     "colorama",
     "colorlog",
-    "datasketch",
+    "datasketch==2.0.0",
     'fasttext; python_version >= "3.13"',
     'fasttext-wheel; python_version < "3.13"',
     "httpx",

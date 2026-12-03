@@ -1416,7 +1416,10 @@ async def test_delivery_recovers_after_sign_in_and_a_storage_gateway_error(
         await runtime.close()
 
 
-async def test_dataset_report_waits_for_split_export_outputs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stage_kind", ["dataset", "train"])
+async def test_report_starts_with_evidence_before_all_outputs_are_bound(
+    tmp_path, monkeypatch, stage_kind
+):
     context = RequestContext(user_id="42", authorization="Bearer test-only")
 
     class Adapter(FakeAdapter):
@@ -1430,13 +1433,13 @@ async def test_dataset_report_waits_for_split_export_outputs(tmp_path, monkeypat
         project_id="project",
         plan_sequence=1,
         stage_id="dataset",
-        stage_snapshot={"kind": "dataset"},
+        stage_snapshot={"kind": stage_kind},
         run_id="project:export:1",
         task_id="export",
         task_name="Export training data",
         role_id="main",
         platform_task_id="1547",
-        state="succeeded",
+        state="preparing",
         report_state="not_started",
     )
     task = ExperimentTask.model_validate(
@@ -1461,12 +1464,19 @@ async def test_dataset_report_waits_for_split_export_outputs(tmp_path, monkeypat
         )
         store = runtime._store("session")
         active = runtime._active["session"]
-        row = {"evidence_paths": ["/workspace/data/raw_report.json"]}
         waiting = runtime._schedule_plan_delivery(
+            active, store, task, run, {}, None, retry=False
+        )
+        assert waiting.report_state == "not_started" and waiting.state == "preparing"
+        assert not runtime._stage_analysis_workers
+
+        row = {"evidence_paths": ["/workspace/data/raw_report.json"]}
+        pending = runtime._schedule_plan_delivery(
             active, store, task, run, row, None, retry=False
         )
-        assert waiting.report_state == "not_started" and waiting.state == "succeeded"
-        assert not runtime._stage_analysis_workers
+        assert pending.report_state == "registering" and pending.state == "preparing"
+        assert not pending.execution_outputs
+        assert len(runtime._stage_analysis_workers) == 1
 
         outputs = {"prelabeled_messages": "/workspace/data/train.jsonl"}
         ready = run.model_copy(update={"execution_outputs": outputs})
@@ -1476,7 +1486,7 @@ async def test_dataset_report_waits_for_split_export_outputs(tmp_path, monkeypat
             task,
             ready,
             {**row, "verified_outputs": outputs},
-            run,
+            pending,
             retry=False,
         )
         assert result.report_state == "registering"

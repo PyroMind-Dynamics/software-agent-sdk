@@ -62,11 +62,17 @@ def platform_graph():
     }
 
 
-@pytest.mark.parametrize("mode", ["callback", "restore", "renew", "notify_retry"])
+@pytest.mark.parametrize(
+    "mode", ["callback", "restore", "renew", "notify_retry", "numeric"]
+)
 async def test_scoped_sdk_submission_archives_platform_graph_without_agent_binding(
     sdk_project_runtime, version_runtime, platform_graph, mode
 ):
     runtime, context, project = sdk_project_runtime
+    if mode == "numeric":
+        platform_graph["nodes"][0]["id"] = 1
+        platform_graph["nodes"][1]["id"] = "2"
+        platform_graph["edges"][0].update(source="1", target=2)
     runtime.versions = version_runtime[0].versions
     calls = []
     notifications = []
@@ -145,6 +151,10 @@ async def test_scoped_sdk_submission_archives_platform_graph_without_agent_bindi
         == "WANDB_API_KEY"
     )
     assert receipt.workflow["nodes"][1]["data"]["config"] == {}
+    if mode == "numeric":
+        assert [node["id"] for node in receipt.workflow["nodes"]] == ["1", "2"]
+        assert receipt.workflow["edges"][0]["source"] == "1"
+        assert receipt.workflow["edges"][0]["target"] == "2"
 
     await runtime.get_snapshot(scope, context)
     assert not archive._workers
@@ -185,6 +195,45 @@ async def test_scoped_sdk_submission_archives_platform_graph_without_agent_bindi
             "changed",
             context,
         )
+
+
+@pytest.mark.parametrize(
+    ("node_id", "other_id", "source", "target"),
+    [
+        (True, 2, 1, 2),
+        (" ", 2, 1, 2),
+        (1.5, 2, 1, 2),
+        (1, "1", 1, 1),
+        (1, 2, True, 2),
+        (1, 2, 1, False),
+        (1, 2, "", 2),
+        (1, 2, 1, None),
+        (1, 2, 3, 2),
+        (1, 2, 1, 3),
+    ],
+    ids=[
+        "boolean-node",
+        "blank-node",
+        "float-node",
+        "normalized-collision",
+        "boolean-source",
+        "boolean-target",
+        "blank-source",
+        "missing-target",
+        "unknown-source",
+        "unknown-target",
+    ],
+)
+def test_portable_workflow_rejects_invalid_or_ambiguous_identities(
+    platform_graph, node_id, other_id, source, target
+):
+    platform_graph["nodes"][0]["id"] = node_id
+    platform_graph["nodes"][1]["id"] = other_id
+    platform_graph["edges"][0].update(source=source, target=target)
+    original = deepcopy(platform_graph)
+    with pytest.raises(ValueError, match="Invalid Studio"):
+        portable_sdk_workflow(platform_graph)
+    assert platform_graph == original
 
 
 async def test_concurrent_platform_archive_rejects_unsafe_graph_and_reuses_config(

@@ -700,6 +700,11 @@ def plan_evidence_instruction(project: ProjectView) -> str:
         f"runtime.plan_sequence={project.plan_sequence}. "
         "Record each completed task by its approved ID in runtime.tasks, including "
         "business_status, attempt, verified non-report outputs and raw evidence_paths. "
+        'Use verified_outputs={"train_messages":"/workspace/run/train.jsonl"}: '
+        "use the exact output names declared by the approved task; "
+        "every value must be a /workspace/ absolute path string, never an object. "
+        "Save row counts, hashes and other metadata in evidence files and list their "
+        "paths in evidence_paths. "
         "Do this for local tasks as well as platform submissions. "
         "For every stage, write only these business_status values: "
         f"{', '.join(_BUSINESS_STATES)}. "
@@ -715,6 +720,7 @@ def plan_evidence_instruction(project: ProjectView) -> str:
         "and its verified outputs. Keep unsubmitted work pending when blocked_by is "
         "reported by the SDK, then end the turn so the Runtime can dispatch it. "
         "The corresponding report Subagent generates and analyzes every stage report. "
+        "Report registration does not block tasks whose execution inputs are ready. "
         "Leave the report output to that Subagent and wait for the registered receipt "
         "before telling the user a report was delivered. "
     )
@@ -741,13 +747,30 @@ def validate_plan_write(text: str) -> None:
             collections.append(group.get("tasks"))
     for rows in collections:
         if isinstance(rows, dict):
-            records = rows.values()
+            records = rows.items()
         elif isinstance(rows, list):
-            records = iter(rows)
+            records = enumerate(rows)
         else:
             continue
-        for row in records:
-            if isinstance(row, dict) and "business_status" in row:
+        for task_key, row in records:
+            if not isinstance(row, dict):
+                continue
+            task_id = row.get("id", row.get("plan_task_id", task_key))
+            field = f"task {task_id} verified_outputs"
+            if "verified_outputs" in row:
+                outputs = row["verified_outputs"]
+                if not isinstance(outputs, dict):
+                    raise ValueError(
+                        f"{field} must be an object of output path strings"
+                    )
+                for name, path in outputs.items():
+                    output_field = f"{field}.{name}"
+                    if not isinstance(path, str) or not path.startswith("/workspace/"):
+                        raise ValueError(
+                            f"{output_field} must be a /workspace/ absolute path string"
+                        )
+                    normalize_workspace_path(path, field=output_field)
+            if "business_status" in row:
                 status = row["business_status"]
                 if not isinstance(status, str) or status not in _BUSINESS_STATES:
                     raise ValueError(

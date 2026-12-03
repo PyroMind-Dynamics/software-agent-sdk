@@ -98,6 +98,15 @@ class WorkerCredentialsInSdkMetadata(ValueError):
     pass
 
 
+def _studio_node_id(value: object) -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError("Invalid Studio node identity")
+    node_id = str(value)
+    if not node_id.strip():
+        raise ValueError("Invalid Studio node identity")
+    return node_id
+
+
 def portable_sdk_workflow(workflow: JsonObject) -> JsonObject:
     """Remove Studio's task annotations and resolved values of connected inputs."""
     result = deepcopy(workflow)
@@ -110,9 +119,10 @@ def portable_sdk_workflow(workflow: JsonObject) -> JsonObject:
             raise ValueError("Invalid Studio node")
         node.pop("inputs_values", None)
         node.pop("outputs_values", None)
-        node_id = node.get("id")
-        if not isinstance(node_id, str) or not node_id or node_id in configs:
+        node_id = _studio_node_id(node.get("id"))
+        if node_id in configs:
             raise ValueError("Invalid Studio node identity")
+        node["id"] = node_id
         if not isinstance(data.get("nodeType"), str):
             raise ValueError("Missing Studio node type")
         props = node.get("properties")
@@ -134,12 +144,13 @@ def portable_sdk_workflow(workflow: JsonObject) -> JsonObject:
             if key:
                 config["wandb_api_key"] = "WANDB_API_KEY"
     for edge in edges:
-        if (
-            not isinstance(edge, dict)
-            or edge.get("source") not in configs
-            or edge.get("target") not in configs
-        ):
+        if not isinstance(edge, dict):
             raise ValueError("Invalid Studio edge")
+        source = _studio_node_id(edge.get("source"))
+        target = _studio_node_id(edge.get("target"))
+        if source not in configs or target not in configs:
+            raise ValueError("Invalid Studio edge")
+        edge.update(source=source, target=target)
         handle = edge.get("targetHandle")
         if isinstance(handle, str) and handle:
             configs[edge["target"]].pop(handle, None)
@@ -1108,9 +1119,14 @@ async def verified_sdk_train_outputs(
             plan_sequence=project.plan_sequence,
             attempt=run.plan_attempt or 1,
         )
+        request = store.load_workflow_execution_requests().get(
+            f"sdk:{terminal.task_id}"
+        )
+        if request is None:
+            raise ValueError("本轮训练工作流尚未归档，模型产物登记等待归档完成")
         receipt = _verified_sdk_receipt(
             terminal,
-            store.load_workflow_execution_requests().get(f"sdk:{terminal.task_id}"),
+            request,
             store,
             project,
             reference,

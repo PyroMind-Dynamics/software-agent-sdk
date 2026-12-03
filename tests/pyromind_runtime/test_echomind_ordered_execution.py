@@ -110,6 +110,45 @@ def test_plan_write_requires_canonical_business_status(wrap):
         )
 
 
+@pytest.mark.parametrize(
+    "outputs",
+    [
+        None,
+        [],
+        {"samples": {"path": "/workspace/prepared.jsonl", "rows": 5}},
+        {"samples": 5},
+        {"samples": "public_data/prepared.jsonl"},
+        {"samples": "/tmp/prepared.jsonl"},
+        {"samples": "/workspace/../prepared.jsonl"},
+    ],
+)
+def test_plan_write_rejects_invalid_output_paths_with_task_and_field(outputs):
+    record = {"business_status": "completed", "verified_outputs": outputs}
+    field = "verified_outputs" + (".samples" if isinstance(outputs, dict) else "")
+    with pytest.raises(ValueError, match=f"task data {field}"):
+        validate_plan_write(json.dumps({"runtime": {"tasks": {"data": record}}}))
+
+
+@pytest.mark.parametrize("layout", ["runtime", "tasks", "task_records"])
+def test_plan_write_accepts_pending_and_verified_outputs_without_report(layout):
+    records = [
+        {"business_status": "pending"},
+        {"business_status": "pending", "verified_outputs": {}},
+        {
+            **local_completion(),
+            "evidence_paths": ["/workspace/evidence.json"],
+        },
+    ]
+    for record in records:
+        if layout == "runtime":
+            document = {"runtime": {"tasks": {"data": record}}}
+        elif layout == "tasks":
+            document = {"tasks": [{"id": "data", **record}]}
+        else:
+            document = {"task_records": {"data": record}}
+        validate_plan_write(json.dumps(document))
+
+
 @pytest.mark.parametrize("delivery", ["registering", "registration_failed", "ready"])
 def test_independent_analysis_and_execution_use_declared_inputs(delivery, caplog):
     definition = plan_request().plan.model_dump(mode="json")
