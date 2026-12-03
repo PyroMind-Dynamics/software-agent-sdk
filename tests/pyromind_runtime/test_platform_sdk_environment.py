@@ -5,10 +5,12 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from pyromind_sdk import PyroMindAPIClient
 
 import harness_adapter.pi_adapter.business_tool_host as host_module
+from harness_adapter.pi_adapter.actor_workspace import ActorStartupUnconfirmed
 from harness_adapter.pi_adapter.adapter import PI_CAPABILITIES, PiAdapter, _PiSession
 from harness_adapter.pi_adapter.business_tool_host import (
     PLATFORM_SDK_TOOL_NAMES,
@@ -563,6 +565,68 @@ async def test_sdk_setup_failure_is_explicit_without_leaking_credentials(
     assert migrated.isdisjoint(spec["name"] for spec in adapter._tool_specs(session))
     assert "derived-sdk-key" not in str(error.value)
     assert "derived-sdk-key" not in caplog.text
+
+
+@pytest.mark.parametrize("stage", ["sdk_interpreter", "debug_budget_sync"])
+@pytest.mark.parametrize("failure", ["unauthorized", "unavailable", "unconfirmed"])
+async def test_sdk_preflight_reports_safe_stage_and_http_details(
+    sdk_session, monkeypatch, caplog, stage, failure
+):
+    adapter, session, host = sdk_session
+    adapter._terminal_backend = "sandbox"
+    monkeypatch.setattr(
+        host, "sdk_environment", AsyncMock(return_value={"PYROMIND_API_KEY": "sdk-key"})
+    )
+    interpreter = AsyncMock(return_value="/tmp/sdk/bin/python")
+    budget = AsyncMock(return_value="/workspace/state.json")
+    monkeypatch.setattr(adapter._sandbox, "sdk_python", interpreter)
+    monkeypatch.setattr(adapter._sandbox, "debug_state_path", budget)
+    request = httpx.Request(
+        "GET",
+        "https://user:private-password@router.test/exec/remote-run?token=query-secret",
+    )
+    status = 401 if failure == "unauthorized" else 503
+    error = httpx.HTTPStatusError(
+        "private-exception-text",
+        request=request,
+        response=httpx.Response(status, text="private-response-body"),
+    )
+    failing = interpreter if stage == "sdk_interpreter" else budget
+    failing.side_effect = (
+        ActorStartupUnconfirmed("remote-run", error)
+        if failure == "unconfirmed"
+        else error
+    )
+    with pytest.raises(RuntimeError, match="Platform SDK setup failed") as caught:
+        await adapter._runner_request(session, "platform.sdk_environment", {})
+    details = json.loads(str(caught.value).split(": ", 1)[1])
+    assert details == {
+        "stage": stage,
+        "exception": "ActorStartupUnconfirmed"
+        if failure == "unconfirmed"
+        else "HTTPStatusError",
+        "http_status": status,
+        "method": "GET",
+        "path": "/exec/remote-run",
+        "run_id": "remote-run",
+    }
+    assert failing.await_count == 1
+    if stage == "sdk_interpreter":
+        budget.assert_not_awaited()
+    else:
+        assert budget.call_args.kwargs == {"initialize_only": True}
+    for secret in (
+        "private-password",
+        "query-secret",
+        "private-exception-text",
+        "private-response-body",
+        "sdk-key",
+    ):
+        assert secret not in str(caught.value) + caplog.text
+    failing.side_effect = None
+    ready = await adapter._runner_request(session, "platform.sdk_environment", {})
+    assert ready["PYROMIND_SDK_PYTHON"] == "/tmp/sdk/bin/python"
+    assert ready["PYROMIND_DEBUG_STATE_PATH"] == "/workspace/state.json"
 
 
 @pytest.mark.parametrize("backend", ["os-sandbox", "sandbox"])

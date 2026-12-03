@@ -2,18 +2,20 @@
 
 用 `pyromind_common.platform.evaluation_core.EvaluationOptions.model_validate(...)` 校验业务参数，
 再传给 `pyromind_common.platform.evaluation.stage_evaluation(...)`。
-以下为 EvaluationOptions 的业务参数示例，不是 `studio.create()` 的直接参数：
+以下为 EvaluationOptions 的业务参数示例，不是 `studio.create()` 的直接参数。
+`gpu_product`、`gpu_count` 使用当前节点定义及本轮资源核验的结果，不从示例猜测卡型；
+先取得当前节点的允许值，再准备工作流。
 
-```json
-{
+```python
+options_dict = {
   "operation": "inference",
   "input_path": "/datasets/demo/eval.jsonl",
   "model_path": "/models/immutable-checkpoint",
   "served_model_name": "default",
   "dataset_config_path": "public_data/inference_dataset_config.json",
   "evaluation_config_path": "public_data/inference_evaluation_config.json",
-  "gpu_product": "NVIDIA-L40S",
-  "gpu_count": 1,
+  "gpu_product": gpu_product,
+  "gpu_count": gpu_count,
   "port": 3000,
   "cpu": 4,
   "memory": 32
@@ -109,6 +111,8 @@ LoRA 评测的合并模型写入本轮评测目录，评分回执记录原适配
 输出包括 progress.json、processed.jsonl、report.json、predictions.jsonl、metrics.json 和
 独立 evaluation_report.html。request_count 是累计请求尝试数，current_request_count 是本次尝试数，
 reused_predictions 是复用的 prediction 数。业务不通过与请求/评分异常分别统计。
+解读时优先使用 report.json 和 metrics.json；predictions.jsonl 的 prediction 可为已解析对象
+或文本，只对文本调用 json.loads，不对字典重复解析。统计脚本报错时先修该脚本，复用已有预测。
 
 同配置恢复：`operation="resume"`、`resume_run_id="原 run_id"`、`input_path="原路径"`。
 恢复不传模型、配置或任务参数；省略 cpu、memory 继承原资源配置。

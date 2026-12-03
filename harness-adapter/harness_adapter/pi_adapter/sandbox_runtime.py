@@ -239,6 +239,7 @@ class _SandboxState:
     endpoint: dict[str, Any]
     credential_fingerprint: str
     sdk_helper_version: str | None = None
+    debug_state_path: str | None = None
 
 
 def _credential_fingerprint(context: ToolExecutionContext) -> str:
@@ -485,10 +486,16 @@ class SandboxExecutionManager:
             return SANDBOX_SDK_PYTHON
 
     async def debug_state_path(
-        self, context: ToolExecutionContext, files: PiSessionFiles
+        self,
+        context: ToolExecutionContext,
+        files: PiSessionFiles,
+        *,
+        initialize_only: bool = False,
     ) -> str:
         """Initialize the remote count once, then mirror its current value locally."""
-        return await self._sync_debug_budget(context, files, push=False)
+        return await self._sync_debug_budget(
+            context, files, push=False, initialize_only=initialize_only
+        )
 
     async def push_debug_budget(
         self, context: ToolExecutionContext, files: PiSessionFiles
@@ -497,29 +504,40 @@ class SandboxExecutionManager:
         await self._sync_debug_budget(context, files, push=True)
 
     async def _sync_debug_budget(
-        self, context: ToolExecutionContext, files: PiSessionFiles, *, push: bool
+        self,
+        context: ToolExecutionContext,
+        files: PiSessionFiles,
+        *,
+        push: bool,
+        initialize_only: bool = False,
     ) -> str:
-        state = await self._ensure_state(context, files)
-        endpoint = state.endpoint
+        lock = self._sdk_locks.setdefault(context.conversation_id, asyncio.Lock())
+        async with lock:
+            state = await self._ensure_state(context, files)
+            if initialize_only and state.debug_state_path is not None:
+                return state.debug_state_path
+            endpoint = state.endpoint
 
-        async def run(script: str) -> str:
-            output, exit_code, timed_out = await self._run_script(
-                state.client,
-                endpoint["sandbox_id"],
-                endpoint["ws_base_url"],
-                script,
-                timeout_seconds=60,
-            )
-            if exit_code != 0 or timed_out:
-                raise RuntimeError(
-                    "PI_DEBUG_STATE_SYNC_FAILED"
-                    + _failure_detail(output, exit_code, timed_out)
+            async def run(script: str) -> str:
+                output, exit_code, timed_out = await self._run_script(
+                    state.client,
+                    endpoint["sandbox_id"],
+                    endpoint["ws_base_url"],
+                    script,
+                    timeout_seconds=60,
                 )
-            return output
+                if exit_code != 0 or timed_out:
+                    raise RuntimeError(
+                        "PI_DEBUG_STATE_SYNC_FAILED"
+                        + _failure_detail(output, exit_code, timed_out)
+                    )
+                return output
 
-        return await sync_debug_budget(
-            context, files, endpoint["workspace_path"], run, push=push
-        )
+            path = await sync_debug_budget(
+                context, files, endpoint["workspace_path"], run, push=push
+            )
+            state.debug_state_path = path
+            return path
 
     def prewarm(self, context: ToolExecutionContext, files: PiSessionFiles) -> None:
         """Start the execution plane while the model reads the first message.

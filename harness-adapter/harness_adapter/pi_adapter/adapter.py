@@ -20,10 +20,14 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 from uuid import uuid4
 
+import httpx
 from pydantic import SecretStr
 
 from harness_adapter.pi_adapter.actor_replay import RecordedActorReplayReader
-from harness_adapter.pi_adapter.actor_workspace import ActorWorkspace
+from harness_adapter.pi_adapter.actor_workspace import (
+    ActorStartupUnconfirmed,
+    ActorWorkspace,
+)
 from harness_adapter.pi_adapter.business_tool_host import (
     PLATFORM_SDK_TOOL_NAMES,
     PyromindBusinessToolHost,
@@ -149,6 +153,46 @@ from pyromind_runtime.ports.workflows import WorkflowCall, WorkflowEventSink
 
 
 logger = logging.getLogger(__name__)
+
+
+def _sdk_setup_failure(
+    conversation_id: str, stage: str, error: Exception
+) -> RuntimeError:
+    details: dict[str, str | int | bool | None] = {
+        "stage": stage,
+        "exception": type(error).__name__,
+    }
+    if isinstance(error, ActorStartupUnconfirmed):
+        details.update(
+            run_id=error.run_id,
+            http_status=error.http_status,
+            method=error.method,
+            path=error.path,
+        )
+    elif isinstance(error, (httpx.HTTPStatusError, httpx.RequestError)):
+        if isinstance(error, httpx.HTTPStatusError):
+            details["http_status"] = error.response.status_code
+        try:
+            request = error.request
+        except RuntimeError:
+            request = None
+        if request is not None:
+            details.update(method=request.method, path=request.url.path)
+            if match := re.fullmatch(r"/exec/([A-Za-z0-9_.-]+)", request.url.path):
+                details["run_id"] = match[1]
+    elif isinstance(error, PlatformSDKSetupError):
+        details.update(
+            setup_stage=error.stage,
+            exit_code=error.exit_code,
+            timed_out=error.timed_out,
+        )
+    diagnostic = json.dumps(details, sort_keys=True)
+    logger.warning(
+        "platform_sdk.prepare_failed conversation_id=%s diagnostic=%s",
+        conversation_id,
+        diagnostic,
+    )
+    return RuntimeError(f"Platform SDK setup failed for the terminal: {diagnostic}")
 
 
 PI_CAPABILITIES = HarnessCapabilities(
@@ -2378,7 +2422,12 @@ class PiAdapter:
                 environment = await self._business_tools.sdk_environment(context)
             except PermissionError:
                 if isinstance(self._sandbox, FixedActorExecutionManager):
-                    python = await self._sandbox.sdk_python(context, session.files)
+                    try:
+                        python = await self._sandbox.sdk_python(context, session.files)
+                    except Exception as exc:
+                        raise _sdk_setup_failure(
+                            session.session_id, "sdk_interpreter", exc
+                        ) from None
                     return {"PYROMIND_SDK_PYTHON": python}
                 return {}
             api_key = environment.get("PYROMIND_API_KEY")
@@ -2406,42 +2455,31 @@ class PiAdapter:
                         {name: StaticSecret(value=SecretStr(credential))}
                     )
                     session.sdk_secrets.get_secret_value(name)
+                stage = "sdk_interpreter"
                 try:
                     if self._terminal_backend == "sandbox":
                         environment[
                             "PYROMIND_SDK_PYTHON"
                         ] = await self._sandbox.sdk_python(context, session.files)
+                        stage = "debug_budget_sync"
                         environment[
                             "PYROMIND_DEBUG_STATE_PATH"
-                        ] = await self._sandbox.debug_state_path(context, session.files)
+                        ] = await self._sandbox.debug_state_path(
+                            context, session.files, initialize_only=True
+                        )
                     else:
                         environment["PYROMIND_SDK_PYTHON"] = await asyncio.to_thread(
                             prepare_host_sdk
                         )
+                        stage = "debug_budget_sync"
                         environment["PYROMIND_DEBUG_STATE_PATH"] = str(
                             await asyncio.to_thread(
                                 self._business_tools.prepare_debug_budget,
                                 session.workspace_root,
                             )
                         )
-                except PlatformSDKSetupError as exc:
-                    logger.warning(
-                        "platform_sdk.prepare_failed conversation_id=%s %s",
-                        session.session_id,
-                        exc,
-                    )
-                    raise RuntimeError(
-                        f"Platform SDK setup failed for the terminal: {exc}"
-                    ) from None
                 except Exception as exc:
-                    logger.warning(
-                        "platform_sdk.prepare_failed conversation_id=%s error=%s",
-                        session.session_id,
-                        type(exc).__name__,
-                    )
-                    raise RuntimeError(
-                        "Platform SDK setup failed for the terminal"
-                    ) from None
+                    raise _sdk_setup_failure(session.session_id, stage, exc) from None
                 if self._sdk_context_provider is not None:
                     sdk_context = await self._sdk_context_provider(
                         session.session_id, context.request_context

@@ -94,7 +94,10 @@ with PyroMindAPIClient(max_retries=0) as client:
 print(task.task_id, task.status)
 ```
 
-在 `/workspace/agent-runs/<conversation_id>/prepare-init.json` 保存 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`。产物目录为 `staging.storage`，训练准备使用 `purpose="training_plan"`，单独评测使用 `"evaluation_only"`。
+在同一次 SDK 提交脚本中，将 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`
+保存到绝对路径 `/workspace/agent-runs/<conversation_id>/prepare-init.json`，再输出任务号和状态。
+产物目录为 `staging.storage`，训练准备使用 `purpose="training_plan"`，单独评测使用 `"evaluation_only"`。
+提交成功后结束当前轮次，不再另调 write 或 terminal 补回执；回调后再读取和更新。
 报告任务 ID，等待回调后读原目录的 report.json 和 predictions.jsonl。恢复先读回执，复用已完成的推理。Runtime 根据已验证产物接续规划。
 
 用真实预测对照任务契约和 GT，分开看训练示例与验证样本。标出评分器、参考答案或格式约定造成的误差。按核心能力的逐项表现给出**本轮**推荐路线、样本依据和复评条件；单一总分或少量样本不足以推断全量水平。

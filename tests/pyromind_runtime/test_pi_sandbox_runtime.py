@@ -249,6 +249,12 @@ async def test_remote_debug_budget_is_shared_and_resettable(
     budget = DebugBudget.load(remote)
     budget.accepted = 3
     budget.save()
+    remote_calls = list(client.calls)
+    assert await manager.debug_state_path(context, files, initialize_only=True) == str(
+        remote
+    )
+    assert client.calls == remote_calls
+    assert files.load_business_state()[key] == 2
     await manager.debug_state_path(context, files)
     local = context.workspace_root / DEBUG_STATE_RELATIVE_PATH
     assert json.loads(local.read_text())[key] == 3

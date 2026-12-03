@@ -369,7 +369,7 @@ def test_malformed_evaluation_json_identifies_file_and_location(inference_submis
     ctx.submit.assert_not_called()
 
 
-def test_bbox_evaluation_preserves_frozen_default_fields_on_resume(
+def test_bbox_evaluation_preserves_frozen_type_parameters_on_resume(
     inference_submission,
 ):
     ctx = inference_submission
@@ -386,8 +386,12 @@ def test_bbox_evaluation_preserves_frozen_default_fields_on_resume(
     assert not result.is_error, result.text
     frozen = ctx.runs.resolve(result.run_id)
     evaluator = frozen["definition"]["evaluation_config"]["rubrics"][0]["evaluator"]
-    assert evaluator["case_sensitive"] is False
-    assert evaluator["prediction_paths"] == []
+    assert evaluator == {
+        "type": "bbox_iou",
+        "prediction_path": "boxes",
+        "reference_path": "boxes",
+        "iou_threshold": 0.7,
+    }
     ctx.registry.update_status(ctx.conversation.id, "task-1", "failed")
     ctx.submit.return_value.task_id = "task-2"
 

@@ -282,7 +282,8 @@ test("a lost Actor launch response is recovered by run ID without a second launc
       throw new TypeError("fetch failed");
     }
     assert.equal(url.pathname, "/proxy/exec/" + id);
-    if (++polls <= 2) throw new TypeError("fetch failed");
+    if (++polls === 1) return new Response(null, { status: 404 });
+    if (polls === 2) throw new TypeError("fetch failed");
     return runState(id, "succeeded");
   });
   const terminal = new LazySandboxTerminalOperations(new SandboxEndpointSession(async () => endpoint));
@@ -380,6 +381,54 @@ test("a rejected Actor launch fails without retrying or canceling a run", async 
   }
 });
 
+test("authorization failures during launch recovery fail immediately without claiming rejection", async (t) => {
+  for (const status of [401, 403]) {
+    let id = "";
+    const routes: string[] = [];
+    const fetch = t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
+      const url = actorUrl(input, init);
+      routes.push(url.pathname);
+      if (init.method === "POST") {
+        id = JSON.parse(String(init.body)).run_id;
+        throw new TypeError("fetch failed");
+      }
+      return new Response(null, { status });
+    });
+    const terminal = new LazySandboxTerminalOperations(new SandboxEndpointSession(async () => endpoint));
+    await assert.rejects(terminal.exec("run", ".", { onData() {} }), (error: unknown) => {
+      assert.ok(error instanceof SandboxTerminalExecutionError);
+      assert.match(error.message, new RegExp(`HTTP ${status}`));
+      assert.equal(error.execution.started, true);
+      assert.equal(error.execution.stopped, false);
+      return true;
+    });
+    assert.deepEqual(routes, ["/proxy/exec", "/proxy/exec/" + id]);
+    fetch.mock.restore();
+  }
+});
+
+test("a run missing after its first receipt fails without registration retries", async (t) => {
+  let id = "";
+  const routes: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
+    const url = actorUrl(input, init);
+    routes.push(url.pathname);
+    if (url.pathname === "/proxy/exec") {
+      id = JSON.parse(String(init.body)).run_id;
+      return runState(id);
+    }
+    return url.pathname.endsWith("/cancel") ? runState(id, "canceled") : new Response(null, { status: 404 });
+  });
+  const terminal = new LazySandboxTerminalOperations(new SandboxEndpointSession(async () => endpoint));
+  await assert.rejects(terminal.exec("run", ".", { onData() {} }), (error: unknown) => {
+    assert.ok(error instanceof SandboxTerminalExecutionError);
+    assert.match(error.message, /HTTP 404/);
+    assert.equal(error.execution.error_code, "actor_execution_failed");
+    return true;
+  });
+  assert.deepEqual(routes, ["/proxy/exec", "/proxy/exec/" + id, "/proxy/exec/" + id + "/cancel"]);
+});
+
 test("a persistent Actor outage exhausts recovery without starting a command", async (t) => {
   const timeout = AbortSignal.timeout.bind(AbortSignal);
   t.mock.method(AbortSignal, "timeout", (ms: number) => timeout(ms === 30_000 ? 30 : ms));
@@ -397,6 +446,8 @@ test("a persistent Actor outage exhausts recovery without starting a command", a
 });
 
 test("an uncertain launch is canceled when its run cannot be recovered", async (t) => {
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", (ms: number) => timeout(ms === 30_000 ? 30 : ms));
   let id = "";
   const routes: string[] = [];
   t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
@@ -412,6 +463,26 @@ test("an uncertain launch is canceled when its run cannot be recovered", async (
   const terminal = new LazySandboxTerminalOperations(new SandboxEndpointSession(async () => endpoint));
   await assert.rejects(terminal.exec("run", ".", { onData() {} }),
     (error: unknown) => error instanceof SandboxTerminalExecutionError &&
-      error.execution.started && error.execution.stopped);
+      error.execution.error_code === "actor_start_unconfirmed" &&
+      /startup is unconfirmed/.test(error.message) && error.execution.started && error.execution.stopped);
   assert.deepEqual(routes, ["/proxy/exec", "/proxy/exec/" + id, "/proxy/exec/" + id + "/cancel"]);
+});
+
+test("unconfirmed launch recovery also stops at the command deadline", async (t) => {
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", (ms: number) => timeout(ms === 6_000 ? 10 : ms));
+  let launches = 0;
+  t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
+    const url = actorUrl(input, init);
+    if (url.pathname === "/proxy/exec") {
+      launches++;
+      throw new TypeError("fetch failed");
+    }
+    return new Response(null, { status: 404 });
+  });
+  const terminal = new LazySandboxTerminalOperations(new SandboxEndpointSession(async () => endpoint));
+  await assert.rejects(terminal.exec("run", ".", { timeout: 1, onData() {} }), (error: unknown) =>
+    error instanceof SandboxTerminalExecutionError &&
+    error.execution.error_code === "actor_start_unconfirmed" && !error.execution.stopped);
+  assert.equal(launches, 1);
 });

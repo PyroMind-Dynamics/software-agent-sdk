@@ -34,6 +34,22 @@ def _transient(error: httpx.HTTPError) -> bool:
     )
 
 
+class ActorStartupUnconfirmed(Exception):
+    def __init__(self, run_id: str, error: httpx.HTTPError) -> None:
+        self.run_id = run_id
+        self.http_status = (
+            error.response.status_code
+            if isinstance(error, httpx.HTTPStatusError)
+            else None
+        )
+        self.method = "GET"
+        self.path = f"/exec/{run_id}"
+        super().__init__(
+            f"Actor command startup is unconfirmed (run_id={run_id}); "
+            "do not replay the command."
+        )
+
+
 @dataclass(frozen=True)
 class ActorTransport:
     base_url: str
@@ -58,6 +74,7 @@ class ActorTransport:
         params: dict[str, int] | None = None,
         payload: dict[str, str | int | list[str]] | None = None,
         deadline: float = math.inf,
+        await_registration: bool = False,
     ) -> httpx.Response:
         deadline = min(deadline, time.monotonic() + _RECONNECT_TIMEOUT)
         delay = 0.25
@@ -77,6 +94,11 @@ class ActorTransport:
                     isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout))
                     if payload is not None
                     else _transient(error)
+                    or (
+                        await_registration
+                        and isinstance(error, httpx.HTTPStatusError)
+                        and error.response.status_code == 404
+                    )
                 )
                 if not retryable:
                     raise
@@ -135,12 +157,21 @@ class ActorTransport:
                 if not _transient(error):
                     raise
                 # The launch may have succeeded even when its response was lost.
-                view = self._request(
-                    client,
-                    f"exec/{run_id}",
-                    params={"stdout_offset": 0, "stderr_offset": 0},
-                    deadline=deadline,
-                ).json()
+                try:
+                    view = self._request(
+                        client,
+                        f"exec/{run_id}",
+                        params={"stdout_offset": 0, "stderr_offset": 0},
+                        deadline=deadline,
+                        await_registration=True,
+                    ).json()
+                except httpx.HTTPError as recovery_error:
+                    if not _transient(recovery_error) and not (
+                        isinstance(recovery_error, httpx.HTTPStatusError)
+                        and recovery_error.response.status_code == 404
+                    ):
+                        raise
+                    raise ActorStartupUnconfirmed(run_id, recovery_error) from None
             streams = {"stdout": bytearray(), "stderr": bytearray()}
             while True:
                 page_full = False

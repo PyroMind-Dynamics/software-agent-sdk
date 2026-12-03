@@ -32,6 +32,12 @@ export class ActorRequestError extends Error {
   }
 }
 
+class ActorStartupUnconfirmedError extends Error {
+  constructor(id: string) {
+    super(`Actor command startup is unconfirmed (run_id=${id}); do not replay the command.`);
+  }
+}
+
 export async function actorRequest(endpoint: ActorEndpoint, url: URL, init: RequestInit): Promise<Response> {
   const headers = new Headers(init.headers);
   headers.set("ate-target-actor", endpoint.actorTarget);
@@ -97,8 +103,23 @@ async function retryObservation<T>(
   }
 }
 
-async function pollRun(endpoint: ActorEndpoint, url: URL, id: string, signal: AbortSignal) {
-  return retryObservation(async (attempt) => state(await actorRequest(endpoint, url, { signal: attempt }), id), signal);
+async function pollRun(
+  endpoint: ActorEndpoint, url: URL, id: string, signal: AbortSignal, awaitRegistration = false,
+) {
+  try {
+    return await retryObservation(
+      async (attempt) => state(await actorRequest(endpoint, url, { signal: attempt }), id), signal,
+      (error) => transient(error) ||
+        awaitRegistration && error instanceof ActorRequestError && error.status === 404,
+    );
+  } catch (error) {
+    if (awaitRegistration && (transient(error) ||
+        error instanceof ActorRequestError && error.status === 404 ||
+        error instanceof Error && error.name === "AbortError")) {
+      throw new ActorStartupUnconfirmedError(id);
+    }
+    throw error;
+  }
 }
 
 async function cancelRun(endpoint: ActorEndpoint, url: URL, id: string): Promise<boolean> {
@@ -143,6 +164,7 @@ export async function runActorCommand(
     execution_id: id, remote_run_dir: "", phase: "connecting", started: false, stopped: false,
   };
   let launchAttempted = false;
+  let launchUncertain = false;
   try {
     signal.throwIfAborted();
     deadline = AbortSignal.timeout((timeout + 5) * 1000);
@@ -163,10 +185,10 @@ export async function runActorCommand(
       }, signal, connectionFailed);
       view = await state(response, id);
     } catch (error) {
-      if (signal.aborted || !transient(error)) throw error;
+      if (!launchAttempted || signal.aborted || !transient(error)) throw error;
       // A lost launch response is recoverable by run ID without replaying the shell command.
-      try { view = await pollRun(endpoint, url, id, signal); }
-      catch { throw error; }
+      launchUncertain = true;
+      view = await pollRun(endpoint, url, id, signal, true);
     }
     execution.started = true;
     execution.phase = "observing";
@@ -200,13 +222,16 @@ export async function runActorCommand(
     }
   } catch (error) {
     const rejected = !launchAttempted ||
-      !execution.started && connectionFailed(error) ||
-      !execution.started && error instanceof ActorRequestError && error.status < 500 && !transient(error);
-    if (!execution.stopped) execution.stopped = rejected || await cancelRun(endpoint, url, id);
+      !launchUncertain && !execution.started && (connectionFailed(error) ||
+        error instanceof ActorRequestError && error.status < 500 && !transient(error));
+    const unauthorized = error instanceof ActorRequestError && [401, 403].includes(error.status);
+    if (!execution.stopped) execution.stopped = rejected || !unauthorized && await cancelRun(endpoint, url, id);
     if (!rejected) execution.started = true; // An accepted launch may have lost its response.
-    const message = options.signal?.aborted ? "aborted" : deadline?.aborted ? `timeout:${timeout}`
+    const unconfirmed = error instanceof ActorStartupUnconfirmedError;
+    const message = options.signal?.aborted ? "aborted" : !unconfirmed && deadline?.aborted ? `timeout:${timeout}`
       : error instanceof Error ? error.message : "Actor execution failed";
-    execution.error_code ??= options.signal?.aborted ? "aborted" : deadline?.aborted ? "execution_timeout" : "actor_execution_failed";
+    execution.error_code ??= options.signal?.aborted ? "aborted" : unconfirmed ? "actor_start_unconfirmed"
+      : deadline?.aborted ? "execution_timeout" : "actor_execution_failed";
     throw new SandboxTerminalExecutionError(message, execution);
   }
 }

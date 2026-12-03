@@ -1,19 +1,24 @@
 import base64
 import json
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 import pytest
 
-from harness_adapter.pi_adapter.actor_workspace import ActorTransport
+from harness_adapter.pi_adapter.actor_workspace import (
+    ActorStartupUnconfirmed,
+    ActorTransport,
+    ActorWorkspace,
+)
 from harness_adapter.pi_adapter.business_tool_host import ToolExecutionContext
 from harness_adapter.pi_adapter.fixed_actor import (
     _FORK_SCRIPT,
     FixedActorExecutionManager,
 )
+from harness_adapter.pi_adapter.fixed_actor_resources import _prepare_cached_file
 from harness_adapter.pi_adapter.persistence import PiSessionFiles
 from harness_adapter.pi_adapter.protocol import FixedActorUnavailable
 from pyromind_common.sdk.workspace.models import CommandResult
@@ -154,6 +159,98 @@ def test_actor_command_recovers_without_replaying_or_duplicating_output(
     assert attempts == failures + 1
 
 
+@pytest.mark.parametrize(
+    ("scenario", "timeout"),
+    [
+        ("late", 1),
+        ("missing", 1),
+        ("missing", 60),
+        ("401", 1),
+        ("403", 1),
+        ("known", 1),
+    ],
+)
+def test_actor_initial_receipt_recovery_waits_only_for_unconfirmed_registration(
+    monkeypatch, scenario, timeout
+):
+    clock = [0.0]
+
+    def advance(seconds: float) -> None:
+        clock[0] += seconds
+
+    monkeypatch.setattr(
+        "harness_adapter.pi_adapter.actor_workspace.time",
+        SimpleNamespace(monotonic=lambda: clock[0], sleep=advance),
+    )
+    launches = []
+    polls = []
+
+    def handle_request(_transport, req: httpx.Request) -> httpx.Response:
+        if req.method == "POST":
+            assert req.url.path == "/exec"
+            launches.append(json.loads(req.content)["run_id"])
+            if scenario != "known":
+                raise httpx.ReadTimeout("launch response lost", request=req)
+        else:
+            polls.append(req)
+            assert req.url.path == f"/exec/{launches[0]}"
+            if scenario != "late" or len(polls) <= 2:
+                return httpx.Response(int(scenario) if scenario.isdigit() else 404)
+        return httpx.Response(
+            200,
+            json={
+                "run_id": launches[0],
+                "status": "running" if scenario == "known" else "succeeded",
+                "exit_code": 0,
+                "stdout": "",
+                "stderr": "",
+                "stdout_offset": 0,
+                "stderr_offset": 0,
+                "stdout_truncated": False,
+                "stderr_truncated": False,
+            },
+        )
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle_request)
+    actor = ActorTransport("http://router.test", "dev/a")
+    if scenario == "late":
+        assert actor.execute("echo one", "/workspace/test", timeout).exit_code == 0
+        assert len(polls) == 3
+    elif scenario == "missing":
+        with pytest.raises(ActorStartupUnconfirmed, match="do not replay") as caught:
+            actor.execute("echo one", "/workspace/test", timeout)
+        assert caught.value.run_id == launches[0]
+        assert caught.value.http_status == 404
+        assert caught.value.method == "GET"
+        assert caught.value.path == f"/exec/{launches[0]}"
+        assert clock[0] == min(30, timeout + 10)
+    else:
+        with pytest.raises(httpx.HTTPStatusError) as rejected:
+            actor.execute("echo one", "/workspace/test", timeout)
+        assert rejected.value.response.status_code == (
+            404 if scenario == "known" else int(scenario)
+        )
+        assert len(polls) == 1
+    assert len(launches) == 1
+
+
+def test_uncertain_sdk_activation_does_not_reinstall_or_repeat_the_command():
+    error = ActorStartupUnconfirmed(
+        "run-a",
+        httpx.ReadTimeout("unconfirmed receipt"),
+    )
+    workspace = Mock(spec=ActorWorkspace)
+    workspace.checked_command.side_effect = ["cached", error]
+    content = Mock(return_value=b"wheel")
+    with pytest.raises(ActorStartupUnconfirmed):
+        _prepare_cached_file(
+            workspace, PurePosixPath("/workspace/helper.whl"), content, ["activate"]
+        )
+    assert workspace.checked_command.call_count == 2
+    workspace.transport.write_file.assert_not_called()
+    content.assert_not_called()
+
+
 @pytest.mark.parametrize("status", [401, 404, 503])
 def test_actor_readiness_stops_on_rejection_or_exhausted_reconnect_budget(
     monkeypatch, status
@@ -194,7 +291,6 @@ async def test_fixed_actor_stages_once_and_preserves_its_external_lifetime(
     manager = FixedActorExecutionManager(transport)
     commands = []
     writes = {}
-    interpreter_exists = True
 
     def execute(_transport, command, cwd, timeout):
         commands.append((command, cwd))
@@ -202,7 +298,7 @@ async def test_fixed_actor_stages_once_and_preserves_its_external_lifetime(
             command=command,
             stdout="",
             stderr="",
-            exit_code=int(command.startswith("test -x ") and not interpreter_exists),
+            exit_code=0,
             timeout_occurred=False,
         )
 
@@ -242,7 +338,11 @@ async def test_fixed_actor_stages_once_and_preserves_its_external_lifetime(
         interpreter = await manager.sdk_python(context, files)
         assert await manager.sdk_python(context, files) == interpreter
         assert prepare.call_count == 1
-        interpreter_exists = False
+        cached_commands = len(commands)
+        assert await manager.sdk_python(context, files) == interpreter
+        assert len(commands) == cached_commands
+        assert prepare.call_count == 1
+        await manager.ensure(context, files, refresh=True)
         assert await manager.sdk_python(context, files) == interpreter
         assert prepare.call_count == 2
     count = len(commands)

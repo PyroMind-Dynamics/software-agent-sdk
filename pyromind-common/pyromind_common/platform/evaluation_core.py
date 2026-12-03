@@ -18,8 +18,10 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     ValidationError,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -96,6 +98,18 @@ class DatasetMapping(BaseModel):
         return self
 
 
+_EVALUATOR_FIELDS = {
+    "exact_match": {"type", "prediction_path", "reference_path", "case_sensitive"},
+    "json_valid": {"type", "prediction_path"},
+    "required_fields": {"type", "prediction_paths"},
+    "field_equals": {"type", "prediction_path", "reference_path", "case_sensitive"},
+    "non_empty": {"type", "prediction_path"},
+    "number_range": {"type", "prediction_path", "min", "max"},
+    "list_count_match": {"type", "prediction_path", "reference_path"},
+    "bbox_iou": {"type", "prediction_path", "reference_path", "iou_threshold"},
+}
+
+
 class RubricEvaluator(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     type: Literal[
@@ -118,6 +132,13 @@ class RubricEvaluator(BaseModel):
 
     @model_validator(mode="after")
     def valid_bounds(self) -> RubricEvaluator:
+        allowed = _EVALUATOR_FIELDS[self.type]
+        extra = sorted(self.model_fields_set - allowed)
+        if extra:
+            raise ValueError(
+                f"unsupported fields {extra}; {self.type} accepts: "
+                f"{', '.join(sorted(allowed))}"
+            )
         if self.type == "required_fields" and not all(self.prediction_paths):
             raise ValueError("required_fields paths must be nonempty")
         if self.type == "required_fields" and not self.prediction_paths:
@@ -125,6 +146,17 @@ class RubricEvaluator(BaseModel):
         if self.min is not None and self.max is not None and self.min > self.max:
             raise ValueError("number_range min exceeds max")
         return self
+
+    @model_serializer(mode="wrap")
+    def serialize_parameters(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        values = handler(self)
+        return {
+            name: value
+            for name, value in values.items()
+            if name in _EVALUATOR_FIELDS[self.type]
+        }
 
 
 class Rubric(BaseModel):
@@ -240,8 +272,12 @@ class EvaluationConfig(BaseModel):
                 raise ValueError(
                     "baseline_predictions requires a task_prompt and no rubrics"
                 )
-        elif self.task_prompt is not None or self.baseline_dataset_sha256 is not None:
+        elif self.task_prompt is not None:
             raise ValueError("task_prompt is only supported for baseline_predictions")
+        elif self.baseline_dataset_sha256 is not None:
+            raise ValueError(
+                "baseline_dataset_sha256 is only supported for baseline_predictions"
+            )
         names = [rubric.name.strip() for rubric in self.rubrics]
         if not all(names) or len(set(names)) != len(names):
             raise ValueError("rubric names must be nonempty and unique")
@@ -505,27 +541,17 @@ def read_evaluation_config(
         raise EvaluationConfigurationError(
             f"{path}: JSON line {exc.lineno}, column {exc.colno}: {exc.msg}"
         ) from exc
-    allowed = {
-        "exact_match": {"type", "prediction_path", "reference_path", "case_sensitive"},
-        "json_valid": {"type", "prediction_path"},
-        "required_fields": {"type", "prediction_paths"},
-        "field_equals": {"type", "prediction_path", "reference_path", "case_sensitive"},
-        "non_empty": {"type", "prediction_path"},
-        "number_range": {"type", "prediction_path", "min", "max"},
-        "list_count_match": {"type", "prediction_path", "reference_path"},
-        "bbox_iou": {"type", "prediction_path", "reference_path", "iou_threshold"},
-    }
     for index, rubric in enumerate(
         raw.get("rubrics", []) if isinstance(raw, dict) else []
     ):
         evaluator = rubric.get("evaluator", {}) if isinstance(rubric, dict) else {}
         kind = evaluator.get("type") if isinstance(evaluator, dict) else None
-        if kind in allowed and set(evaluator) - allowed[kind]:
-            extra = sorted(set(evaluator) - allowed[kind])
+        if kind in _EVALUATOR_FIELDS and set(evaluator) - _EVALUATOR_FIELDS[kind]:
+            extra = sorted(set(evaluator) - _EVALUATOR_FIELDS[kind])
             raise EvaluationConfigurationError(
                 f"{path}: rubrics.{index}.evaluator rubric={rubric.get('name')!r}: "
                 f"unsupported fields {extra}; {kind} accepts: "
-                f"{', '.join(sorted(allowed[kind]))}"
+                f"{', '.join(sorted(_EVALUATOR_FIELDS[kind]))}"
             )
     try:
         config = EvaluationConfig.model_validate(raw)

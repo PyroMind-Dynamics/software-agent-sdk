@@ -70,6 +70,7 @@ class FixedActorExecutionManager:
         self._locks: dict[str, asyncio.Lock] = {}
         self._prepared: dict[str, ActorWorkspace] = {}
         self._interpreters: dict[str, str] = {}
+        self._debug_paths: dict[str, str] = {}
 
     @classmethod
     def from_env(
@@ -207,6 +208,7 @@ class FixedActorExecutionManager:
             if key not in self._prepared or pending is not None or refresh:
                 self._prepared.pop(key, None)
                 self._interpreters.pop(key, None)
+                self._debug_paths.pop(key, None)
                 workspace = self._workspace(key)
                 await asyncio.to_thread(self._attach, workspace, files)
                 await context.record_resource("actor", self._transport.actor_target)
@@ -239,17 +241,18 @@ class FixedActorExecutionManager:
         async with self._locks[key]:
             cached = self._interpreters.get(key)
             if cached:
-                result = await asyncio.to_thread(
-                    workspace.execute_command, f"test -x {shlex.quote(cached)}"
-                )
-                if result.exit_code == 0:
-                    return cached
+                return cached
             python = await asyncio.to_thread(prepare_actor_sdk, workspace)
             self._interpreters[key] = python
             return python
 
     async def _debug_budget(
-        self, context: ToolExecutionContext, files: PiSessionFiles, *, push: bool
+        self,
+        context: ToolExecutionContext,
+        files: PiSessionFiles,
+        *,
+        push: bool,
+        initialize_only: bool = False,
     ) -> str:
         workspace = await self.workspace(context, files)
 
@@ -258,14 +261,26 @@ class FixedActorExecutionManager:
                 workspace.checked_command, script, timeout=60
             )
 
-        return await sync_debug_budget(
-            context, files, workspace.working_dir, run, push=push
-        )
+        key = context.conversation_id
+        async with self._locks[key]:
+            if initialize_only and key in self._debug_paths:
+                return self._debug_paths[key]
+            path = await sync_debug_budget(
+                context, files, workspace.working_dir, run, push=push
+            )
+            self._debug_paths[key] = path
+            return path
 
     async def debug_state_path(
-        self, context: ToolExecutionContext, files: PiSessionFiles
+        self,
+        context: ToolExecutionContext,
+        files: PiSessionFiles,
+        *,
+        initialize_only: bool = False,
     ) -> str:
-        return await self._debug_budget(context, files, push=False)
+        return await self._debug_budget(
+            context, files, push=False, initialize_only=initialize_only
+        )
 
     async def push_debug_budget(
         self, context: ToolExecutionContext, files: PiSessionFiles
@@ -281,6 +296,7 @@ class FixedActorExecutionManager:
         async with self._locks.setdefault(key, asyncio.Lock()):
             self._prepared.pop(key, None)
             self._interpreters.pop(key, None)
+            self._debug_paths.pop(key, None)
 
     async def delete(
         self, context: ToolExecutionContext, files: PiSessionFiles

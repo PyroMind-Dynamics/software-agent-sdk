@@ -40,7 +40,10 @@ GT 可为标量、对象或含 JSON 对象的文本；其解析方式及 rubric 
 相对图片路径基于 JSONL 父目录，只有确需另设根目录才传 media_base_dir。
 不支持动态 request builder、HTTP 媒体或运行时加载自定义评分模块。
 
-准备阶段只生成预测时，用 mode=baseline_predictions、task_prompt 和 baseline_dataset_sha256，省略 rubrics。生成端只需要真实输入。按 GT 自动评分时用 mode=agent_rubric 和非空 rubrics；使用已批准的 frozen_reward 时省略 rubrics。pass_threshold 和 rubric_pass_threshold
+准备阶段只生成预测时，用 mode=baseline_predictions、task_prompt 和 baseline_dataset_sha256，省略 rubrics。生成端只需要真实输入。
+按 GT 自动评分时用 mode=agent_rubric 和非空 rubrics，不传 task_prompt 或 baseline_dataset_sha256；使用已批准的 frozen_reward 时省略 rubrics。
+评分规则可先用 EvaluationConfig.model_validate 校验，再用 model_dump_json 保存，无需手工移除评分器字段。
+pass_threshold 和 rubric_pass_threshold
 默认 0.7。可选 generation 对象包含 workers=4、max_tokens=1024、temperature=0、
 timeout_seconds=240、max_retries=3、limit=0；limit=0 表示全量。
 配置中不得包含 API Key、Cookie 或运行时环境变量。
