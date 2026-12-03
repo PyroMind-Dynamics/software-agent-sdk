@@ -93,7 +93,14 @@ proof = verify_pipeline_locally(
 print(proof)
 ```
 
-获准平台执行后，读取校验工具返回的实际图路径；已有明确任务关联时原样使用该值：
+获准平台执行后，按[任务关联与等待约定](../workflow-execution/references/submission-context.md)
+选择上下文。Project 任务使用匹配 project/task/attempt 的 `out_ids["data_preparation"]`；
+未就绪或缺少关联值时不提交，也不退回通用上下文。
+提交前完成计划、脚本和配置修改；提交调用输出任务 ID 和状态后结束当前轮次，
+回调恢复后再更新账本。
+
+读取校验工具返回的实际图路径。以下示例仅用于非 Project 数据准备；Project 任务使用
+上述约定中的选取示例替换 `out_id` 赋值，已有明确任务关联时原样使用该值：
 
 ```python
 import json

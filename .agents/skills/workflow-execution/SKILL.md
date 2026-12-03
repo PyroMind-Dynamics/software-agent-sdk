@@ -14,7 +14,9 @@ actual `/workspace/.../workflow.py` Storage path.
 2. In the current terminal, call
    `pyromind_common.platform.workflows.submit_workflow(client, workflow, out_id=...)`
    with `PyroMindAPIClient(max_retries=0)` and the current task's supplied out_id.
-   Save the returned task ID, report submission, and end the turn pending callback.
+   Complete plan/configuration edits before submission. Print the returned task ID
+   and status in that submission call, report them, and end the turn without
+   another tool call. Update the ledger after the terminal callback.
    Reconcile an uncertain create result before another submission.
 
 For flat Vision training, verify images in the final bound train/validation
@@ -22,8 +24,13 @@ manifests using the training mount before submission.
 
 ## Submit the validated workflow
 
-Use the returned `validated_workflow_path`. This example selects the ordinary
-`workflow_run` context; for a Project task, use its supplied task/attempt out_id.
+Before submission, follow [submission context and waiting](references/submission-context.md).
+For a Project task, match the approved project/task/attempt and use its
+`out_ids["workflow_run"]`; blocked, waiting or missing contexts must not fall back
+to an ordinary context. Use the Project selection example in that reference.
+
+Use the returned `validated_workflow_path`. The example below is only for an
+ordinary, non-Project workflow.
 
 ```python
 import json
