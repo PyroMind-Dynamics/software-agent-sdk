@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import logging
@@ -14,9 +15,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 
+import httpx
 from filelock import FileLock
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
+from harness_adapter.pi_adapter.actor_workspace import ActorStartupUnconfirmed
 from harness_adapter.pi_adapter.business_tools import (
     ProjectRewardReader,
     execute_validation_tool,
@@ -168,6 +171,67 @@ _READ_ONLY_TOOLS = frozenset(
 logger = logging.getLogger(__name__)
 
 
+def _publication_failure(
+    error: Exception,
+    *,
+    artifact_path: str | None = None,
+    digest: str | None = None,
+    message: str = "Validation passed, but its graph could not be published; "
+    "SDK submission must stop.",
+) -> dict[str, Any]:
+    diagnostic: dict[str, str | int | None] = {
+        "stage": "publish_validated_graph",
+        "exception": type(error).__name__,
+    }
+    retryable = False
+    if isinstance(error, ActorStartupUnconfirmed):
+        diagnostic.update(
+            run_id=error.run_id,
+            http_status=error.http_status,
+            method=error.method,
+            path=error.path,
+        )
+        retryable = error.http_status not in {401, 403}
+    elif isinstance(error, (httpx.HTTPStatusError, httpx.RequestError)):
+        if isinstance(error, httpx.HTTPStatusError):
+            status = error.response.status_code
+            diagnostic["http_status"] = status
+            retryable = status in {408, 429} or status >= 500
+        else:
+            retryable = True
+        try:
+            request = error.request
+        except RuntimeError:
+            request = None
+        if request is not None:
+            diagnostic.update(method=request.method, path=request.url.path)
+            if match := re.fullmatch(r"/exec/([A-Za-z0-9_.-]+)", request.url.path):
+                diagnostic["run_id"] = match[1]
+    elif isinstance(error, OSError):
+        retryable = error.errno in {
+            errno.EAGAIN,
+            errno.EINTR,
+            errno.EIO,
+            errno.ETIMEDOUT,
+            errno.ECONNRESET,
+            errno.ECONNREFUSED,
+            errno.ENETUNREACH,
+            errno.EHOSTUNREACH,
+        }
+    result: dict[str, Any] = {
+        "artifact_unavailable": message,
+        "failure_stage": "publish_validated_graph",
+        "error_code": "validated_graph_publish_failed",
+        "retryable": retryable,
+        "publish_diagnostic": diagnostic,
+    }
+    if artifact_path is not None:
+        result["artifact_path"] = artifact_path
+    if digest is not None:
+        result["sha256"] = digest
+    return result
+
+
 def _debug_attempts(state: object) -> int:
     if not isinstance(state, dict):
         raise ValueError("Debug state must be a JSON object")
@@ -292,7 +356,14 @@ def _cap_details_size(details: dict[str, Any]) -> dict[str, Any]:
             capped[key] = value
     if _encoded_len(capped) <= _MAX_DETAILS_BYTES:
         return capped
-    return {"truncated": True, "keys": sorted(details)}
+    capped.update(truncated=True, keys=sorted(details))
+    while _encoded_len(capped) > _MAX_DETAILS_BYTES:
+        largest = max(
+            (key for key in capped if key != "truncated"),
+            key=lambda key: _encoded_len({key: capped[key]}),
+        )
+        del capped[largest]
+    return capped
 
 
 @dataclass(frozen=True, slots=True)
@@ -1053,6 +1124,9 @@ class PyromindBusinessToolHost:
                     raw["details"], context
                 )
                 raw["details"].update(artifact)
+                if "artifact_unavailable" in artifact:
+                    raw["is_error"] = True
+                    raw["details"]["success"] = False
                 raw["content"].append(
                     {"type": "text", "text": "\n" + json.dumps(artifact)}
                 )
@@ -1308,28 +1382,29 @@ class PyromindBusinessToolHost:
     @staticmethod
     async def _publish_validated_workflow(
         details: dict[str, Any], context: ToolExecutionContext
-    ) -> dict[str, str]:
+    ) -> dict[str, Any]:
         response = details.get("raw_response")
         data = response.get("data") if isinstance(response, dict) else None
         workflow = data.get("workflow") if isinstance(data, dict) else None
         if not isinstance(workflow, dict) or not isinstance(
             workflow.get("nodes"), list
         ):
-            return {
-                "artifact_unavailable": "No validated graph is available; "
-                "SDK submission must stop."
-            }
-        document = json.dumps(
-            workflow, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        )
+            return _publication_failure(
+                ValueError(),
+                message="No validated graph is available; SDK submission must stop.",
+            )
         try:
             _validate_persisted_execution(workflow, context, metadata={})
-        except (KeyError, TypeError, ValueError):
+            document = json.dumps(
+                workflow, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            )
+        except (KeyError, TypeError, ValueError) as error:
             details.pop("raw_response", None)
-            return {
-                "artifact_unavailable": "The graph cannot be safely persisted; "
-                "SDK submission must stop and retain the legacy preparation path."
-            }
+            return _publication_failure(
+                error,
+                message="The graph cannot be safely persisted; "
+                "SDK submission must stop.",
+            )
         digest = hashlib.sha256(document.encode()).hexdigest()
         relative = Path("public_data/workflow-validation") / f"{digest}.json"
         workspace = context.workspace or LocalWorkspace(
@@ -1349,17 +1424,31 @@ class PyromindBusinessToolHost:
             ) as directory:
                 source = Path(directory) / relative.name
                 source.write_text(document, encoding="utf-8")
-                result = workspace.file_upload(source, destination.as_posix())
-            if not result.success:
-                raise OSError("Cannot publish the validated workflow")
+                if isinstance(workspace, RemoteSandboxWorkspace):
+                    workspace.checked_file_upload(source, destination.as_posix())
+                else:
+                    result = workspace.file_upload(source, destination.as_posix())
+                    if not result.success:
+                        raise OSError("Cannot publish the validated workflow")
 
         try:
             await asyncio.to_thread(publish)
-        except (OSError, RuntimeError, ValueError):
-            return {
-                "artifact_unavailable": "Validation passed, but its graph could not "
-                "be published; SDK submission must stop."
-            }
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            httpx.HTTPError,
+            ActorStartupUnconfirmed,
+        ) as error:
+            failure = _publication_failure(
+                error, artifact_path=relative.as_posix(), digest=digest
+            )
+            logger.warning(
+                "platform_sdk.publish_failed conversation_id=%s diagnostic=%s",
+                context.conversation_id,
+                json.dumps(failure["publish_diagnostic"]),
+            )
+            return failure
         return {
             "validated_workflow_path": relative.as_posix(),
             "sha256": digest,

@@ -164,8 +164,10 @@ class FixedActorExecutionManager:
                 }.get(result.exit_code, f"copy failed (exit code {result.exit_code})")
                 raise RuntimeError(f"PI_SANDBOX_FORK_FAILED: {reason}")
         canvas = PurePosixPath(workspace.working_dir) / "public_data/workflow_canvas"
+        validated = canvas.parent / "workflow-validation"
         workspace.checked_command(
-            f"mkdir -p -- {shlex.quote(str(canvas))}", cwd=workspace.storage_path
+            shlex.join(["mkdir", "-p", "--", str(canvas), str(validated)]),
+            cwd=workspace.storage_path,
         )
         workflow = pending.get("workflow_dsl")
         workflow_path = str(canvas / "workflow.py")

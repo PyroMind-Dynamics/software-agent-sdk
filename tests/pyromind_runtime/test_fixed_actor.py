@@ -325,6 +325,10 @@ async def test_fixed_actor_stages_once_and_preserves_its_external_lifetime(
     assert await manager.ensure(context, files) == endpoint
     assert len(commands) == count
     assert any("conv-source" in script and "cp -a" in script for script, _ in commands)
+    assert any(
+        "workflow_canvas" in script and "workflow-validation" in script
+        for script, _ in commands
+    )
     path = "/workspace/.pyromind-agent/conv-a"
     assert writes[f"{path}/public_data/workflow_canvas/workflow.py"] == b"echo test"
     assert endpoint["workspace_path"] == path

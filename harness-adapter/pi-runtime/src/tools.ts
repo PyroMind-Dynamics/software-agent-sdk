@@ -432,7 +432,13 @@ function bindPathTool(
         ...params,
         path: await resolvePath(params.path, operation, signal),
       };
-      return tool.execute(callId, safe, signal, onUpdate);
+      const result = await tool.execute(callId, safe, signal, onUpdate);
+      if (operation !== "write" || result.isError ||
+          isRecord(result.details) && result.details.resultCategory === "failure") return result;
+      return {
+        ...result,
+        details: { ...(isRecord(result.details) ? result.details : {}), workspace_changed: true },
+      };
     },
   };
 }

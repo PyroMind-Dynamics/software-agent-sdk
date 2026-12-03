@@ -99,6 +99,38 @@ test("business tool content makes unsupported image URLs visible", () => {
   ]);
 });
 
+test("workspace write and edit results report mutations while reads do not", async (context) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-file-mutation-")));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  let persisted = Buffer.alloc(0);
+  context.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
+    assert.equal(new URL(String(input)).pathname, "/files");
+    if (init.method === "PUT") {
+      persisted = Buffer.from(init.body as Uint8Array);
+      return new Response(null, { status: 204 });
+    }
+    return new Response(persisted);
+  });
+  const tools = await createTools({} as JsonlRpcPeer, root, "sandbox", [], undefined, undefined, [], {
+    sandbox: async () => ({
+      baseUrl: "http://actor.test", actorTarget: "dev/test", sandboxId: "dev/test",
+      workspacePath: "/workspace/.pyromind-agent/current", storagePath: "/workspace",
+    }),
+  });
+  const write = tools.find(tool => tool.name === "write")!;
+  const edit = tools.find(tool => tool.name === "edit")!;
+  const read = tools.find(tool => tool.name === "read")!;
+  const path = "public_data/workflow.py";
+  const written = await write.execute("write", { path, content: "before" });
+  assert.equal(written.details.workspace_changed, true);
+  const edited = await edit.execute("edit", { path, edits: [{ oldText: "before", newText: "after" }] });
+  assert.equal(edited.details.workspace_changed, true);
+  assert.equal(typeof edited.details.diff, "string");
+  const observed = await read.execute("read", { path });
+  assert.equal(observed.details?.workspace_changed, undefined);
+  assert.equal(persisted.toString(), "after");
+});
+
 test("sandbox read resolves the remote endpoint for Storage paths", async (context) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-tools-sandbox-read-")));
   context.after(() => rm(root, { recursive: true, force: true }));

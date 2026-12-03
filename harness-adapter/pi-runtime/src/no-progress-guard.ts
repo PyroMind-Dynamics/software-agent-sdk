@@ -140,12 +140,26 @@ export function createNoProgressGuardExtension(
         ? outcomes.get(key)!.repeats
         : 0;
       const unguarded = UNGUARDED_TOOLS.has(event.toolName);
+      const details = isRecord(event.details) ? event.details : undefined;
+      const failed = event.isError || details?.resultCategory === "failure";
+      const retryable = failed && details?.retryable === true;
+      const workspaceChanged = !failed && details?.workspace_changed === true;
+      const invalid = details?.invalid_arguments === true || isArgumentError(failed, event.content);
+      const addNotice = !blockedCalls.has(event.toolCallId) && !unguarded &&
+        !retryable && !workspaceChanged && !invalid && priorRepeats + 1 === REPEATED_RESULT_NOTICE_AT;
       const invoke = () => {
-        if (blockedCalls.delete(event.toolCallId)) return undefined;
-        if (
-          (isRecord(event.details) && event.details.invalid_arguments === true) ||
-          isArgumentError(event.isError, event.content)
-        ) {
+        const blocked = blockedCalls.delete(event.toolCallId);
+        if (retryable) {
+          outcomes.delete(key);
+          invalidCalls.delete(key);
+          return undefined;
+        }
+        if (blocked) return undefined;
+        if (workspaceChanged) {
+          outcomes.clear();
+          return undefined;
+        }
+        if (invalid) {
           invalidCalls.add(key);
           return undefined;
         }
@@ -169,6 +183,8 @@ export function createNoProgressGuardExtension(
               tool_name: event.toolName,
               tool_call_id: event.toolCallId,
               unguarded,
+              retryable_failure: retryable,
+              workspace_changed: workspaceChanged,
               blocked_before: blockedCalls.has(event.toolCallId),
               prior_repeats: priorRepeats,
               content_digest: digest,
@@ -176,7 +192,7 @@ export function createNoProgressGuardExtension(
                 (total, block) => total + (block.type === "text" ? block.text.length : block.data.length),
                 0,
               ),
-              ...(priorRepeats + 1 === REPEATED_RESULT_NOTICE_AT
+              ...(addNotice
                 ? { added_text: REPEATED_RESULT_NOTICE }
                 : {}),
             },

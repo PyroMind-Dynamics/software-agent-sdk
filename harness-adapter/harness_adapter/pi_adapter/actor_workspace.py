@@ -243,10 +243,63 @@ class ActorWorkspace(RemoteSandboxWorkspace):
         parent = PurePosixPath(destination).parent
         if not parent.is_relative_to(self.storage_path) or ".." in parent.parts:
             raise ValueError("Actor destination must be inside /workspace")
-        self.checked_command(f"mkdir -p -- {shlex.quote(str(parent))}")
         if source.stat().st_size > 64 << 20:
             raise ValueError("Actor file exceeds 64 MiB")
-        self.transport.write_file(destination, source.read_bytes())
+        content = source.read_bytes()
+        try:
+            self._write_file_verified(destination, content)
+            return
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code != 404:
+                raise
+            try:
+                missing_parent = error.response.json() == {
+                    "error": "file or parent directory not found"
+                }
+            except ValueError:
+                missing_parent = False
+            if not missing_parent:
+                raise
+        pending: ActorStartupUnconfirmed | None = None
+        try:
+            self.checked_command(f"mkdir -p -- {shlex.quote(str(parent))}")
+        except ActorStartupUnconfirmed as error:
+            pending = error
+        try:
+            self._write_file_verified(destination, content)
+        except httpx.HTTPError as error:
+            if pending is not None and not (
+                isinstance(error, httpx.HTTPStatusError)
+                and error.response.status_code in {401, 403}
+            ):
+                raise pending from None
+            raise
+
+    def _write_file_verified(self, destination: str, content: bytes) -> None:
+        for attempt in range(2):
+            try:
+                self.transport.write_file(destination, content)
+                return
+            except httpx.HTTPError as error:
+                if not _transient(error):
+                    raise
+                if self._uploaded_file_matches(destination, content):
+                    return
+                if attempt:
+                    raise
+
+    def _uploaded_file_matches(self, destination: str, content: bytes) -> bool:
+        try:
+            return (
+                self.transport.read_file(destination, timeout=5, max_bytes=len(content))
+                == content
+            )
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code == 404 or _transient(error):
+                return False
+            raise
+        except (httpx.TransportError, ValueError):
+            return False
 
     def _read_file(self, source: str) -> bytes:
         return self.transport.read_file(source)

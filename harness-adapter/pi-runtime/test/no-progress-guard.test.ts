@@ -241,3 +241,100 @@ test("a bad Storage path blocks an exact retry even when the other links succeed
   assert.match(guard.call(callEvent("c2", input, tool))?.reason ?? "", /invalid fields/);
   assert.equal(guard.call(callEvent("c3", { paths: ["/workspace/datasets/report.json"] }, tool)), undefined);
 });
+
+for (const history of ["repeated", "invalid"]) {
+  test(`retryable publication failures clear prior ${history} state without warnings`, () => {
+    const guard = guardHandlers();
+    const tool = "validate_workflow_dsl";
+    const input = { dsl_path: "public_data/workflow.py" };
+    assert.equal(guard.call(callEvent("inflight", input, tool)), undefined);
+    if (history === "invalid") {
+      guard.result({
+        ...resultEvent("old", "invalid", input, tool, true),
+        details: { invalid_arguments: true },
+      });
+    } else {
+      for (let index = 0; index < 3; index++) {
+        guard.result(resultEvent(`old-${index}`, "unchanged", input, tool));
+      }
+    }
+    assert.equal(guard.call(callEvent("blocked", input, tool))?.block, true);
+    for (let index = 0; index < 6; index++) {
+      const id = index === 0 ? "inflight" : `retry-${index}`;
+      if (index) assert.equal(guard.call(callEvent(id, input, tool)), undefined);
+      assert.equal(guard.result({
+        ...resultEvent(id, "Validation failed for tool: artifact publication unavailable", input, tool, true),
+        details: { valid: true, failure_stage: "publish_validated_graph", retryable: true },
+      }), undefined);
+    }
+    for (let index = 0; index < 3; index++) {
+      const id = `stable-${index}`;
+      assert.equal(guard.call(callEvent(id, input, tool)), undefined);
+      const result = guard.result(resultEvent(id, "stable", input, tool));
+      assert.equal(Boolean(result), index === 1);
+    }
+    assert.equal(guard.call(callEvent("stable-blocked", input, tool))?.block, true);
+  });
+}
+
+for (const retryable of [false, "true"]) {
+  test(`a ${JSON.stringify(retryable)} retry flag does not exempt deterministic failures`, () => {
+    const guard = guardHandlers();
+    for (let index = 0; index < 3; index++) {
+      const id = `c${index}`;
+      assert.equal(guard.call(callEvent(id)), undefined);
+      guard.result({ ...resultEvent(id, "same failure", FIND, "terminal", true), details: { retryable } });
+    }
+    assert.equal(guard.call(callEvent("blocked"))?.block, true);
+  });
+}
+
+test("a success cannot bypass repetition by carrying a retryable flag", () => {
+  const guard = guardHandlers();
+  for (let index = 0; index < 3; index++) {
+    guard.result({ ...resultEvent(`c${index}`, "same"), details: { retryable: true } });
+  }
+  assert.equal(guard.call(callEvent("blocked"))?.block, true);
+});
+
+test("structured business failures stay retryable and recorder does not invent warnings", () => {
+  const guard = recordingGuardHandlers();
+  guard.result(resultEvent("old", "unavailable"));
+  for (let index = 0; index < 4; index++) {
+    const id = `c${index}`;
+    assert.equal(guard.call(callEvent(id)), undefined);
+    assert.equal(guard.result({
+      ...resultEvent(id, "unavailable"),
+      details: { resultCategory: "failure", retryable: true },
+    }), undefined);
+  }
+  assert(guard.records.filter(record => record.event === "tool_result")
+    .every(record => record.input.added_text === undefined));
+});
+
+for (const toolName of ["write", "edit"]) {
+  for (const failed of [false, true]) {
+    test(`${failed ? "failed" : "successful"} ${toolName} invalidates only the appropriate guard state`, () => {
+      const guard = guardHandlers();
+      const input = { dsl_path: "public_data/workflow.py" };
+      for (let index = 0; index < 3; index++) {
+        guard.result(resultEvent(`v${index}`, "Workflow DSL is invalid.", input, "validate_workflow_dsl", true));
+      }
+      guard.result({
+        ...resultEvent("invalid", "missing field", {}, "other_tool", true),
+        details: { invalid_arguments: true },
+      });
+      assert.equal(guard.call(callEvent("before", input, "validate_workflow_dsl"))?.block, true);
+      guard.result({
+        ...resultEvent("mutation", "file operation", { path: input.dsl_path }, toolName, failed),
+        details: { workspace_changed: true },
+      });
+      const next = guard.call(callEvent("after", input, "validate_workflow_dsl"));
+      assert.equal(next?.block, failed ? true : undefined);
+      assert.equal(guard.call(callEvent("still-invalid", {}, "other_tool"))?.block, true);
+      if (!failed) {
+        assert.equal(guard.result(resultEvent("after", "Workflow DSL is invalid.", input, "validate_workflow_dsl", true)), undefined);
+      }
+    });
+  }
+}

@@ -31,6 +31,9 @@ The SDK client and platform helpers use these imports:
 ```python
 from pyromind_sdk import PyroMindAPIClient
 from pyromind_common.platform.workflows import submit_workflow
+from pyromind_common.platform.evaluation_core import (
+    EvaluationOptions, EvaluationConfig, DatasetMapping, GenerationOptions,
+)
 ```
 For Studio submissions, use PyroMindAPIClient(max_retries=0) and an unchanged out_id
 supplied for the current task. Do not automatically repeat create after an

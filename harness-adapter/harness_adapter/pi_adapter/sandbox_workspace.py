@@ -60,6 +60,13 @@ class RemoteSandboxWorkspace(BaseWorkspace):
     @abstractmethod
     def _read_file(self, source: str) -> bytes: ...
 
+    def checked_file_upload(
+        self, source_path: str | Path, destination_path: str | Path
+    ) -> None:
+        self._upload_file(
+            Path(source_path), _workspace_path(self.working_dir, destination_path)
+        )
+
     def file_upload(
         self,
         source_path: str | Path,
@@ -68,7 +75,7 @@ class RemoteSandboxWorkspace(BaseWorkspace):
         source = Path(source_path)
         destination = _workspace_path(self.working_dir, destination_path)
         try:
-            self._upload_file(source, destination)
+            self.checked_file_upload(source, destination)
             return FileOperationResult(
                 success=True,
                 source_path=str(source),

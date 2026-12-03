@@ -155,7 +155,7 @@ async def test_validation_refuses_credential_graphs_without_redacting_and_saving
     assert "derived-sdk-secret" not in json.dumps(result)
 
 
-async def test_artifact_failure_keeps_valid_result_and_legacy_summary(
+async def test_artifact_failure_is_an_sdk_error_without_discarding_validation(
     tmp_path: Path, monkeypatch
 ):
     host = PiAdapter(tmp_path, terminal_backend="os-sandbox")._business_tools
@@ -176,7 +176,9 @@ async def test_artifact_failure_keeps_valid_result_and_legacy_summary(
     )
     publish = AsyncMock(
         return_value={
-            "artifact_unavailable": "Publishing failed; SDK submission must stop."
+            "artifact_unavailable": "Publishing failed; SDK submission must stop.",
+            "failure_stage": "publish_validated_graph",
+            "retryable": True,
         }
     )
     monkeypatch.setattr(host, "_publish_validated_workflow", publish)
@@ -192,9 +194,12 @@ async def test_artifact_failure_keeps_valid_result_and_legacy_summary(
                 sdk_submissions_enabled=sdk_enabled,
             ),
         )
-        assert result["is_error"] is False
+        assert result["is_error"] is sdk_enabled
         assert result["details"]["valid"] is True
         if sdk_enabled:
+            assert result["details"]["success"] is False
+            assert result["details"]["failure_stage"] == "publish_validated_graph"
+            assert result["details"]["retryable"] is True
             assert "artifact_unavailable" in result["details"]
             assert "SDK submission must stop" in json.dumps(result["content"])
         else:
