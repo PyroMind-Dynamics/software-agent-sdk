@@ -2503,7 +2503,8 @@ def _source_graph_digest(graph: ProjectGraph) -> str:
             "project_id": graph.project_id,
             "template": graph.template,
             "nodes": [
-                node.model_dump(mode="json") for node in _publication_nodes(graph)
+                node.model_dump(mode="json", exclude={"status", "title"})
+                for node in _publication_nodes(graph)
             ],
             "edges": [
                 edge.model_dump(mode="json")

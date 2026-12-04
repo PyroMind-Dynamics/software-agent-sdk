@@ -214,7 +214,7 @@ debug-workflow。不要为搬运或组装 Pipeline 的 Storage 输入另起独�
    无需先执行训练。Message 读取器消费消息列，Vision 读取器消费配置的顶层图片、提示和答案列。
    用计划确认的原始目录或文件作为 `input_path`。原始输入与处理所需格式不同时，
    必须用 `prepare_script_path` 接入转换脚本（原始输入、输出 Manifest 两个位置参数）。
-   必须用 `sft_export_script_path` 接入导出（processed.jsonl、输出目录、可选固定训练中验证集）。
+   必须用 `sft_export_script_path` 接入导出（processed.jsonl、输出目录）。
    按已确认的业务口径传 `batch_label_source`。原始采集由 Dataset 标注选 `dataset`，
    封批数据已经包含可训练标签选 `collection`。口径待定时先确认。
    沙箱小样使用 `pyromind_common.platform.preparation.run_pipeline_locally`，传同一组
@@ -225,9 +225,13 @@ debug-workflow。不要为搬运或组装 Pipeline 的 Storage 输入另起独�
    核对 Train 使用的训练与验证 JSONL。
    小样的字段、图片和样本划分由该入口核对。`probe_sft_train_reader.py` 是编译服务的专用检查，
    研发沙箱不单独执行它，也不为此探测或安装 `datasets`。
-   提交时使用通过这次小样的同一脚本。指定 `fixed_validation_path` 时原样保留该固定集。
+   提交时使用通过这次小样的同一脚本。Train 已绑定固定训练验证集时，原样保留 Train 的文件绑定，
+   Dataset 本批全部用于训练，无需读取、复制或重新导出固定验证集。
+   此时 `train_uses_validation=False`、`fixed_validation_path=None`；
+   `train_uses_validation=True` 仅用于 Train 需要 Dataset 从本批拆出验证样本的情况。
    收到终态回调后，核对原始输入、实际输出和划分，按当前 Project 任务及尝试登记配方和实际用到的脚本。
-   将 Train 直接绑定到该配方交付的训练和验证文件，沿用计划确定的读取字段。
+   将 Train 的动态训练输入绑定到该配方交付的训练文件，沿用计划确定的读取字段。
+   只有验证集来自本批时，才将 Train 的验证输入绑定到 Dataset 导出的验证文件。
    已有分步研发任务沿用已登记证据完成。若后续 Train 修复改变了输入文件、读取字段或划分，
    登记最终导出脚本和成功 Train 的输入契约。通用 DataFlow 任务可按所选范式准备工作流。
    「从研发成果生成执行方案」复用成功研发配方，用 `pyromind_common.platform.preparation.verify_pipeline_locally` 在会话沙箱验证两份独立小样。

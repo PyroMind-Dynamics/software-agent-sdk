@@ -33,6 +33,7 @@ from pyromind_agent_server.echomind_projects import (
 )
 from pyromind_agent_server.echomind_publication import (
     RuntimeContractUpgradeDraft,
+    _source_graph_digest,
     build_runtime_contract_draft,
     compile_working_graph,
 )
@@ -328,7 +329,7 @@ def consolidation_context(
     data = {
         "project_id": project.project.project_id,
         "evidence": evidence.model_dump(mode="json"),
-        "source_graph_sha256": canonical_sha256(project.graph.model_dump(mode="json")),
+        "source_graph_sha256": _source_graph_digest(project.graph),
         "source_batch": _approved_path(by_type["dataset"], source_path=dataset_source),
         "base_model": _approved_path(by_type["train"], names={"base_model"}),
         "validation_dataset": _approved_path(

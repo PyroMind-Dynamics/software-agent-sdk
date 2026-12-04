@@ -35,6 +35,7 @@ from pyromind_agent_server.echomind_consolidation_replay import (
 from pyromind_agent_server.echomind_dataset_consolidation import extract_dataset_recipe
 from pyromind_agent_server.echomind_failure_evidence import redact_graph_failure_text
 from pyromind_agent_server.echomind_projects import ProjectInfo, ProjectStore
+from pyromind_agent_server.echomind_publication import PublicationValidationError
 from pyromind_agent_server.echomind_storage import (
     ProjectLease,
     canonical_sha256,
@@ -432,11 +433,44 @@ def build_script_compilation(
     try:
         compile_consolidation(project, context, proposal)
     except ValueError as exc:
+        stage_names: dict[str, ConsolidationStageName] = {
+            "dataset": "dataset",
+            "train": "train",
+            "evaluator": "eval",
+        }
+        node_stages: dict[str, ConsolidationStageName] = {
+            node.id: stage_names[node.type] for node in project.graph.nodes
+        }
+        issues = exc.issues if isinstance(exc, PublicationValidationError) else ()
+        failures = tuple(
+            ConsolidationBlocker(
+                stage=stage,
+                code=issue.code,
+                message=_error_text(
+                    issue.message, request_context, "阶段组合校验失败。"
+                ),
+            )
+            for issue in issues
+            if (stage := node_stages.get(issue.node_id or "")) is not None
+        )
+        global_failure = not issues or len(failures) != len(issues)
+        blocked_stages = (
+            {row.stage for row in stages}
+            if global_failure
+            else {failure.stage for failure in failures}
+        )
         return ConsolidationCompilation(
             evidence_sha256=context.evidence_sha256,
-            stages=stages,
-            blockers=(),
-            issue=_configuration_error(exc, request_context),
+            stages=tuple(
+                row.model_copy(update={"status": "blocked"})
+                if row.stage in blocked_stages
+                else row
+                for row in stages
+            ),
+            blockers=failures,
+            issue=_configuration_error(exc, request_context)
+            if global_failure
+            else None,
             assets=assets,
         )
     return ConsolidationCompilation(

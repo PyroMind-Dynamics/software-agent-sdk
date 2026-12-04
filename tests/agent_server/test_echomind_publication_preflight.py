@@ -107,6 +107,26 @@ def test_train_only_dataset_allows_independent_fixed_training_validation(
         assert compiled_train.inputs == train.inputs
 
 
+def test_source_graph_digest_ignores_titles_without_changing_snapshot_identity(
+    tmp_path,
+):
+    _, project = _publishable_project(tmp_path)
+    original = compile_working_graph(project)
+    first, *remaining = project.graph.nodes
+    renamed = project.model_copy(
+        update={
+            "graph": project.graph.model_copy(
+                update={
+                    "nodes": [first.model_copy(update={"title": "Renamed"}), *remaining]
+                }
+            )
+        }
+    )
+    compiled = compile_working_graph(renamed)
+    assert compiled.source_graph_digest == original.source_graph_digest
+    assert compiled.content_sha256 != original.content_sha256
+
+
 def test_production_preflight_rejects_debug_executors(tmp_path):
     store, project = _publishable_project(tmp_path)
     before = _file_snapshot(store.root)

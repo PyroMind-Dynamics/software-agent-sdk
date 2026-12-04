@@ -799,7 +799,10 @@ async def test_successful_debug_adoption_publishes_exact_snapshot_on_original_pr
             service.publish(
                 project=target, published_by="42", publication_mode="production"
             )
-        changed = target.graph.nodes[0].model_copy(update={"title": "Changed stage"})
+        dataset = target.graph.nodes[0]
+        changed = dataset.model_copy(
+            update={"config": {**dataset.config, "batch_label_source": "collection"}}
+        )
         changed_target = store.save(
             store_project_graph(target, nodes=[changed, *target.graph.nodes[1:]])
         )

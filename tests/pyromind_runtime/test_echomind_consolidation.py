@@ -1,12 +1,15 @@
 import hashlib
 import json
 from pathlib import Path
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException, Request
 
 from pyromind_agent_server import echomind_consolidation, echomind_script_consolidation
+from pyromind_agent_server.api import echomind_projects as project_api
 from pyromind_agent_server.echomind_acquisition_runtime import platform_run_inputs
 from pyromind_agent_server.echomind_consolidation import (
     ConsolidationBlocker,
@@ -14,6 +17,7 @@ from pyromind_agent_server.echomind_consolidation import (
     ConsolidationDatasetReplay,
     ConsolidationProposal,
     ConsolidationRecipe,
+    ConsolidationStageStatus,
     apply_consolidation,
     compile_consolidation,
     consolidation_context,
@@ -31,6 +35,8 @@ from pyromind_agent_server.echomind_projects import (
 )
 from pyromind_agent_server.echomind_publication import (
     ProjectPublicationService,
+    PublicationIssue,
+    PublicationValidationError,
     build_runtime_contract_draft,
 )
 from pyromind_agent_server.echomind_runtime_slots import RuntimeSlot
@@ -46,6 +52,7 @@ from pyromind_runtime.application.consolidation_evidence import (
     ConsolidationEvidence,
     ConsolidationStageEvidence,
 )
+from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.experiment_plans import ExperimentContext
 from pyromind_runtime.domain.preparation import (
@@ -53,6 +60,7 @@ from pyromind_runtime.domain.preparation import (
     PreparationBaseline,
     ProjectView,
 )
+from pyromind_runtime.domain.snapshot import ConversationSnapshot
 from pyromind_runtime.domain.workflow_execution import (
     DatasetRecipeReceipt,
     WorkflowExecutionRequest,
@@ -250,6 +258,104 @@ def test_dataset_source_requires_an_approved_external_binding(
         )
     with pytest.raises(ValueError, match="not bound to an approved input resource"):
         consolidation_context(project, tmp_path)
+
+
+@pytest.mark.parametrize("change", ["status", "title", "config"])
+def test_consolidation_evidence_ignores_only_presentation_changes(
+    project, context, tmp_path, change
+):
+    node = project.graph.nodes[0]
+    updates = {
+        "status": "succeeded",
+        "title": "Updated title",
+        "config": {**node.config, "batch_label_source": "dataset"},
+    }
+    project = project.model_copy(
+        update={
+            "graph": project.graph.model_copy(
+                update={
+                    "nodes": [
+                        node.model_copy(update={change: updates[change]}),
+                        *project.graph.nodes[1:],
+                    ]
+                }
+            )
+        }
+    )
+    current = consolidation_context(project, tmp_path)
+    assert (current.evidence_sha256 == context.evidence_sha256) == (change != "config")
+    assert (current.proposal_path == context.proposal_path) == (change != "config")
+
+
+@pytest.mark.parametrize("entry", ["compile", "generate"])
+async def test_global_compilation_issue_is_an_api_failure(
+    project, context, tmp_path, monkeypatch, entry
+):
+    request_context = RequestContext(user_id="42")
+    runtime = SimpleNamespace(
+        versions=None,
+        consolidation_command_state=AsyncMock(
+            return_value=(
+                (),
+                ConversationSnapshot(
+                    conversation_id=context.evidence.conversation_id,
+                    capabilities=HarnessCapabilities(),
+                ),
+            )
+        ),
+        submit_command=AsyncMock(),
+    )
+    compiled = ConsolidationCompilation(
+        evidence_sha256=context.evidence_sha256,
+        stages=tuple(
+            ConsolidationStageStatus(stage=stage, status="blocked")
+            for stage in ("dataset", "train", "eval")
+        ),
+        blockers=(),
+        issue="Global graph policy conflict",
+    )
+    monkeypatch.setattr(
+        project_api,
+        "_load_project",
+        lambda *args, **kw: (request_context, project, Mock(root=tmp_path)),
+    )
+    monkeypatch.setattr(
+        project_api, "_load_consolidation_context", AsyncMock(return_value=context)
+    )
+    monkeypatch.setattr(project_api, "get_product_runtime", lambda request: runtime)
+    monkeypatch.setattr(
+        project_api,
+        "get_conversation_service",
+        lambda request: SimpleNamespace(conversations_dir=tmp_path),
+    )
+    monkeypatch.setattr(project_api, "load_script_compilation", lambda *args: None)
+    monkeypatch.setattr(
+        project_api, "_read_repair_recipes", AsyncMock(return_value=(None, [], {}))
+    )
+    monkeypatch.setattr(
+        project_api, "_replay_checks", AsyncMock(return_value=(None, None))
+    )
+    monkeypatch.setattr(
+        project_api, "build_script_compilation", lambda *a, **kw: compiled
+    )
+    monkeypatch.setattr(
+        project_api,
+        "save_script_compilation",
+        lambda *args: compiled.review(project, context),
+    )
+    request = Request({"type": "http"})
+    with pytest.raises(HTTPException) as error:
+        if entry == "compile":
+            await project_api.compile_echomind_script_plan(
+                project.project.project_id, project_api.CompileConsolidation(), request
+            )
+        else:
+            await project_api.generate_echomind_consolidation(
+                project.project.project_id, project_api.GenerateConsolidation(), request
+            )
+    assert error.value.status_code == 409
+    assert error.value.detail == compiled.issue
+    runtime.submit_command.assert_not_awaited()
 
 
 def test_dataset_without_recipe_uses_confirmed_baseline_source(
@@ -785,7 +891,15 @@ def test_script_compilation_reports_missing_recipe_or_accepts_agent_output(
 
 
 @pytest.mark.parametrize(
-    "outcome", ["unverified", "field_mismatch", "invalid", "fixed_verified"]
+    "outcome",
+    [
+        "unverified",
+        "field_mismatch",
+        "invalid",
+        "fixed_verified",
+        "compile_node_invalid",
+        "compile_global_invalid",
+    ],
 )
 def test_script_compilation_reads_archived_dataset_recipe(
     tmp_path: Path,
@@ -836,7 +950,11 @@ def test_script_compilation_reads_archived_dataset_recipe(
             "verify_dataset_replays",
             Mock(return_value=DatasetReplayResult(blocker=mismatch)),
         )
-    elif outcome == "fixed_verified":
+    elif outcome in {
+        "fixed_verified",
+        "compile_node_invalid",
+        "compile_global_invalid",
+    }:
         context = context.model_copy(
             update={"training_validation": "/workspace/fixed-validation.jsonl"}
         )
@@ -882,6 +1000,25 @@ def test_script_compilation_reads_archived_dataset_recipe(
             )
         ),
     )
+    if outcome in {"compile_node_invalid", "compile_global_invalid"}:
+        error = (
+            PublicationValidationError(
+                [
+                    PublicationIssue(
+                        code="input_binding_invalid",
+                        message="Invalid Train binding",
+                        node_id=project.graph.nodes[1].id,
+                    )
+                ]
+            )
+            if outcome == "compile_node_invalid"
+            else ValueError("Global graph policy conflict")
+        )
+        monkeypatch.setattr(
+            echomind_script_consolidation,
+            "compile_consolidation",
+            Mock(side_effect=error),
+        )
     compiled = build_script_compilation(
         project,
         context,
@@ -893,6 +1030,20 @@ def test_script_compilation_reads_archived_dataset_recipe(
             evaluator_runtime=proposal.evaluator_runtime,
         ),
     )
+    if outcome in {"compile_node_invalid", "compile_global_invalid"}:
+        assert compiled.proposal is None
+        statuses = {row.stage: row.status for row in compiled.stages}
+        if outcome == "compile_node_invalid":
+            assert statuses == {"dataset": "ready", "train": "blocked", "eval": "ready"}
+            assert [(b.stage, b.code) for b in compiled.blockers] == [
+                ("train", "input_binding_invalid")
+            ]
+            assert compiled.issue is None
+        else:
+            assert set(statuses.values()) == {"blocked"}
+            assert compiled.blockers == ()
+            assert compiled.issue == "Global graph policy conflict"
+        return
     if outcome == "fixed_verified":
         assert not compiled.blockers and compiled.proposal is not None
         assert compiled.dataset_replay and compiled.dataset_replay.val_rows == (0, 0)

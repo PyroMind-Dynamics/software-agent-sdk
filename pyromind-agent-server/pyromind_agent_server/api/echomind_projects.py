@@ -761,7 +761,7 @@ async def compile_echomind_script_plan(
             read_replay_file=read,
             check_replay=check,
         )
-        return await asyncio.to_thread(
+        review = await asyncio.to_thread(
             save_script_compilation,
             store,
             project,
@@ -769,6 +769,9 @@ async def compile_echomind_script_plan(
             compiled,
             conversations_root,
         )
+        if review.issue:
+            raise ValueError(review.issue)
+        return review
     except ProductRuntimeError as exc:
         raise _product_error(exc) from exc
     except ProjectLeaseTimeout as exc:
@@ -951,6 +954,8 @@ async def generate_echomind_consolidation(
                 save_script_compilation, store, project, context, compiled, root
             )
 
+        if review.issue:
+            raise ValueError(review.issue)
         if not review.blockers:
             return GeneratedConsolidation(review=review)
         storage_issue = next(
