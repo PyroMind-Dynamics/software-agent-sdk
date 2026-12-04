@@ -49,6 +49,10 @@ from pyromind_agent_server.echomind_train_runtime import (
     TrainWorkflowSpec,
     prepare_workflow_for_submission,
 )
+from pyromind_common.platform.workflow_replay import (
+    ReplayBinding,
+    replay_runtime_config,
+)
 from pyromind_runtime.application.consolidation_evidence import (
     ConsolidationEvidence,
     select_consolidation_evidence,
@@ -343,6 +347,11 @@ def consolidation_context(
     )
     reader = sft_reader(train_receipt.workflow) if train_receipt else None
     validation_path = reader.paths.get("val_data_path") if reader else None
+    declaration = train_receipt.replay_binding if train_receipt else None
+    if declaration is not None:
+        original_validation = declaration.original_inputs.get("validation_dataset")
+        if isinstance(original_validation, str):
+            validation_path = original_validation
     fixed_train = (
         _approved_path(by_type["train"], source_path=validation_path, optional=True)
         if validation_path
@@ -350,6 +359,11 @@ def consolidation_context(
     )
     if fixed_train:
         data["training_validation"] = fixed_train
+    elif (
+        declaration is not None
+        and "validation_dataset" not in declaration.input_names()
+    ):
+        data["train_uses_validation"] = False
     elif approved_project and _confirmed_train_only(store, evidence, approved_project):
         data["train_uses_validation"] = False
     return ConsolidationContext.model_validate(
@@ -465,6 +479,20 @@ def _input(contract: ProjectNodeOutput, **binding: str) -> ProjectNodeInput:
     )
 
 
+def train_requires_batch_validation(
+    context: ConsolidationContext, runtime: JsonObject
+) -> bool:
+    declaration = runtime.get("replay_binding")
+    roles = (
+        ReplayBinding.model_validate(declaration).input_names() if declaration else None
+    )
+    return bool(
+        context.train_uses_validation
+        and not context.training_validation
+        and (roles is None or "validation_dataset" in roles)
+    )
+
+
 def _stage_inputs_outputs(
     kind: str,
     context: ConsolidationContext,
@@ -479,7 +507,15 @@ def _stage_inputs_outputs(
                 schema_ref="echomind://schemas/dataset-source/v1",
                 binding=ProjectNodeInputBinding(kind="run_input", name="source_batch"),
             ),
-        }, {"train_messages": _TRAIN_ROWS, "val_messages": _VAL_ROWS}
+        }, {
+            "train_messages": _TRAIN_ROWS,
+            "val_messages": _VAL_ROWS.model_copy(
+                update={
+                    "required": context.train_uses_validation
+                    and not context.training_validation
+                }
+            ),
+        }
     if kind == "train":
         inputs = {
             "train_dataset": _input(
@@ -492,7 +528,15 @@ def _stage_inputs_outputs(
                 _TRAINED_MODEL, kind="literal", value=context.base_model
             ),
         }
-        if context.train_uses_validation:
+        declaration = config.get("replay_binding")
+        roles = (
+            ReplayBinding.model_validate(declaration).input_names()
+            if declaration
+            else None
+        )
+        if context.train_uses_validation and (
+            roles is None or "validation_dataset" in roles
+        ):
             inputs["validation_dataset"] = (
                 _input(_VAL_ROWS, kind="literal", value=context.training_validation)
                 if context.training_validation
@@ -513,7 +557,11 @@ def _stage_inputs_outputs(
         ),
     }
     bindings = config.get("workflow_bindings")
-    if isinstance(bindings, dict) and "base_model" in bindings.values():
+    if (isinstance(bindings, dict) and "base_model" in bindings.values()) or (
+        "replay_binding" in config
+        and "base_model"
+        in ReplayBinding.model_validate(config["replay_binding"]).input_names()
+    ):
         inputs["base_model"] = _input(
             _TRAINED_MODEL, kind="literal", value=context.base_model
         )
@@ -527,16 +575,6 @@ def compile_consolidation(
         raise ValueError(
             "The proposal is for different Project content or task evidence."
         )
-    if not context.train_uses_validation and proposal.batch_validation_source != "none":
-        raise ValueError(
-            "The approved training plan requires all batch samples for training."
-        )
-    if (
-        context.train_uses_validation
-        and not context.training_validation
-        and proposal.batch_validation_source == "none"
-    ):
-        raise ValueError("The approved training plan requires a validation input.")
     stage_nodes = _stages(project)
     configs = {
         "dataset": (proposal.dataset_runtime, context.evidence.dataset),
@@ -548,14 +586,17 @@ def compile_consolidation(
         executor = _EXECUTORS[node.type]
         config, provenance = configs[node.type]
         inputs, outputs = _stage_inputs_outputs(node.type, context, stage_nodes, config)
-        rendered = _validate_stage_config(node, config, inputs, provenance.task_id)
-        selection = proposal.train_runtime.get("artifact_selection")
-        if node.type == "evaluator" and selection in ("merged_model", "lora_adapter"):
-            assert rendered is not None
-            _validate_evaluation_model_handoff(
-                rendered,
-                lora=selection == "lora_adapter",
+        if node.type == "dataset":
+            outputs["val_messages"] = _VAL_ROWS.model_copy(
+                update={
+                    "required": train_requires_batch_validation(
+                        context, proposal.train_runtime
+                    )
+                }
             )
+        _validate_stage_config(
+            node, config, inputs, provenance.task_id, provenance.definition_sha256
+        )
         node_config = {
             **node.config,
             executor: config,
@@ -618,7 +659,9 @@ def validate_consolidation_stage(
         "eval": context.evidence.eval,
     }
     inputs, _ = _stage_inputs_outputs(node.type, context, nodes, config)
-    return _validate_stage_config(node, config, inputs, receipts[stage].task_id)
+    return _validate_stage_config(
+        node, config, inputs, receipts[stage].task_id, receipts[stage].definition_sha256
+    )
 
 
 def _validate_stage_config(
@@ -626,14 +669,31 @@ def _validate_stage_config(
     config: JsonObject,
     inputs: Mapping[str, ProjectNodeInput],
     task_id: str,
+    definition_sha256: str,
 ) -> JsonObject | None:
     validate_persisted_payload(config)
+    if config.get("dataflow_credential_task_id") not in (None, task_id):
+        raise ValueError(
+            "Dataset credential reference must use the selected research task."
+        )
     _validate_credentials(
         config,
         wandb_reference=(
             node.type == "train" and config.get("wandb_credential_task_id") == task_id
         ),
     )
+    if "replay_binding" in config:
+        declaration = ReplayBinding.model_validate(config["replay_binding"])
+        if f"sha256:{declaration.workflow_sha256}" != definition_sha256:
+            raise ValueError(
+                "Workflow binding does not match the selected research task."
+            )
+        workflow = config.get("workflow")
+        if not isinstance(workflow, dict):
+            raise ValueError("Workflow binding requires the archived source graph.")
+        canonical = replay_runtime_config(workflow, declaration)
+        if any(config.get(key) != value for key, value in canonical.items()):
+            raise ValueError("Workflow runtime differs from its verified binding.")
     if node.type == "dataset":
         if not isinstance(config.get("workflow"), dict):
             raise ValueError(f"Node {node.id} needs an inline frozen workflow.")
@@ -692,7 +752,9 @@ def _validate_workflow_render(
         try:
             if not isinstance(artifact, str):
                 raise ValueError("Invalid artifact_uri.")
-            artifact_uri = normalize_workspace_path(artifact.format_map(values))
+            artifact_uri = normalize_workspace_path(
+                artifact.format_map({**values, "output_uri": output_uri})
+            )
         except (AttributeError, IndexError, KeyError, ValueError):
             errors.append(f"Stage {node.id} has an invalid artifact_uri template.")
 
@@ -710,7 +772,12 @@ def _validate_workflow_render(
     if errors:
         raise ValueError(" ".join(errors))
     assert output_uri is not None
-    probes = {port: f"/workspace/consolidation-probe/{port}" for port in inputs}
+    probes = {
+        port: contract.binding.value
+        if contract.binding.kind == "literal"
+        else f"/workspace/consolidation-probe/{port}"
+        for port, contract in inputs.items()
+    }
     spec = TrainWorkflowSpec.model_validate(
         {
             "task_name": "consolidation-probe",
@@ -739,18 +806,28 @@ def _validate_workflow_render(
         raise ValueError(
             f"Stage {node.id} could not render its workflow bindings."
         ) from exc
-    if (
-        node.type == "train"
-        and (reader := sft_reader(rendered))
-        and reader.field_mapping()
-    ):
+    if node.type == "train" and (reader := sft_reader(rendered)):
         expected = {"train_data_path": probes["train_dataset"]}
         if "validation_dataset" in probes:
             expected["val_data_path"] = probes["validation_dataset"]
-        if reader.paths != expected:
+        if any(
+            key in reader.paths and reader.paths[key] != value
+            for key, value in expected.items()
+        ):
             raise ValueError(
                 "Train 读取的训练或验证文件与 Dataset 已校验的输出端口不匹配。"
             )
+    if "replay_binding" in config:
+        declaration = ReplayBinding.model_validate(config["replay_binding"])
+        missing = {
+            port
+            for port, contract in inputs.items()
+            if contract.binding.kind != "literal"
+            and port not in declaration.input_names()
+        }
+        if missing:
+            raise ValueError(f"Stage {node.id} must bind inputs: {sorted(missing)}")
+        return rendered
     rendered_nodes = json.dumps(rendered.get("nodes"))
     for port, uri in probes.items():
         if uri not in rendered_nodes:
@@ -758,48 +835,6 @@ def _validate_workflow_render(
     if output_uri not in rendered_nodes:
         raise ValueError(f"Stage {node.id} workflow must bind its run-specific output.")
     return rendered
-
-
-def _validate_evaluation_model_handoff(workflow: JsonObject, *, lora: bool) -> None:
-    nodes = workflow.get("nodes")
-    edges = workflow.get("edges")
-    assert isinstance(nodes, list) and isinstance(edges, list)
-    merges = []
-    serving_ids = set()
-    for node in nodes:
-        if (
-            not isinstance(node, dict)
-            or not isinstance(node_id := node.get("id"), str)
-            or not isinstance(data := node.get("data"), dict)
-        ):
-            continue
-        if data.get("nodeType") == "VLLMInference":
-            serving_ids.add(node_id)
-        if data.get("nodeType") == "ModelMergeLoraNode" and isinstance(
-            config := data.get("config"), dict
-        ):
-            if (
-                config.get("lora_path")
-                == "/workspace/consolidation-probe/candidate_model"
-            ):
-                merges.append((node_id, config.get("model_path")))
-    if lora and len(merges) == 1:
-        source, base = merges[0]
-        if base == "/workspace/consolidation-probe/base_model" and any(
-            isinstance(edge, dict)
-            and edge.get("source") == source
-            and edge.get("sourceHandle") == "merged_model_path"
-            and isinstance(target := edge.get("target"), str)
-            and target in serving_ids
-            and edge.get("targetHandle") == "model_path"
-            for edge in edges
-        ):
-            return
-    elif not lora and not merges:
-        return
-    raise ValueError(
-        "Eval 的模型绑定与 Train 产物不匹配。LoRA 需要在 Eval 内用原基模合并后推理。"
-    )
 
 
 def apply_consolidation(
@@ -850,15 +885,18 @@ def apply_consolidation(
             recorded is None
             or recorded.evidence_sha256 != context.evidence_sha256
             or recorded.proposal != proposal
-            or recorded.dataset_replay is None
-            or recorded.dataset_replay.train_reader_probes is None
-            or recorded.dataset_replay.dataset_runtime_sha256
-            != canonical_sha256(proposal.dataset_runtime)
-        ):
-            raise ValueError(
-                "此方案缺少与当前配方匹配的真实换批验证，请重新生成并验证。"
+            or (
+                recorded.dataset_replay is not None
+                and recorded.dataset_replay.dataset_runtime_sha256
+                != canonical_sha256(proposal.dataset_runtime)
             )
-        replay = recorded.dataset_replay.model_dump(mode="json")
+        ):
+            raise ValueError("此方案与当前研发证据或配方不匹配，请重新生成后审阅。")
+        replay = (
+            recorded.dataset_replay.model_dump(mode="json")
+            if recorded.dataset_replay is not None
+            else None
+        )
         nodes = pin_adopted_nodes(
             project_id,
             draft.nodes,

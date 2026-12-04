@@ -128,7 +128,7 @@ def _validated_runtime(runtime: JsonObject, source_batch: str) -> JsonObject:
     ):
         for _, field, spec, conversion in Formatter().parse(template):
             if field is not None and (
-                field not in allowed_fields or spec or conversion
+                field.partition(".")[0] not in allowed_fields or spec or conversion
             ):
                 raise ValueError("Unsupported Dataset workflow template field")
     config.validate_workflow_inputs(input_ports=("source_batch",))
@@ -164,7 +164,7 @@ def extract_dataset_recipe(
                     _dataset_blocker(
                         "dataset_recipe_invalid",
                         "Dataset 配方须提供无内嵌凭据的 Studio 工作流，绑定 "
-                        "source_batch 以及每轮独立的训练和验证产物目录。",
+                        "source_batch 以及每轮独立的训练产物目录。",
                     ),
                 ),
             )
@@ -178,7 +178,7 @@ def extract_dataset_recipe(
                 _dataset_blocker(
                     "dataset_recipe_required",
                     "已找到数据处理工作流，尚缺从本轮输入到训练数据的可重放配方。"
-                    "Agent 需关联输入准备、处理和导出脚本，在会话沙箱验证两批小样。",
+                    "Agent 需声明原始输入、处理和导出的绑定，保留已登记脚本与参数。",
                 ),
             ),
         )

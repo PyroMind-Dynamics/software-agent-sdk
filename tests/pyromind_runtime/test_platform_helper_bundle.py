@@ -45,6 +45,7 @@ def test_helper_wheel_installs_and_imports_without_host_packages(tmp_path):
             and name.endswith(".py")
             and not name.endswith("/__init__.py")
         )
+    assert "pyromind_common.platform.workflow_replay" in modules
     subprocess.run(
         [
             sys.executable,

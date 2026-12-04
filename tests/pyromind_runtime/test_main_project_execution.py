@@ -12,6 +12,7 @@ from aiohttp.test_utils import TestServer
 
 from harness_adapter.pi_adapter import PiAdapter
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
+from pyromind_common.platform.paths import from_storage_api_path
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.plan_execution import with_plan_report
 from pyromind_runtime.application.train_observer import ObservationCursor, TrainObserver
@@ -362,7 +363,10 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
             ]
             rows[1]["plan_attempt"] = 3
             rows[-1]["report_version_id"] = artifact.id
-            rows[-1]["verified_outputs"] = {"primary_results": artifact.id}
+            assert artifact.manifest.storage_ref is not None
+            rows[-1]["verified_outputs"] = {
+                "primary_results": from_storage_api_path(artifact.manifest.storage_ref)
+            }
             rows[-1]["business_status"] = "in_progress"
             plan_file: dict[str, object] = {"tasks": rows}
             if state_format == "task_records":

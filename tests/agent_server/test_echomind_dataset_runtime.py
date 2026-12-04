@@ -1,14 +1,20 @@
 import json
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
 import httpx
 import pytest
 
+from pyromind_agent_server import echomind_train_backend as backend_module
+from pyromind_agent_server.echomind_dataset_backend import (
+    PlatformDatasetWorkflowBackend,
+)
 from pyromind_agent_server.echomind_dataset_runtime import (
     DatasetExport,
     DatasetRuntimeError,
     DatasetRuntimeExecutor,
+    DatasetWorkflowConfig,
     HttpTracerBatchController,
     PlatformDatasetRuntimeExecutor,
     StorageDatasetSourceProvider,
@@ -31,6 +37,11 @@ from pyromind_agent_server.echomind_storage import canonical_sha256
 from pyromind_agent_server.echomind_train_runtime import (
     TrainTaskState,
     TrainWorkflowBackend,
+)
+from pyromind_common.platform.workflow_replay import (
+    prepare_replay_binding,
+    render_replay_workflow,
+    replay_runtime_config,
 )
 
 
@@ -248,6 +259,7 @@ def test_platform_dataset_binds_inputs_and_emits_both_splits(platform_dataset):
         status="succeeded",
         message="Completed",
         output_uri=output_uri,
+        observed_output_files=("train_messages.jsonl", "val_messages.jsonl"),
     )
     completed = executor.poll(
         context,
@@ -270,6 +282,198 @@ def test_platform_dataset_binds_inputs_and_emits_both_splits(platform_dataset):
         artifact.metadata["provider_task_id"] == "task-12"
         for artifact in completed.artifacts
     )
+
+
+@pytest.mark.parametrize("declare_val", [True, False])
+def test_platform_dataset_omits_absent_optional_validation(
+    platform_dataset, declare_val
+):
+    executor, context, task, backend = platform_dataset
+    outputs = dict(context.node.outputs)
+    if declare_val:
+        outputs["val_messages"] = outputs["val_messages"].model_copy(
+            update={"required": False}
+        )
+    else:
+        outputs.pop("val_messages")
+    context = context.model_copy(
+        update={"node": context.node.model_copy(update={"outputs": outputs})}
+    )
+    assert executor.prepare(context).status == "waiting_external"
+    executor.submit(context, task)
+    assert backend.submit_workflow.call_args.kwargs["spec"].required_outputs == (
+        "train_messages",
+    )
+    backend.query_task.return_value = TrainTaskState(
+        status="succeeded",
+        message="Completed",
+        output_uri="/workspace/exports/graph-run-1/stage-run-1",
+        observed_output_files=("train_messages.jsonl",),
+    )
+    result = executor.poll(
+        context, task.model_copy(update={"provider_run_id": "task-12"})
+    )
+    assert result.status == "completed"
+    assert [a.port for a in result.artifacts] == ["train_messages"]
+
+
+def test_platform_dataset_requires_optional_output_used_by_required_consumer(
+    platform_dataset,
+):
+    executor, context, task, backend = platform_dataset
+    outputs = dict(context.node.outputs)
+    outputs["val_messages"] = outputs["val_messages"].model_copy(
+        update={"required": False}
+    )
+    dataset = context.node.model_copy(update={"outputs": outputs})
+    context = context.model_copy(update={"node": dataset})
+    train = ProjectNode(
+        id="train",
+        type="train",
+        title="Train",
+        inputs={
+            "validation_dataset": ProjectNodeInput(
+                artifact_type="dataset.messages.validation",
+                schema_ref="echomind://schemas/messages-dataset/v1",
+                binding=ProjectNodeInputBinding(
+                    kind="node_output", node_id=dataset.id, port="val_messages"
+                ),
+            )
+        },
+    )
+    store = executor.workflow_executor.project_store
+    project = store.load(context.project_id, owner_user_id=None)
+    store.save(
+        project.model_copy(
+            update={
+                "graph": project.graph.model_copy(update={"nodes": [dataset, train]})
+            }
+        )
+    )
+    executor.submit(context, task)
+    assert backend.submit_workflow.call_args.kwargs["spec"].required_outputs == (
+        "train_messages",
+        "val_messages",
+    )
+
+
+def test_dataset_explicit_replay_matches_common_quoting_and_path_projections():
+    template = (
+        'python3 -u /workspace/prepare.py --parent "{source_batch.parent}" '
+        '--name "{source_batch.name}" --out "{output_uri}"'
+    )
+    graph = {
+        "nodes": [
+            {
+                "id": "dataset",
+                "data": {
+                    "config": {
+                        "command": (
+                            "python3 -u /workspace/prepare.py "
+                            '--parent "/workspace/raw batch" '
+                            '--name "source.jsonl" --out "/workspace/original output"'
+                        )
+                    }
+                },
+            }
+        ],
+        "edges": [],
+    }
+    binding = prepare_replay_binding(
+        graph,
+        command_template=template,
+        command_binding_path="nodes[0].data.config.command",
+        original_inputs={
+            "source_batch": "/workspace/raw batch/source.jsonl",
+            "output_uri": "/workspace/original output",
+        },
+        output_uri="/workspace/exports/{graph_run_id}/{stage_run_id}",
+    )
+    config = DatasetWorkflowConfig.model_validate(replay_runtime_config(graph, binding))
+    config.validate_workflow_inputs(input_ports=("source_batch",))
+    inputs = {"source_batch": "/workspace/new batch/next.jsonl"}
+    workflow, output_uri = config.render_workflow(
+        inputs=inputs, runtime_values={"graph_run_id": "graph", "stage_run_id": "stage"}
+    )
+    assert workflow == render_replay_workflow(
+        graph, binding, {**inputs, "output_uri": output_uri}
+    )
+    assert '"/workspace/new batch"' in workflow["nodes"][0]["data"]["config"]["command"]
+
+
+def test_platform_dataset_submits_exact_prepared_workflow_once(
+    platform_dataset, monkeypatch
+):
+    executor, context, task, _ = platform_dataset
+    graph = {
+        "nodes": [
+            {
+                "id": "dataset",
+                "data": {
+                    "config": {
+                        "command": (
+                            "python3 -u /workspace/process.py "
+                            '--source "/workspace/old batch" '
+                            '--out "/workspace/old output"'
+                        ),
+                        "output_path": "old output",
+                    }
+                },
+            }
+        ],
+        "edges": [],
+    }
+    binding = prepare_replay_binding(
+        graph,
+        command_template=(
+            "python3 -u /workspace/process.py "
+            '--source "{source_batch}" --out "{output_uri}"'
+        ),
+        command_binding_path="nodes[0].data.config.command",
+        workflow_templates={
+            "nodes[0].data.config.output_path": "{output_uri.storage_relative}"
+        },
+        original_inputs={
+            "source_batch": "/workspace/old batch",
+            "output_uri": "/workspace/old output",
+        },
+        output_uri="/workspace/exports/{graph_run_id}/{stage_run_id}",
+        output_node_id="dataset",
+    )
+    config = DatasetWorkflowConfig.model_validate(replay_runtime_config(graph, binding))
+    context = context.model_copy(
+        update={
+            "node": context.node.model_copy(
+                update={
+                    "config": {"dataset_runtime": config.model_dump(exclude_none=True)}
+                }
+            )
+        }
+    )
+    backend = PlatformDatasetWorkflowBackend()
+    monkeypatch.setattr(backend, "find_task_by_name", lambda **_: None)
+    executor.workflow_executor.backend = backend
+    client = Mock()
+    connect = Mock(return_value=client)
+    monkeypatch.setattr(backend_module, "_client", connect)
+    create = Mock(return_value=SimpleNamespace(task_id="task-12"))
+    monkeypatch.setattr(backend_module, "submit_workflow_task", create)
+
+    assert executor.submit(context, task).provider_run_id == "task-12"
+    expected, _ = config.render_workflow(
+        inputs=context.inputs,
+        runtime_values={
+            "graph_run_id": context.graph_run_id,
+            "stage_run_id": context.stage_run_id,
+        },
+    )
+    submitted = create.call_args.kwargs["workflow"]
+    assert {key: value for key, value in submitted.items() if key != "name"} == expected
+    assert submitted["nodes"][0]["data"]["config"]["output_path"] == (
+        "exports/graph-run-1/stage-run-1"
+    )
+    assert connect.call_args.kwargs["spec"].output_node_id == "dataset"
+    create.assert_called_once()
 
 
 def test_platform_dataset_reconciles_unknown_submit_without_resubmitting(

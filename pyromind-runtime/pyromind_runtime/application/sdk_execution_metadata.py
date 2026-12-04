@@ -21,6 +21,10 @@ from pyromind_common.platform.recipe import (
     compose_recipe,
     read_prepared_dataset_recipe,
 )
+from pyromind_common.platform.workflow_replay import (
+    ReplayBinding,
+    validate_replay_binding,
+)
 from pyromind_common.tools.utils.training_source import node_id
 from pyromind_runtime.application.model_evaluation_plan import (
     SDKInferenceNode,
@@ -86,6 +90,7 @@ class _ExecutionMetadata(BaseModel):
     code: str | None = None
     output_dir: str | None = None
     dataset_recipe: DatasetRecipeReceipt | None = None
+    replay_binding: ReplayBinding | None = None
 
 
 _CREDENTIAL_ASSIGNMENT = re.compile(
@@ -221,6 +226,16 @@ def _validate_metadata(request: _ExecutionMetadata, context: RequestContext) -> 
     if request.dataset_recipe is not None:
         validate_persisted_payload(request.dataset_recipe.model_dump())
         commands.append(request.dataset_recipe.command_template)
+    if request.replay_binding is not None:
+        binding = request.replay_binding
+        validate_persisted_payload(binding.model_dump(mode="json"))
+        for path in binding.assets:
+            if not path.startswith("/workspace/"):
+                raise ValueError("replay_binding.assets requires /workspace/ paths")
+            normalize_workspace_path(path, field="replay_binding.assets")
+        commands.extend(binding.workflow_templates.values())
+        if binding.command_template is not None:
+            commands.append(binding.command_template)
     document = request.model_dump_json()
     for command in commands:
         for assignment in _CREDENTIAL_ASSIGNMENT.finditer(command):
@@ -591,10 +606,41 @@ def _bind_sdk_metadata(
         if portable_sdk_workflow(verified) != portable_sdk_workflow(request.workflow):
             raise ValueError("提交的配方工作流与平台实际执行的工作流不一致。")
         independently_verified = True
-    digest = fingerprint(request.model_dump(mode="json"))
+    if previous is not None and previous.correlation != correlation:
+        raise ValueError("SDK task association cannot change")
+    if request.replay_binding is not None:
+        if task.status != "succeeded":
+            raise ValueError("Replay binding requires a successful SDK task")
+        if not platform_archive and (
+            previous is None or previous.summary.get("metadata_source") != "studio_task"
+        ):
+            raise ValueError(
+                "Archive the accepted Studio workflow before binding replay"
+            )
+        source = previous.workflow if previous is not None else request.workflow
+        if portable_sdk_workflow(request.workflow) != portable_sdk_workflow(source):
+            raise ValueError("Replay binding cannot change the accepted workflow")
+        validate_replay_binding(source, request.replay_binding)
+        if previous is not None:
+            if request.code is not None or (
+                request.dataset_recipe is not None
+                and request.dataset_recipe != previous.dataset_recipe
+            ):
+                raise ValueError("Replay annotation cannot change execution metadata")
+            if previous.replay_binding == request.replay_binding:
+                return previous, output_dir
+            annotated = previous.model_copy(
+                update={
+                    "replay_binding": request.replay_binding,
+                    "revision": previous.revision + 1,
+                }
+            )
+            saved, _ = store.save_workflow_execution_request(
+                annotated, expected_revision=previous.revision, reuse_duplicate=True
+            )
+            return saved, output_dir
+    digest = fingerprint(request.model_dump(mode="json", exclude={"replay_binding"}))
     if previous is not None:
-        if previous.correlation != correlation:
-            raise ValueError("SDK task association cannot change")
         if platform_archive or previous.fingerprint == digest:
             return previous, output_dir
         if (
@@ -650,6 +696,8 @@ def _bind_sdk_metadata(
         fingerprint=digest,
         workflow=request.workflow,
         dataset_recipe=request.dataset_recipe,
+        replay_binding=request.replay_binding
+        or (previous.replay_binding if previous is not None else None),
         evaluation_node_code=evaluation.node_code
         if evaluation_dir and evaluation
         else None,
@@ -1296,6 +1344,24 @@ def verified_sdk_inference_paths(
     }
 
 
+def _replay_inference_paths(
+    receipt: WorkflowExecutionRequest,
+) -> tuple[str, str] | None:
+    binding = receipt.replay_binding
+    roles = {"candidate_model", "validation_dataset"}
+    if binding is None or not roles <= binding.input_names():
+        return None
+    try:
+        validate_replay_binding(receipt.workflow, binding)
+        model = binding.original_inputs.get("candidate_model")
+        dataset = binding.original_inputs.get("validation_dataset")
+        if not isinstance(model, str) or not isinstance(dataset, str):
+            return None
+        return normalize_workspace_path(model), normalize_workspace_path(dataset)
+    except ValueError:
+        return None
+
+
 def sdk_inference_receipts(
     store: FileProductStore,
     project: ProjectView | None = None,
@@ -1373,7 +1439,19 @@ def sdk_inference_receipts(
             if project is not None and planned is not None
             else frozenset(),
         )
-        if correlation.task_kind == "workflow_run" and inference is not None:
+        bound_inference = False
+        if (
+            inference is None
+            and project is not None
+            and planned is not None
+            and receipt.request_id == "sdk:" + task.task_id
+            and task.status == "succeeded"
+        ):
+            inference = _replay_inference_paths(receipt)
+            bound_inference = inference is not None
+        if (
+            correlation.task_kind == "workflow_run" or bound_inference
+        ) and inference is not None:
             assert project is not None and planned is not None
             if rows is None:
                 rows = delivery_rows(

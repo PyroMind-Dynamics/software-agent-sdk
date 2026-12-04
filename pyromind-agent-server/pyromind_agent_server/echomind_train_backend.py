@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -187,10 +188,15 @@ class PlatformTrainWorkflowBackend:
         try:
             workflow = _workflow(spec=spec, request_context=request_context)
             workflow["name"] = spec.task_name
-            workflow = prepare_workflow_for_submission(
-                workflow,
-                spec=spec,
-            )
+            if not spec.workflow_prepared:
+                workflow = prepare_workflow_for_submission(
+                    workflow,
+                    spec=spec,
+                )
+            if spec.asset_sha256:
+                self._verify_assets(
+                    spec, request_context, self._access_key(spec, request_context)
+                )
             record_prepared_workflow(
                 workflow, task_name=spec.task_name, context=request_context
             )
@@ -203,6 +209,8 @@ class PlatformTrainWorkflowBackend:
                 access_key=self._access_key(spec, request_context),
             )
         except RuntimeCredentialUnavailableError:
+            raise
+        except RuntimeSubmissionNotAttemptedError:
             raise
         except Exception as exc:
             raise RuntimeSubmissionNotAttemptedError(str(exc)) from exc
@@ -240,6 +248,45 @@ class PlatformTrainWorkflowBackend:
         finally:
             client.close()
         return str(response.task_id)
+
+    def _verify_assets(
+        self,
+        spec: TrainWorkflowSpec,
+        request_context: RequestContext | None,
+        access_key: str | None,
+    ) -> None:
+        if not spec.asset_sha256:
+            return
+        try:
+            storage = build_runtime_storage(
+                spec=spec,
+                request_context=request_context,
+                access_key=access_key,
+                projects_root=self.projects_root,
+                credential_store=self.credential_store,
+                recorded_storage=self.recorded_storage,
+            )
+            for path, expected in spec.asset_sha256.items():
+                if not path.startswith("/workspace/") or not re.fullmatch(
+                    r"[a-f0-9]{64}", expected
+                ):
+                    raise RuntimeSubmissionNotAttemptedError(
+                        "Invalid frozen workflow asset reference.",
+                        failure_category="validation",
+                    )
+                raw = storage.read(to_storage_api_path(path))
+                if hashlib.sha256(raw).hexdigest() != expected:
+                    raise RuntimeSubmissionNotAttemptedError(
+                        f"Frozen workflow asset changed: {path}",
+                        failure_category="validation",
+                    )
+        except (RuntimeCredentialUnavailableError, RuntimeSubmissionNotAttemptedError):
+            raise
+        except Exception:
+            raise RuntimeSubmissionNotAttemptedError(
+                "Frozen workflow assets are unavailable; "
+                "no platform task was submitted."
+            ) from None
 
     def _bind_submission_credentials(
         self,

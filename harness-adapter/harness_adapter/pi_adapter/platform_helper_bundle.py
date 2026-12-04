@@ -32,6 +32,7 @@ HELPER_SOURCE_FILES = (
     "platform/progress.py",
     "platform/workflows.py",
     "platform/workflow_paths.py",
+    "platform/workflow_replay.py",
     "platform/scene_options.py",
     "platform/scene_core.py",
     "platform/recipe.py",

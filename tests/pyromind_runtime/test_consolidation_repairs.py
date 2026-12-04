@@ -1,7 +1,11 @@
 import json
 from datetime import timedelta
+from hashlib import sha256
+
+import pytest
 
 from pyromind_runtime.application.consolidation_repairs import (
+    freeze_repair_reference,
     plan_repair,
     repair_recipe_path,
 )
@@ -9,10 +13,15 @@ from pyromind_runtime.domain.base import utc_now
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.commands import CommandReceipt
 from pyromind_runtime.domain.content import JsonObject, TextContent
+from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.snapshot import (
     ConversationSnapshot,
     TimelineOperation,
 )
+from pyromind_runtime.domain.storage_paths import to_storage_api_path
+from pyromind_runtime.domain.versions import canonical
+
+from .test_versions import versions as versions
 
 
 def test_repair_waits_for_author_then_reports_persistent_gap():
@@ -37,7 +46,8 @@ def test_repair_waits_for_author_then_reports_persistent_gap():
     assert "主会话直接补齐" in command.content[0].model_dump_json()
     assert next_repair()[1] == command
     assert "1086" in command.content[0].model_dump_json()
-    assert "verify_pipeline_locally" in command.content[0].model_dump_json()
+    assert "verify_pipeline_locally" not in command.content[0].model_dump_json()
+    assert "真实输入输出在采用后的 Debug 验证" in command.content[0].model_dump_json()
     assert "submit_workflow" not in command.content[0].model_dump_json()
     permission = snapshot.model_copy(update={"status": "waiting_for_confirmation"})
     assert "待授权" in next_repair(state=permission)[0].message
@@ -81,16 +91,93 @@ def test_dataset_repair_checks_export_against_accepted_train_fields():
     assert command and isinstance(command.content[0], TextContent)
     guidance, facts = command.content[0].text.rsplit("\n", 1)
     assert json.loads(facts)["train_input_fields"] == fields
-    assert "在沙箱先导出一行，对照 train_input_fields" in guidance
-    assert "修正 Dataset 导出" in guidance
-    assert "train_fields=train_input_fields" in guidance
-    assert (
-        "train_uses_validation=(inputs.train_uses_validation "
-        "and not inputs.training_validation)" in guidance
-    )
-    assert "Dataset 无需读取、复制或重新导出该文件" in guidance
-    assert "fixed_validation_path 填 None" in guidance
-    assert "replay_of_task_id=development_task.task_id" in guidance
-    assert "dataset_local_runs" in guidance
-    assert "local-replay.json" in guidance
+    assert "复用 Dataset 成功的一步式配方" in guidance
+    assert "Train 的固定验证集保留在 Train" in guidance
+    assert "不运行数据处理、模型或两批小样" in guidance
+    assert "dataset_local_runs" not in guidance
+    assert "dataset_runtime" in guidance
     assert repair_recipe_path("sha256:" + "4" * 64, "dataset") in guidance
+
+
+def test_repair_reference_freezes_content_and_prompts_only_with_its_pointer(versions):
+    service, snapshots, project, context = versions
+    assert project
+    command_text = "frozen-source-marker\n" * 10000
+    reference: JsonObject = {
+        "workflow": {
+            "nodes": [
+                {
+                    "id": "train",
+                    "data": {"config": {"command": command_text}},
+                }
+            ],
+            "edges": [],
+        }
+    }
+    pointer = freeze_repair_reference(
+        service, project.conversation_id, "train", reference, context
+    )
+    assert pointer == freeze_repair_reference(
+        service, project.conversation_id, "train", reference, context
+    )
+    assert set(pointer) == {"path", "artifact_id", "sha256"}
+    assert pointer["sha256"] == sha256(canonical(reference).encode()).hexdigest()
+    path = pointer["path"]
+    assert isinstance(path, str) and path.startswith("/workspace/")
+    stored = snapshots.path(to_storage_api_path(path), context).read_text()
+    assert json.loads(stored) == reference
+    updated = freeze_repair_reference(
+        service,
+        project.conversation_id,
+        "train",
+        {**reference, "revision": 2},
+        context,
+    )
+    assert updated["artifact_id"] != pointer["artifact_id"]
+    assert snapshots.path(to_storage_api_path(path), context).read_text() == stored
+    graph_pointer = freeze_repair_reference(
+        service, project.conversation_id, "graph", reference, context
+    )
+    assert graph_pointer["artifact_id"] != pointer["artifact_id"]
+    _, command = plan_repair(
+        stage="train",
+        evidence="sha256:" + "5" * 64,
+        facts={"workflow_reference": pointer},
+        issues=["workflow_binding_required"],
+        revision="",
+        receipts=(),
+        snapshot=ConversationSnapshot(
+            conversation_id=project.conversation_id,
+            capabilities=HarnessCapabilities(),
+        ),
+        retry_command_id=None,
+    )
+    assert command and isinstance(command.content[0], TextContent)
+    prompt = command.content[0].text
+    artifact_id = pointer["artifact_id"]
+    assert isinstance(artifact_id, str) and artifact_id in prompt
+    assert path in prompt
+    assert "json.loads(Path(workflow_reference['path']).read_text())" in prompt
+    assert "frozen-source-marker" not in prompt
+    assert context.cookie not in stored + canonical(pointer) + prompt
+    assert len(prompt) < 5000
+
+
+@pytest.mark.parametrize("case", ["foreign_user", "missing_project", "credential"])
+def test_repair_reference_refuses_unowned_or_unsafe_snapshots(versions, case):
+    service, _, project, context = versions
+    assert project
+    conversation = project.conversation_id
+    request_context = context
+    reference: JsonObject = {"workflow": {"nodes": [], "edges": []}}
+    if case == "foreign_user":
+        request_context = RequestContext(user_id="another-user")
+    elif case == "missing_project":
+        conversation = "no-version-project"
+    else:
+        reference["authorization"] = "fixture-credential"
+    with pytest.raises((PermissionError, ValueError)):
+        freeze_repair_reference(
+            service, conversation, "dataset", reference, request_context
+        )
+    assert service.store.list_versions(project.id) == []

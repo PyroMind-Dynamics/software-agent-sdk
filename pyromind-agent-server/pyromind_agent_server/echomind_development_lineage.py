@@ -57,7 +57,7 @@ def pin_adopted_nodes(
     evidence_digest: str,
     proposal_digest: str,
     assets: JsonObject,
-    dataset_replay: JsonObject,
+    dataset_replay: JsonObject | None,
 ) -> list[ProjectNode]:
     pin = canonical_sha256(
         {
@@ -104,7 +104,7 @@ def archive_adoption(
     evidence_digest: str,
     proposal_digest: str,
     assets: JsonObject,
-    dataset_replay: JsonObject,
+    dataset_replay: JsonObject | None,
     conversations_root: Path,
 ) -> None:
     project_id = project.project.project_id
@@ -112,7 +112,7 @@ def archive_adoption(
         return
     try:
         writer = ArchiveOutbox(root, project_id)
-        replay_ids = dataset_replay.get("task_ids", [])
+        replay_ids = dataset_replay.get("task_ids", []) if dataset_replay else []
         session = FileProductStore(conversations_root / project.project.conversation_id)
         receipts = (
             session.load_workflow_execution_requests()
@@ -154,7 +154,7 @@ def archive_adoption(
                     "files": files,
                     **(
                         {"dataset_replay": dataset_replay}
-                        if node.type == "dataset"
+                        if node.type == "dataset" and dataset_replay is not None
                         else {}
                     ),
                 },

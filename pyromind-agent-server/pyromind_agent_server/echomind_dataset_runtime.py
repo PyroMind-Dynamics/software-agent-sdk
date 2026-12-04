@@ -5,7 +5,7 @@ import shlex
 from collections.abc import Iterable, Mapping
 from pathlib import Path, PurePosixPath
 from string import Formatter
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -31,6 +31,7 @@ from pyromind_agent_server.echomind_train_runtime import (
     bind_workflow_output,
     render_workflow_template,
 )
+from pyromind_common.platform.workflow_replay import ReplayBinding, json_path_tokens
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.storage_paths import normalize_workspace_path
 from pyromind_runtime.domain.workflow_execution import (
@@ -59,6 +60,9 @@ class DatasetWorkflowConfig(BaseModel):
         default=None, pattern=r"^[0-9]+$", max_length=64, exclude_if=lambda v: v is None
     )
     workflow: dict[str, Any] = Field(min_length=1)
+    replay_binding: ReplayBinding | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     workflow_bindings: dict[str, str] = Field(default_factory=dict)
     workflow_templates: dict[str, str] = Field(default_factory=dict)
     output_uri: str = Field(min_length=1, max_length=4000)
@@ -147,7 +151,9 @@ class DatasetWorkflowConfig(BaseModel):
         if self.command_template and self.command_binding_path:
             rendered[self.command_binding_path] = render_workflow_template(
                 self.command_template,
-                values={
+                values=template_values
+                if self.replay_binding is not None
+                else {
                     name: shlex.quote(value) for name, value in template_values.items()
                 },
             )
@@ -157,7 +163,20 @@ class DatasetWorkflowConfig(BaseModel):
                 bindings={path: path for path in rendered},
                 inputs=rendered,
             )
-        if self.output_node_id is not None:
+        explicit = set(self.workflow_bindings) | set(self.workflow_templates)
+        if self.command_binding_path:
+            explicit.add(self.command_binding_path)
+        output_is_bound = any(
+            isinstance(node, dict)
+            and str(node.get("id")) == self.output_node_id
+            and any(
+                json_path_tokens(path)
+                == ("nodes", index, "data", "config", self.output_parameter)
+                for path in explicit
+            )
+            for index, node in enumerate(workflow.get("nodes", []))
+        )
+        if self.output_node_id is not None and not output_is_bound:
             workflow = bind_workflow_output(
                 workflow,
                 node_id=self.output_node_id,
@@ -169,7 +188,9 @@ class DatasetWorkflowConfig(BaseModel):
 
 def _template_fields(template: str) -> set[str]:
     return {
-        field for _, field, _, _ in Formatter().parse(template) if field is not None
+        field.split(".", 1)[0]
+        for _, field, _, _ in Formatter().parse(template)
+        if field is not None
     }
 
 
@@ -177,10 +198,24 @@ class DatasetWorkflowSpec(TrainWorkflowSpec):
     dataflow_credential_task_id: str | None = None
     train_filename: str
     val_filename: str
+    required_outputs: tuple[Literal["train_messages", "val_messages"], ...] = (
+        "train_messages",
+        "val_messages",
+    )
 
     @property
     def output_filenames(self) -> tuple[str, str]:
         return self.train_filename, self.val_filename
+
+    @property
+    def required_output_filenames(self) -> tuple[str, ...]:
+        return tuple(
+            filename
+            for port, filename in zip(
+                _WORKFLOW_OUTPUTS, self.output_filenames, strict=True
+            )
+            if port in self.required_outputs
+        )
 
     @property
     def output_directory(self) -> str:
@@ -273,6 +308,11 @@ class PlatformDatasetRuntimeExecutor:
         for port, filename in zip(
             _WORKFLOW_OUTPUTS, spec.output_filenames, strict=True
         ):
+            if (
+                port not in context.node.outputs
+                or filename not in state.observed_output_files
+            ):
+                continue
             uri = f"{spec.output_directory}/{filename}"
             artifacts.append(
                 RuntimeArtifact(
@@ -328,10 +368,25 @@ class PlatformDatasetRuntimeExecutor:
         config: DatasetWorkflowConfig | None = None,
     ) -> DatasetWorkflowSpec:
         config = config or self._config(context)
-        missing = set(_WORKFLOW_OUTPUTS).difference(context.node.outputs)
-        if missing:
+        project = self.project_store.load(context.project_id, owner_user_id=None)
+        required = {
+            port for port, output in context.node.outputs.items() if output.required
+        }
+        for node in project.graph.nodes:
+            for input_value in node.inputs.values():
+                binding = input_value.binding
+                if (
+                    input_value.required
+                    and binding.kind == "node_output"
+                    and binding.node_id == context.node.id
+                    and binding.port is not None
+                ):
+                    required.add(binding.port)
+        unsupported = required.difference(_WORKFLOW_OUTPUTS)
+        if unsupported:
             raise DatasetRuntimeError(
-                "Missing Dataset output ports: " + ", ".join(sorted(missing))
+                "Unsupported required Dataset output ports: "
+                + ", ".join(sorted(unsupported))
             )
         source = _workflow_input_value(context.inputs.get("source_batch"))
         if not isinstance(source, str):
@@ -350,7 +405,6 @@ class PlatformDatasetRuntimeExecutor:
                 "node_id": context.node.id,
             },
         )
-        project = self.project_store.load(context.project_id, owner_user_id=None)
         return DatasetWorkflowSpec(
             task_name=(
                 _task_name(task_run.idempotency_key, prefix="echomind-dataset")
@@ -361,12 +415,19 @@ class PlatformDatasetRuntimeExecutor:
             cluster=project.project.cluster,
             owner_user_id=project.project.owner_user_id,
             workflow=workflow,
+            workflow_prepared=True,
             output_uri=output_uri,
             output_node_id=config.output_node_id,
             output_parameter=config.output_parameter,
             dataflow_credential_task_id=config.dataflow_credential_task_id,
             train_filename=config.train_filename,
             val_filename=config.val_filename,
+            required_outputs=tuple(
+                port for port in _WORKFLOW_OUTPUTS if port in required
+            ),
+            asset_sha256=dict(config.replay_binding.assets)
+            if config.replay_binding is not None
+            else {},
             template_values={"project_id": context.project_id},
         )
 

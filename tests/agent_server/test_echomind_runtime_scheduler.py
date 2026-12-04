@@ -43,6 +43,7 @@ from pyromind_agent_server.echomind_run_lineage import (
 from pyromind_agent_server.echomind_runtime_contracts import (
     ExternalTaskIntent,
     RuntimeCredentialUnavailableError,
+    RuntimeSubmissionNotAttemptedError,
     StageCancellationResult,
     StagePollResult,
     StagePreparationResult,
@@ -548,6 +549,52 @@ def test_poll_timeout_preserves_existing_task_for_recovery(tmp_path, monkeypatch
         "succeeded"
     )
     assert backend.submit_count == 1
+
+
+@pytest.mark.parametrize("category", [None, "validation"])
+def test_confirmed_pre_submit_failure_never_becomes_uncertain(
+    tmp_path, monkeypatch, category
+):
+    projects_root = tmp_path / "projects"
+    project, published = _published_project(projects_root, train_runtime=True)
+    backend = _SchedulerTrainBackend()
+    original = backend.submit_workflow
+    submit = Mock(
+        side_effect=RuntimeSubmissionNotAttemptedError(
+            "Frozen asset check failed", failure_category=category
+        )
+    )
+    monkeypatch.setattr(backend, "submit_workflow", submit)
+    scheduler = RuntimeGraphScheduler(
+        projects_root=projects_root,
+        executors={
+            "train_runtime": TrainRuntimeExecutor(
+                projects_root=str(projects_root), backend=backend
+            )
+        },
+    )
+    started = scheduler.start(
+        project=project,
+        published=published,
+        request_id="asset-check",
+        inputs=_run_inputs("batch-1"),
+    )
+    stage = _stage_for_node(scheduler, project, started.run_id, "train")
+    assert stage.task_runs[0].provider_run_id is None
+    assert stage.task_runs[0].status == ("failed" if category else "submitting")
+    assert backend.submit_count == 0
+    if category:
+        assert started.status == "paused"
+        assert stage.error and stage.error.startswith("validation:")
+        scheduler.recover(project=project, run_id=started.run_id)
+        submit.assert_called_once()
+    else:
+        assert started.status == "waiting_external"
+        monkeypatch.setattr(backend, "submit_workflow", original)
+        scheduler.recover(project=project, run_id=started.run_id)
+        assert backend.submit_count == 1
+        recovered = _stage_for_node(scheduler, project, started.run_id, "train")
+        assert recovered.task_runs[0].provider_run_id == "train-task-1"
 
 
 def test_uncertain_submission_only_reconciles_same_task(tmp_path, monkeypatch):

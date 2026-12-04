@@ -1,5 +1,3 @@
-from hashlib import sha256
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
 from unittest.mock import AsyncMock, Mock
@@ -14,7 +12,6 @@ from pyromind_agent_server.echomind_consolidation_references import (
     consolidation_evaluation_reference,
     consolidation_references,
 )
-from pyromind_common.tools.data_preparation.runner import runtime_bundle_fingerprint
 from pyromind_runtime.application.consolidation_evidence import (
     ConsolidationEvidenceError,
     ConsolidationWorkflowArchiveMissing,
@@ -37,8 +34,6 @@ from pyromind_runtime.domain.versions import (
     SaveVersion,
     SnapshotSource,
     VersionRun,
-    canonical,
-    fingerprint,
 )
 from pyromind_runtime.domain.workflow_execution import (
     DatasetRecipeReceipt,
@@ -92,10 +87,12 @@ def _workflow(task: ExternalTaskState) -> WorkflowExecutionRequest:
                         if task.kind == "workflow_run"
                         else "CustomCommandCPUNode",
                         "config": {
-                            "command": "DF_API_KEY=example-test-value",
-                            "wandb_api_key": "a" * 40,
-                            "extra_credential": "credential-test-value",
                             "cpu": 4,
+                            **(
+                                {"wandb_api_key": "WANDB_API_KEY"}
+                                if task.kind == "workflow_run"
+                                else {"command": "prepare"}
+                            ),
                         },
                     },
                 }
@@ -778,8 +775,16 @@ def test_receipt_must_match_the_conversation_task_correlation(evidence_store: Mo
 
 
 def test_consolidation_references_retain_safe_configuration(evidence_store: Mock):
+    train = evidence_store.load_workflow_execution_requests.return_value["20"]
+    train.workflow["nodes"][0]["data"]["config"]["extra_credential"] = "unsafe-value"
     evidence = select_consolidation_evidence(evidence_store)
-
+    with pytest.raises(ValueError):
+        consolidation_references(evidence_store, evidence)
+    train.workflow["nodes"][0]["data"]["config"] = {
+        "cpu": 4,
+        "wandb_api_key": "WANDB_API_KEY",
+    }
+    evidence = select_consolidation_evidence(evidence_store)
     references = consolidation_references(evidence_store, evidence)
 
     assert references == {
@@ -789,9 +794,17 @@ def test_consolidation_references_retain_safe_configuration(evidence_store: Mock
             "source_nodes": [
                 {"id": "1", "node_type": "CustomCommandCPUNode", "config": {"cpu": 4}}
             ],
-            "command_omitted": True,
+            "workflow": evidence_store.load_workflow_execution_requests.return_value[
+                "10"
+            ].workflow,
         },
         "train": {
+            "runtime_blocker_code": "workflow_binding_required",
+            "runtime_blocker": (
+                "成功工作流已保留，请为原图补充动态输入和输出的显式绑定声明，"
+                "无需重写节点或连边。"
+            ),
+            "standard_sdk": True,
             "wandb_credential_task_id": "20",
             "workflow": {
                 "nodes": [
@@ -863,7 +876,8 @@ def test_evaluation_references_include_only_ready_assets_of_selected_receipt(
                                     },
                                 },
                             }
-                        ]
+                        ],
+                        "edges": [],
                     }
                 }
             },
@@ -892,7 +906,8 @@ def test_evaluation_references_include_only_ready_assets_of_selected_receipt(
             "sha256": "a" * 64,
         }
     }
-    assert "fixture private command" not in str(reference["workflow"])
+    assert "fixture private command" in str(reference["workflow"])
+    assert reference["runtime_blocker_code"] == "workflow_binding_required"
     assert "CustomCommandCPUNode" in str(reference["workflow"])
     versions.project.assert_called_once_with(_CONVERSATION, context, create=False)
     versions.store.list_runs.assert_called_once_with("owner-project")
@@ -911,12 +926,12 @@ def test_evaluation_references_include_only_ready_assets_of_selected_receipt(
         ("PyroMindWandbConfigBuilderNode", "nested"),
     ],
 )
-def test_archived_train_recipe_rebinds_only_qualified_topology(
+def test_archived_train_graph_is_preserved_without_a_binding(
     evidence_store: Mock, wandb_node_type: str, extra_output: str | None
 ):
     node_specs: dict[str, tuple[str, JsonObject]] = {
         "t": ("ModelTrainSFTNode", {"output_path": "/workspace/old-train"}),
-        "w": (wandb_node_type, {"wandb_api_key": "a" * 40}),
+        "w": (wandb_node_type, {"wandb_api_key": "WANDB_API_KEY"}),
         "m": (
             "ModelMergeLoraNode",
             {
@@ -976,273 +991,6 @@ def test_archived_train_recipe_rebinds_only_qualified_topology(
     assert isinstance(archived, dict)
     archived_nodes = archived["nodes"]
     assert isinstance(archived_nodes, list) and len(archived_nodes) == 12
-    if extra_output:
-        assert "runtime_candidate" not in reference
-        return
-
-    recipe = reference["runtime_candidate"]
-    assert isinstance(recipe, dict)
-    assert recipe["artifact_selection"] == "merged_model"
-    runtime_workflow = recipe["workflow"]
-    assert isinstance(runtime_workflow, dict)
-    runtime_nodes = runtime_workflow["nodes"]
-    assert isinstance(runtime_nodes, list)
-    assert {
-        "id": "w",
-        "data": {
-            "nodeType": "PyroMindWandbConfigBuilderNode",
-            "config": {"wandb_api_key": "WANDB_API_KEY"},
-        },
-    } in runtime_nodes
-    assert workflow["nodes"][1]["data"]["nodeType"] == wandb_node_type
-    assert recipe["output_node_id"] == "m"
-    output_uri = recipe["output_uri"]
-    assert isinstance(output_uri, str)
-    assert output_uri.endswith("{graph_run_id}/{stage_run_id}/merged-model")
-    assert recipe["workflow_templates"] == {
-        "nodes[0].data.config.output_path": output_uri.replace("/merged-model", "/lora")
-    }
-    assert recipe["workflow_bindings"] == {
-        "nodes[3].data.config.train_data_path": "train_dataset",
-        "nodes[3].data.config.val_data_path": "validation_dataset",
-        "nodes[2].data.config.model_path": "base_model",
-        "nodes[6].data.config.model_path": "base_model",
-    }
-    assert "/workspace/old" not in str(recipe["workflow"])
-
-
-@pytest.mark.parametrize(
-    ("change", "lora_merge"),
-    [
-        (None, False),
-        ("report_bundle", False),
-        ("rubric_version", False),
-        (None, True),
-        ("merge_base", True),
-        ("merge_adapter", True),
-        ("merge_edge", True),
-    ],
-)
-def test_eval_candidate_pins_archived_scoring_and_binds_runtime_paths(
-    evidence_store: Mock, tmp_path: Path, change: str | None, lora_merge: bool
-):
-    files = {
-        "evaluate_inference.py": "# frozen scoring runtime\n",
-        "evaluation_report.css": "/* frozen report styles */\n",
-        "evaluation_report.js": "// frozen report code\n",
-    }
-    for name, content in files.items():
-        (tmp_path / name).write_text(content)
-    runtime_digest = runtime_bundle_fingerprint(tmp_path, files)
-    if change == "report_bundle":
-        (tmp_path / "evaluation_report.css").write_text("changed\n")
-    archived_model = (
-        "/workspace/models/train/final_model"
-        if lora_merge
-        else "/workspace/models/historical-merged"
-    )
-    definition: JsonObject = {
-        "runtime_sha256": runtime_digest,
-        "input_path": "/datasets/heldout.jsonl",
-        "inference": {"model_path": archived_model},
-        "dataset_config": {"reference_field": "label"},
-        "evaluation_config": {"mode": "agent_rubric", "rubrics": {"accuracy": 1}},
-    }
-    pipelines = evidence_store.load_pipeline_runs.return_value
-    source_id = str(pipelines["eval"].run_id)
-    old_run_dir = (
-        f"/workspace/.pyromind-agent/{_CONVERSATION}/data_preparation/{source_id}"
-    )
-    pipelines["eval"] = pipelines["eval"].model_copy(
-        update={"definition": definition, "output_dir": old_run_dir}
-    )
-    snapshot = evidence_store.load_snapshot.return_value
-    evidence_store.load_snapshot.return_value = snapshot.model_copy(
-        update={
-            "external_tasks": tuple(
-                task.model_copy(update={"output_dir": old_run_dir})
-                if task.task_id == "30"
-                else task
-                for task in snapshot.external_tasks
-            )
-        }
-    )
-    evidence = select_consolidation_evidence(evidence_store)
-    assets = {
-        "runtime_script": ("evaluate_inference.py", files["evaluate_inference.py"]),
-        "dataset_config": (
-            "dataset_config.json",
-            canonical(definition["dataset_config"]),
-        ),
-        "evaluation_config": (
-            "evaluation_config.json",
-            canonical(definition["evaluation_config"]),
-        ),
-        "code": ("workflow.py", "# frozen workflow DSL\n"),
-    }
-    asset_paths = {
-        role: f"/workspace/versions/{role}/{name}" for role, (name, _) in assets.items()
-    }
-    command = (
-        f"python3 {asset_paths['runtime_script']} --run-id {source_id} "
-        '--endpoint "$param" --model default '
-        f"--model-reference {archived_model} "
-        "--dataset-path /workspace/datasets/heldout.jsonl "
-        f"--dataset-config {asset_paths['dataset_config']} "
-        f"--evaluation-config {asset_paths['evaluation_config']} "
-        f"--output-dir {old_run_dir} --report-assets-dir {old_run_dir}"
-    )
-    nodes: list[JsonObject] = [
-        {
-            "id": "serving",
-            "data": {
-                "nodeType": "VLLMInference",
-                "config": {
-                    "gpu_count": 1,
-                    **({"model_path": archived_model} if not lora_merge else {}),
-                },
-            },
-        },
-        {
-            "id": "scorer",
-            "data": {
-                "nodeType": "CustomCommandCPUNode",
-                "config": {
-                    "command": command,
-                    "cpu": 4,
-                },
-            },
-        },
-    ]
-    edges: list[JsonObject] = [
-        {
-            "source": "serving",
-            "sourceHandle": "endpoint",
-            "target": "scorer",
-            "targetHandle": "param",
-        }
-    ]
-    if lora_merge:
-        nodes.append(
-            {
-                "id": "merge",
-                "data": {
-                    "nodeType": "ModelMergeLoraNode",
-                    "config": {
-                        "lora_path": "/workspace/wrong-adapter"
-                        if change == "merge_adapter"
-                        else archived_model,
-                        "model_path": "/workspace/base",
-                        "model_type": "qwen3vl",
-                        "output_path": f"{old_run_dir}/merged-model",
-                    },
-                },
-            }
-        )
-        edges.append(
-            {
-                "source": "merge",
-                "sourceHandle": "model_path"
-                if change == "merge_edge"
-                else "merged_model_path",
-                "target": "serving",
-                "targetHandle": "model_path",
-            }
-        )
-    workflow: JsonObject = {
-        "nodes": list(nodes),
-        "edges": list(edges),
-    }
-    versions = Mock(spec=Versions)
-    versions.project.return_value = Mock(id="owner-project")
-    versions.store = Mock()
-    versions.store.list_runs.return_value = [
-        VersionRun(
-            id="r2",
-            project_id="owner-project",
-            request_key="eval",
-            spec=RunSpec(
-                kind="evaluate",
-                iteration_id="iteration",
-                inputs={role: role for role in assets},
-                parameters={
-                    "definition": {
-                        "definition": definition,
-                        "workflow": workflow,
-                        "runtime_script": files["evaluate_inference.py"],
-                    },
-                },
-            ),
-            source=RunSource(kind="pipeline", source_id=source_id, task_id="30"),
-        )
-    ]
-    versions_by_role = {}
-    for role, (name, content) in assets.items():
-        manifest = Mock(
-            storage_ref=asset_paths[role],
-            digest=fingerprint({name: sha256(content.encode()).hexdigest()}),
-            source=Mock(filename=name),
-        )
-        versions_by_role[role] = Mock(state="ready", manifest=manifest)
-    if change == "rubric_version":
-        versions_by_role["evaluation_config"].manifest.digest = "a" * 64
-    versions.store.get_version.side_effect = lambda _, role: versions_by_role[role]
-
-    ref = consolidation_evaluation_reference(
-        versions,
-        evidence,
-        RequestContext(user_id="owner"),
-        runtime_dir=tmp_path,
-        approved_base_model="/workspace/wrong-base"
-        if change == "merge_base"
-        else "/workspace/base",
-    )
-
-    if change:
-        assert {
-            "report_bundle": "report assets",
-            "rubric_version": "evaluation_config",
-            "merge_base": "approved Train base",
-            "merge_adapter": "different adapters",
-            "merge_edge": "invalid input links",
-        }[change] in str(ref["runtime_blocker"])
-        assert "runtime_candidate" not in ref
-        return
-    recipe = ref["runtime_candidate"]
-    assert isinstance(recipe, dict)
-    if lora_merge:
-        assert recipe["workflow_bindings"] == {
-            "nodes[2].data.config.lora_path": "candidate_model",
-            "nodes[2].data.config.model_path": "base_model",
-        }
-        assert recipe["workflow_templates"] == {
-            "nodes[2].data.config.output_path": (
-                f"/workspace/.pyromind-agent/{_CONVERSATION}/echomind-runs/"
-                "{graph_run_id}/{stage_run_id}/merged-model"
-            )
-        }
-        frozen = recipe["workflow"]
-        assert isinstance(frozen, dict)
-        assert frozen["edges"] == edges
-        assert archived_model not in str(frozen)
-    else:
-        assert recipe["workflow_bindings"] == {
-            "nodes[0].data.config.model_path": "candidate_model"
-        }
-    assert recipe["command_binding_path"] == "nodes[1].data.config.command"
-    command_template = recipe["command_template"]
-    assert isinstance(command_template, str)
-    assert "--model-reference '{candidate_model}'" in command_template
-    assert "--dataset-path '{validation_dataset}'" in command_template
-    assert "--output-dir " + old_run_dir not in command_template
-    assert "--report-assets-dir " + old_run_dir in command_template
-    assert archived_model not in command_template
-    output_uri = recipe["output_uri"]
-    assert isinstance(output_uri, str)
-    assert output_uri.endswith("{graph_run_id}/{stage_run_id}/evaluation/report.json")
-    registered = ref["assets"]
-    assert isinstance(registered, dict)
-    assert registered["evaluation_report.css"] == {
-        "path": f"{old_run_dir}/evaluation_report.css",
-        "sha256": sha256(files["evaluation_report.css"].encode()).hexdigest(),
-    }
+    assert "runtime_candidate" not in reference
+    assert reference["runtime_blocker_code"] == "workflow_binding_required"
+    assert reference["workflow"] == workflow

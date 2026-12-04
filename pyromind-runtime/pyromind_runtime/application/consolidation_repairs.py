@@ -9,10 +9,15 @@ from typing import Literal
 from pydantic import BaseModel
 
 from pyromind_runtime.application.consolidation_evidence import Stage
+from pyromind_runtime.application.versions import Versions
 from pyromind_runtime.domain.base import utc_now
 from pyromind_runtime.domain.commands import CommandReceipt, UserMessageCommand
 from pyromind_runtime.domain.content import JsonObject, TextContent
+from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, TimelineMessage
+from pyromind_runtime.domain.storage_paths import from_storage_api_path
+from pyromind_runtime.domain.versions import SaveVersion, SnapshotSource, canonical
 
 
 _REPAIR_COMMAND_ID = re.compile(
@@ -32,6 +37,41 @@ def repair_recipe_path(evidence: str, stage: Stage) -> str:
     return (
         f"public_data/execution-recipes/{evidence.removeprefix('sha256:')}-{stage}.json"
     )
+
+
+def freeze_repair_reference(
+    versions: Versions,
+    conversation_id: str,
+    stage: Stage | Literal["graph"],
+    reference: JsonObject,
+    ctx: RequestContext,
+) -> JsonObject:
+    project = versions.project(conversation_id, ctx, create=False)
+    if project is None:
+        raise ValueError("Repair references require an existing version project.")
+    if project.owner_user_id != ctx.user_id:
+        raise PermissionError("Repair references belong to another user.")
+    validate_persisted_payload(reference)
+    text = canonical(reference)
+    digest = sha256(text.encode()).hexdigest()
+    key = f"consolidation-reference:{stage}"
+    version = versions.save(
+        project,
+        f"{key}:{digest}",
+        SaveVersion(
+            kind="config",
+            logical_key=key,
+            source=SnapshotSource(text=text, filename="reference.json"),
+        ),
+        ctx,
+    )
+    if version.state != "ready" or not version.manifest.storage_ref:
+        raise ValueError("Repair reference snapshot was not completed.")
+    return {
+        "path": from_storage_api_path(version.manifest.storage_ref),
+        "artifact_id": version.id,
+        "sha256": digest,
+    }
 
 
 def conversation_has_work(snapshot: ConversationSnapshot) -> bool:
@@ -148,68 +188,25 @@ def plan_repair(
     command_id = f"{prefix}{digest}-{len(same) + 1}"
     path = repair_recipe_path(evidence, stage)
     stage_instruction = (
-        "在当前会话沙箱用 $PYROMIND_SDK_PYTHON 调用 "
-        "pyromind_common.platform.preparation.verify_pipeline_locally，"
-        "传入 PipelineOptions(mode='full', "
-        "replay_of_task_id=development_task.task_id, ...)、"
-        "files=LocalFiles(Path.cwd())、staging=StagingDirectory.mounted(独立运行目录)、"
-        "runtime_dir=Path.cwd() / "
-        "'.agents/skills/data-processing/scripts/preparation'、"
-        "run_id=本次独立 UUID、train_fields=train_input_fields、"
-        "train_uses_validation=(inputs.train_uses_validation "
-        "and not inputs.training_validation)。"
-        "通过原研发回执或 dataset_research_recipe 复用 pipeline、"
-        "model_profile 和 output_schema。"
-        "若有 dataset_research_scripts，按 artifact_id 调用 product_versions 的 read，"
-        "优先复用本次研发已登记的脚本版本。"
-        "用 prepare_script_path 接入实际执行的原始输入转换，用 sft_export_script_path "
-        "接入给最后一次成功 Train 生成输入的导出脚本。"
-        "train_development_input 给出该 Train 的工作流版本、读取节点和输入路径。"
-        "以实际绑定的文件为参照，核对导出脚本版本和字段；未知版本保持未知。"
-        "在沙箱先导出一行，对照 train_input_fields 核对字段、类型、图片与监督。"
-        "验证正式绑定给 Train 的同一份完整 JSONL，包括附加列；"
-        "编译器用 datasets.Dataset.from_list 复核整行。保持训练字段和图片顺序。"
-        "多模态 messages 中三个角色的 content 使用统一内容块结构。"
-        "若建表或图片、监督校验失败，先修正 Dataset 导出，再用同一配方验证两批。"
-        "inputs.training_validation 是 Train 已绑定的固定验证集，"
-        "保留在原 Train 工作流，本批全部用于训练。"
-        "Dataset 无需读取、复制或重新导出该文件，fixed_validation_path 填 None。"
-        "只有 Train 使用 Dataset 本批产出的验证集时才需批内切分，"
-        "此时每批至少两条，训练、验证文件都须非空。"
-        "Train 未绑定验证集时全批训练。"
-        "正式 Eval 集保持独立。"
-        "按已确认策略设置 batch_label_source（dataset 或 collection）。"
-        "从同一确认来源取两批互不重复的样本，每批 1–5 条，"
-        "分别准备独立的 input_path，保留样本身份和媒体。"
-        "保持 Project 原始输入形式。图片目录小样也作为目录传入，"
-        "由配方内的 prepare_script_path 生成 Manifest。"
-        "有合法的已封存 Tracer 样本时覆盖其实际输入布局。"
-        "在 /workspace/.pyromind-agent/<当前会话ID>/data_preparation/ 下"
-        "每次用不同 UUID。"
-        "已有当前证据且匹配配方的本地回执可复用，仅补齐缺少的小样。"
-        "本地 SDK 实际运行输入准备、处理、SFT 导出和 verifier。"
-        "本阶段只进行本地验证，不创建、重投或绑定任何平台任务。"
-        "对照研发任务和已确认的样本身份与标签策略，缺少业务决定时使用 ask_user。"
-        f"两批均成功后，将补丁保存到 {path}，"
-        "JSON 只含 evidence_sha256 和 dataset_local_runs；"
-        "dataset_local_runs 填 SDK 返回的两个绝对 Storage 路径（local-replay.json），"
-        "evidence_sha256 填下方本轮证据摘要。由编译器读取工具生成的回执。"
+        "复用 Dataset 成功的一步式配方和研发登记的输入准备、处理、导出脚本，"
+        "保持 source_batch 到训练数据的完整链路。只补齐版本路径、摘要、"
+        "source_batch 与每轮 output_uri 的替换位置。"
+        "Train 的固定验证集保留在 Train；本批全部训练时不增加批内切分。"
+        "此阶段仅静态核验，不运行数据处理、模型或两批小样。"
+        "真实输入输出在采用后的 Debug 验证。"
+        f"保存到 {path}，JSON 只含 evidence_sha256 和 dataset_runtime。"
         if stage == "dataset"
         else (
-            "优先复用研发任务的实际工作流和版本化评分资产。"
-            f"将运行配置保存到 {path}，JSON 只含 evidence_sha256 和 evaluator_runtime。"
-            "workflow 直接内联带 nodes、edges 的完整平台图。"
-            "用 workflow_bindings 或 workflow_templates 绑定 candidate_model 和"
-            " validation_dataset。命令模板要同时指定 command_binding_path。"
-            "output_uri 使用包含 {graph_run_id} 的 Storage JSON 报告文件路径，"
-            "不是研发任务目录。将同一路径绑定到 workflow，"
-            "artifact_selection 填 evaluation_report。"
-            "校验结果、分析说明和取证记录写在配方之外。"
-        )
-        if stage == "eval"
-        else (
-            "复用该研发任务的工作流、执行器端口和已归档的版本化资产。"
-            f"保存到 {path}，JSON 只含 evidence_sha256 和 train_runtime。"
+            "复用引用文件中的完整归档成功图，保留所有节点、连线、固定参数及版本化资产。"
+            "按 workflow-execution/references/replay-bindings.md 用"
+            " pyromind_common.platform.workflow_replay.prepare_replay_binding"
+            "声明 workflow_bindings/workflow_templates、original_inputs、"
+            "output_uri、artifact_selection 和 assets。原值代回必须还原原图。"
+            "用 replay_runtime_config 生成含 replay_binding 的运行配置。"
+            "已有 runtime_candidate 时直接复用。只填写绑定，不能重新生成流程。"
+            "固定训练验证集和 Eval 数据集沿用研发值，不改造成 Dataset 输出。"
+            f"保存到 {path}，JSON 只含 evidence_sha256 和 "
+            + ("evaluator_runtime。" if stage == "eval" else "train_runtime。")
         )
     )
     prompt = (
@@ -217,8 +214,12 @@ def plan_repair(
         "引用原研发任务和已有回执，在该阶段记录验证结果及产物。\n"
         + "\n".join(f"- {issue}" for issue in issues)
         + f"\n{stage_instruction}\n"
-        "可以在沙箱验证有界的小样，不得提交平台任务、部署或修改 Project。"
+        "仅静态核验工作流、绑定和资产摘要，不得运行模型、提交平台任务、"
+        "部署或修改 Project。"
         "使用本轮的输入绑定和独立输出目录，不得保存密钥；已有可验证的节点无需重写。"
+        "完整参考由 workflow_reference 指向不可变 JSON 文件。"
+        "在短脚本中用 json.loads(Path(workflow_reference['path']).read_text()) "
+        "读取并直接生成绑定文件；不要把源图打印、转抄到终端参数或回复。"
         "\n以下为该 Project 已核对的输入及资产引用。\n" + payload
     )
     if any(issue.startswith("dataset_policy_conflict") for issue in issues):

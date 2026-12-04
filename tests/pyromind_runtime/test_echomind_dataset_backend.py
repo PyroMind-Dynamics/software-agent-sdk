@@ -64,6 +64,30 @@ def test_dataset_backend_requires_both_platform_storage_outputs(
     assert client.close.call_count == 2
 
 
+@pytest.mark.parametrize("files", [{"train_messages.jsonl"}, {"val_messages.jsonl"}])
+def test_dataset_backend_checks_only_required_outputs(dataset_spec, monkeypatch, files):
+    client = Mock()
+    client.studio.get_task.return_value = SimpleNamespace(status="Succeeded")
+    monkeypatch.setattr(backend_module, "_client", lambda **_: client)
+    storage = Mock()
+    storage.list.return_value = files
+    monkeypatch.setattr(backend_module, "build_runtime_storage", lambda **_: storage)
+    spec = dataset_spec.model_copy(update={"required_outputs": ("train_messages",)})
+
+    result = PlatformDatasetWorkflowBackend().query_task(
+        task_id="1", spec=spec, request_context=None
+    )
+
+    if "train_messages.jsonl" in files:
+        assert result.status == "succeeded"
+        assert result.observed_output_files == ("train_messages.jsonl",)
+    else:
+        assert result.status == "failed"
+        assert result.failure_category == "validation"
+        assert "train_messages.jsonl" in result.message
+    storage.read.assert_not_called()
+
+
 def test_workflow_storage_preserves_browser_request_credentials(
     dataset_spec, monkeypatch
 ):

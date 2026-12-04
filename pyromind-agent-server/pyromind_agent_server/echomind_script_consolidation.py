@@ -18,9 +18,11 @@ from pyromind_agent_server.echomind_consolidation import (
     compilation_path,
     compile_consolidation,
     consolidation_context,
+    train_requires_batch_validation,
     validate_consolidation_stage,
 )
 from pyromind_agent_server.echomind_consolidation_references import (
+    _declared_runtime,
     _workflow_receipt,
     consolidation_evaluation_reference,
     consolidation_references,
@@ -29,7 +31,6 @@ from pyromind_agent_server.echomind_consolidation_replay import (
     DatasetReplayResult,
     dataset_recipe_runtime,
     train_reader_fields,
-    verify_dataset_replays,
     verify_local_dataset_replays,
 )
 from pyromind_agent_server.echomind_dataset_consolidation import extract_dataset_recipe
@@ -43,8 +44,9 @@ from pyromind_agent_server.echomind_storage import (
     write_model,
 )
 from pyromind_agent_server.echomind_train_runtime import TrainRuntimeError
+from pyromind_common.platform.workflow_replay import ReplayBinding
 from pyromind_runtime.application.consolidation_evidence import (
-    successful_dataset_recipe_runs,
+    ConsolidationStageEvidence,
 )
 from pyromind_runtime.application.sdk_execution_metadata import _verify_replay_command
 from pyromind_runtime.application.versions import Versions
@@ -69,16 +71,6 @@ class ConsolidationCompilation(BaseModel):
     ) -> ConsolidationReview:
         if self.evidence_sha256 != context.evidence_sha256:
             raise ValueError("执行方案的研发证据已改变，请重新生成。")
-        if self.proposal is not None and (
-            self.dataset_replay is None
-            or self.dataset_replay.train_reader_probes is None
-        ):
-            return ConsolidationReview(
-                context=context,
-                proposal_path=context.proposal_path,
-                issue="历史方案缺少 Train 整行读取验证，请重新生成执行方案后采用。",
-                assets=self.assets,
-            )
         proposal = self.proposal
         return ConsolidationReview(
             context=context,
@@ -130,14 +122,74 @@ def save_script_compilation(
         return review
 
 
-def _select_eval_runtime(
-    authored: JsonObject | None, reference: JsonObject
-) -> tuple[JsonObject | None, object]:
+def _select_eval_runtime(reference: JsonObject) -> tuple[JsonObject | None, object]:
     candidate = reference.get("runtime_candidate")
-    generated = candidate if isinstance(candidate, dict) else None
-    if reference.get("standard_sdk") is not True and authored is not None:
-        return authored, None
-    return generated, reference.get("runtime_blocker")
+    return (
+        candidate if isinstance(candidate, dict) else None,
+        reference.get("runtime_blocker"),
+    )
+
+
+def _research_runtime_reference(
+    store: FileProductStore,
+    stage: ConsolidationStageEvidence,
+    conversation: str,
+    reference: JsonObject,
+    supplied: JsonObject | None,
+    read_asset: Callable[[str], bytes] | None,
+    request_context: RequestContext,
+) -> JsonObject:
+    if supplied is None:
+        return reference
+    retained = {
+        key: value
+        for key, value in reference.items()
+        if key
+        not in {
+            "runtime_candidate",
+            "runtime_blocker",
+            "runtime_blocker_code",
+            "assets",
+        }
+    }
+    if supplied.get("replay_binding") is None:
+        return {
+            **retained,
+            "standard_sdk": True,
+            "runtime_blocker_code": "workflow_binding_required",
+            "runtime_blocker": "请为成功研发原图补充显式绑定声明，无需重写工作流。",
+        }
+    try:
+        receipt = _workflow_receipt(
+            tuple(store.load_workflow_execution_requests().values()),
+            stage,
+            conversation,
+        )
+        declaration = ReplayBinding.model_validate(supplied.get("replay_binding"))
+        if f"sha256:{declaration.workflow_sha256}" != stage.definition_sha256:
+            raise ValueError("工作流绑定声明与所选研发任务不一致。")
+        declared = _declared_runtime(
+            receipt.model_copy(update={"replay_binding": declaration}),
+            read_asset=read_asset,
+        )
+        expected = declared.get("runtime_candidate")
+        if isinstance(expected, dict):
+            execution = dict(expected)
+            authored = dict(supplied)
+            for field in ("wandb_credential_task_id", "dataflow_credential_task_id"):
+                credential = execution.pop(field, None)
+                if authored.pop(field, credential) != credential:
+                    raise ValueError("工作流凭据引用与所选研发任务不一致。")
+            if authored != execution:
+                raise ValueError("工作流执行字段与原图绑定声明不一致。")
+        return {**retained, **declared}
+    except ValueError as exc:
+        return {
+            **retained,
+            "standard_sdk": True,
+            "runtime_blocker_code": "workflow_binding_invalid",
+            "runtime_blocker": _configuration_error(exc, request_context),
+        }
 
 
 def build_script_compilation(
@@ -162,6 +214,7 @@ def build_script_compilation(
         approved_project=context.approved_project,
         versions=versions,
         request_context=request_context,
+        read_asset=read_replay_file,
     )
     dataset = _workflow_receipt(
         tuple(store.load_workflow_execution_requests().values()),
@@ -183,14 +236,17 @@ def build_script_compilation(
         except (ValueError, TrainRuntimeError, TypeError):
             research_receipt = None
     train = references.get("train")
-    candidate = train.get("runtime_candidate") if isinstance(train, dict) else None
-    train_runtime = (
-        supplied.train_runtime
-        if supplied.train_runtime is not None
-        else candidate
-        if isinstance(candidate, dict)
-        else None
+    train = _research_runtime_reference(
+        store,
+        evidence.train,
+        evidence.conversation_id,
+        train if isinstance(train, dict) else {},
+        supplied.train_runtime,
+        read_replay_file,
+        request_context,
     )
+    candidate = train.get("runtime_candidate") if isinstance(train, dict) else None
+    train_runtime = candidate if isinstance(candidate, dict) else None
     train_fields = train_reader_fields(train_runtime or {})
     if supplied.dataset_local_runs:
         replay = verify_local_dataset_replays(
@@ -201,43 +257,51 @@ def build_script_compilation(
             train_fields=train_fields,
         )
     else:
-        replay = verify_dataset_replays(
-            context,
-            successful_dataset_recipe_runs(store, evidence),
+        replay = DatasetReplayResult()
+    dataset_reference = references.get("dataset")
+    dataset_reference = dataset_reference if isinstance(dataset_reference, dict) else {}
+    dataset_runtime = replay.runtime or supplied.dataset_runtime or research_runtime
+    if (
+        supplied.dataset_runtime is not None
+        and supplied.dataset_runtime != research_runtime
+    ):
+        dataset_reference = _research_runtime_reference(
+            store,
+            evidence.dataset,
+            evidence.conversation_id,
+            dataset_reference,
+            supplied.dataset_runtime,
             read_replay_file,
-            check_replay,
-            train_fields=train_fields,
+            request_context,
         )
-        if replay.proof is None and dataset.dataset_recipe is None:
-            replay = DatasetReplayResult()
-    dataset_runtime = (
-        replay.runtime if replay.runtime is not None else supplied.dataset_runtime
-    )
-    using_research_recipe = dataset_runtime is None and research_runtime is not None
-    if using_research_recipe:
-        dataset_runtime = research_runtime
+        candidate = dataset_reference.get("runtime_candidate")
+        dataset_runtime = candidate if isinstance(candidate, dict) else None
+    elif dataset_runtime is None:
+        candidate = dataset_reference.get("runtime_candidate")
+        dataset_runtime = candidate if isinstance(candidate, dict) else None
     source = extract_dataset_recipe(
         archive_workflow=dataset.workflow,
         source_batch=context.source_batch,
         reviewed_runtime=dataset_runtime,
         conversation_id=evidence.conversation_id,
     )
-    evaluator = (
-        consolidation_evaluation_reference(
-            versions,
-            evidence,
-            request_context,
-            store=store,
-            read_asset=read_replay_file,
-            approved_base_model=context.base_model,
-        )
-        if supplied.evaluator_runtime is None
-        or evidence.eval.source == "workflow_execution_request"
-        else {}
+    evaluator = consolidation_evaluation_reference(
+        versions,
+        evidence,
+        request_context,
+        store=store,
+        read_asset=read_replay_file,
     )
-    eval_runtime, eval_blocker = _select_eval_runtime(
-        supplied.evaluator_runtime, evaluator
+    evaluator = _research_runtime_reference(
+        store,
+        evidence.eval,
+        evidence.conversation_id,
+        evaluator,
+        supplied.evaluator_runtime,
+        read_replay_file,
+        request_context,
     )
+    eval_runtime, eval_blocker = _select_eval_runtime(evaluator)
     candidates: dict[ConsolidationStageName, JsonObject | None] = {
         "dataset": source.runtime,
         "train": train_runtime,
@@ -247,8 +311,15 @@ def build_script_compilation(
         research_receipt.assets if research_receipt is not None else source.assets
     )
     assets: JsonObject = {
-        "dataset": [asset.model_dump(mode="json") for asset in dataset_assets],
+        "dataset": dataset_reference.get("assets")
+        or [asset.model_dump(mode="json") for asset in dataset_assets],
         "eval": evaluator.get("assets", {}),
+        "train": train.get("assets", {}),
+        "research_workflows": {
+            "dataset": dataset_reference,
+            "train": train,
+            "eval": evaluator,
+        },
         "train_input_fields": dict(train_fields),
         "train_development_input": train.get("development_input")
         if isinstance(train, dict)
@@ -256,7 +327,6 @@ def build_script_compilation(
     }
     if research_receipt is not None:
         assets["dataset_research_recipe"] = research_receipt.model_dump(mode="json")
-    dataset_reference = references.get("dataset")
     if isinstance(dataset_reference, dict) and (
         scripts := dataset_reference.get("research_scripts")
     ):
@@ -296,38 +366,7 @@ def build_script_compilation(
         if stage == "dataset" and any(b.stage == stage for b in blockers):
             continue
         if stage == "dataset" and replay.blocker:
-            blocker = replay.blocker
-            if using_research_recipe and blocker.code == "dataset_replay_required":
-                blocker = blocker.model_copy(
-                    update={
-                        "message": f"完整配方已读取，待本地换批验证。{blocker.message}"
-                    }
-                )
-            blockers.append(blocker)
-            continue
-        if (
-            stage == "dataset"
-            and candidate is not None
-            and (
-                replay.proof is None
-                or (
-                    supplied.dataset_runtime is not None
-                    and supplied.dataset_runtime != replay.runtime
-                )
-            )
-        ):
-            blockers.append(
-                ConsolidationBlocker(
-                    stage=stage,
-                    code="dataset_replay_required",
-                    message=(
-                        "完整配方已读取，待本地换批验证。"
-                        if using_research_recipe
-                        else "候选配方待验证。"
-                    )
-                    + "请在会话沙箱中用独立小样验证实际交付文件。",
-                )
-            )
+            blockers.append(replay.blocker)
             continue
         if candidate is None:
             if (
@@ -346,45 +385,39 @@ def build_script_compilation(
                         ),
                     )
                 )
-            elif stage == "dataset" and source.blockers:
+            elif (
+                stage == "dataset"
+                and dataset_reference.get("runtime_blocker_code") is None
+                and source.blockers
+            ):
                 blockers.extend(source.blockers)
             else:
+                reference = {
+                    "dataset": dataset_reference,
+                    "train": train,
+                    "eval": evaluator,
+                }.get(stage, {})
+                code = reference.get("runtime_blocker_code")
                 blockers.append(
                     ConsolidationBlocker(
                         stage=stage,
-                        code="recipe_required",
-                        message=problems[stage],
+                        code=code if isinstance(code, str) else "recipe_required",
+                        message=_error_text(
+                            reference.get("runtime_blocker"),
+                            request_context,
+                            problems[stage],
+                        ),
                     )
                 )
             continue
         try:
-            rendered = validate_consolidation_stage(project, context, stage, candidate)
+            validate_consolidation_stage(project, context, stage, candidate)
         except (ValueError, RuntimeError, TypeError) as exc:
             blockers.append(
                 ConsolidationBlocker(
                     stage=stage,
                     code="binding_invalid",
                     message=_configuration_error(exc, request_context),
-                )
-            )
-            continue
-        if (
-            stage == "train"
-            and rendered is not None
-            and replay.proof
-            and (
-                not train_fields
-                or train_reader_fields({"workflow": rendered}) != train_fields
-            )
-        ):
-            blockers.append(
-                ConsolidationBlocker(
-                    stage=stage,
-                    code="train_consumer_unsupported",
-                    message=(
-                        "本次回放校验 messages SFT。"
-                        "当前 Train 读取器或字段映射不同，请核对消费契约。"
-                    ),
                 )
             )
             continue
@@ -395,7 +428,7 @@ def build_script_compilation(
             status="ready" if stage in verified else "blocked",
             verification=(
                 "replayed"
-                if stage == "dataset" and stage in verified
+                if stage == "dataset" and stage in verified and replay.proof
                 else "static"
                 if stage in verified
                 else None
@@ -420,11 +453,27 @@ def build_script_compilation(
             blockers=tuple(blockers),
             assets=assets,
         )
-    assert replay.proof is not None
+    dataset_node = next(node for node in project.graph.nodes if node.type == "dataset")
+    policy = replay.proof or research_receipt
+    label_source = (
+        policy.batch_label_source
+        if policy
+        else dataset_node.config.get("batch_label_source")
+    )
+    if label_source not in (None, "dataset", "collection"):
+        raise ValueError(
+            "Dataset label source must match the confirmed Project policy."
+        )
     proposal = ConsolidationProposal(
-        batch_label_source=replay.proof.batch_label_source,
-        batch_validation_source=replay.proof.batch_validation_source,
-        fixed_validation_path=replay.proof.fixed_validation_path,
+        batch_label_source=label_source,
+        batch_validation_source=(
+            "none"
+            if not train_requires_batch_validation(context, verified["train"])
+            else "fixed"
+            if policy and policy.fixed_validation_path
+            else "batch"
+        ),
+        fixed_validation_path=(policy.fixed_validation_path if policy else None),
         evidence_sha256=context.evidence_sha256,
         dataset_runtime=verified["dataset"],
         train_runtime=verified["train"],

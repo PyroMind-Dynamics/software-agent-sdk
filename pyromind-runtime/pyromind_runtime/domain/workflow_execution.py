@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from pyromind_common.platform.workflow_replay import ReplayBinding
 from pyromind_runtime.domain.base import ContractModel
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.task_correlation import TaskCorrelation
@@ -74,6 +75,9 @@ class WorkflowExecutionRequest(ContractModel):
     fingerprint: str = Field(min_length=1)
     workflow: JsonObject
     dataset_recipe: DatasetRecipeReceipt | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    replay_binding: ReplayBinding | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     evaluation_node_code: str | None = Field(

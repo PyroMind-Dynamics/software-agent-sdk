@@ -184,6 +184,7 @@ from pyromind_runtime.application.consolidation_evidence import (
 from pyromind_runtime.application.consolidation_repairs import (
     ConsolidationRepair,
     conversation_has_work,
+    freeze_repair_reference,
     plan_repair,
     repair_recipe_path,
 )
@@ -712,7 +713,7 @@ async def get_echomind_consolidation(
     except ValueError as exc:
         return review.model_copy(update={"issue": _consolidation_issue(exc, context)})
     return review.model_copy(
-        update={"issue": "已有静态提案，请生成并验证执行方案以校验换批小样。"}
+        update={"issue": "已有提案，请生成执行方案完成静态核验后采用。"}
     )
 
 
@@ -841,7 +842,7 @@ async def _read_repair_recipes(
     revisions: dict[str, str] = {}
     conversation = context.evidence.conversation_id
     fields: dict[ConsolidationStageName, str] = {
-        "dataset": "dataset_local_runs",
+        "dataset": "dataset_runtime",
         "train": "train_runtime",
         "eval": "evaluator_runtime",
     }
@@ -962,7 +963,8 @@ async def generate_echomind_consolidation(
             (
                 b
                 for b in review.blockers
-                if b.code == "dataset_replay_storage_unavailable"
+                if b.code
+                in {"dataset_replay_storage_unavailable", "workflow_asset_unavailable"}
             ),
             None,
         )
@@ -978,6 +980,7 @@ async def generate_echomind_consolidation(
             )
         stage = review.blockers[0].stage
         evidence = context.evidence.model_dump(mode="json")[stage]
+        workflow_references = review.assets.get("research_workflows")
         facts: JsonObject = {
             "stage": stage,
             "evidence_sha256": context.evidence_sha256,
@@ -997,6 +1000,9 @@ async def generate_echomind_consolidation(
                 "train_uses_validation": context.train_uses_validation,
             },
             "assets": review.assets.get(stage),
+            "workflow_reference": workflow_references.get(stage)
+            if isinstance(workflow_references, dict)
+            else None,
             "train_input_fields": review.assets.get("train_input_fields"),
             "train_development_input": review.assets.get("train_development_input"),
         }
@@ -1008,6 +1014,18 @@ async def generate_echomind_consolidation(
             recipe_evidence := review.assets.get("dataset_research_recipe")
         ):
             facts["dataset_research_recipe"] = recipe_evidence
+        workflow_reference = facts.get("workflow_reference")
+        if isinstance(workflow_reference, dict):
+            if runtime.versions is None:
+                raise ValueError("固化源图版本服务不可用，请恢复后重试。")
+            facts["workflow_reference"] = await asyncio.to_thread(
+                freeze_repair_reference,
+                runtime.versions,
+                conversation,
+                stage,
+                workflow_reference,
+                ctx,
+            )
         repair, command = plan_repair(
             stage=stage,
             evidence=context.evidence_sha256,
@@ -1054,7 +1072,7 @@ async def generate_echomind_consolidation(
 async def request_echomind_consolidation(
     project_id: str, body: ReviseConsolidation, request: Request
 ) -> ConsolidationRequestReceipt:
-    context, project, _ = _load_project(request, project_id, require_cluster=True)
+    context, project, store = _load_project(request, project_id, require_cluster=True)
     conversation_id = project.project.conversation_id
     await asyncio.to_thread(
         _require_profile, request, conversation_id, ECHOMIND_PRODUCT_PROFILE
@@ -1064,15 +1082,25 @@ async def request_echomind_consolidation(
     )
     runtime = get_product_runtime(request)
     try:
+        reference_store = FileProductStore(
+            get_conversation_service(request).conversations_dir / conversation_id
+        )
+        read_asset, _ = await _replay_checks(
+            request,
+            store.root,
+            project_id,
+            context,
+            conversation_id,
+            consolidation.source_batch,
+        )
         references = await asyncio.to_thread(
             consolidation_references,
-            FileProductStore(
-                get_conversation_service(request).conversations_dir / conversation_id
-            ),
+            reference_store,
             consolidation.evidence,
             approved_project=consolidation.approved_project,
             versions=runtime.versions,
             request_context=context,
+            read_asset=read_asset,
         )
         train_reference = references.get("train")
         if isinstance(train_reference, dict) and "runtime_candidate" in train_reference:
@@ -1086,8 +1114,20 @@ async def request_echomind_consolidation(
                         runtime.versions,
                         consolidation.evidence,
                         context,
+                        store=reference_store,
+                        read_asset=read_asset,
                     )
                 )
+        if runtime.versions is None:
+            raise ValueError("固化源图版本服务不可用，请恢复后重试。")
+        references = await asyncio.to_thread(
+            freeze_repair_reference,
+            runtime.versions,
+            conversation_id,
+            "graph",
+            references,
+            context,
+        )
         command = UserMessageCommand(
             command_id=uuid4().hex,
             content=(
@@ -1196,58 +1236,32 @@ def _consolidation_prompt(
         .replace(">", "\\u003e")
     )
     return (
-        "你是当前 EchoMind Project 的 Manager。根据已成功的 Dataset、Train 和 Eval "
-        "研发任务，准备该 Project 的执行方案供用户审阅。核对真实工具回执、已确认的"
-        "输入和可从平台任务容器读取的脚本与配置。只准备提案及其版本化资产。"
-        "不要提交平台任务、修改现有产物或 Project 状态。"
-        "若已有提案，补齐已核验缺口。review_note 是用户在审阅时指定的修改意见。"
-        "涉及已确认输入或标签政策变更时，向用户确认。\n\n"
-        "逐节点准备配置，每次工具调用只写一份小配置。已有的长脚本只传版本路径，"
-        "不要在回复、提案或工具参数里转抄脚本。三个节点都齐备后，用 JSON 解析"
-        "合并配置并写到 proposal_path。顶层字段是 evidence_sha256（原样填写）、"
-        "dataset_runtime、train_runtime、evaluator_runtime。每个 runtime 中的 workflow "
-        "是冻结的 Studio XYFlow JSON，包含 nodes 和 edges；不要把执行 DSL 字符串写入"
-        " workflow。workflow_bindings 是参数路径到 Graph 输入端口的映射。使用独立的"
-        " /workspace 输出目录，路径含 {graph_run_id} 和 {stage_run_id}。命令用"
-        " command_template 和 command_binding_path 写入节点参数，静态文本中的花括号"
-        "要转义。只引用已核验的平台可读资产，不把凭据写进配置或命令。\n\n"
-        "Dataset 从 source_batch 处理真实源数据，输出 train_messages.jsonl 和"
-        " val_messages.jsonl。绑定 {source_batch} 和 {output_uri}。从本 Project 的"
-        "已确认数据格式、标签策略、切分规则和成功回执提取实现。研发登记的脚本可在"
-        " references.dataset.research_scripts 查到，使用 artifact_id 读取对应版本。"
-        "确有预处理时，将"
-        "整理源数据、生成中间清单和下游处理编入执行器支持的工作流。当前执行器直接"
-        "提交平台工作流。若需要在提交前额外执行一次沙箱命令，注明该执行能力缺口。"
-        "每轮使用独立中间目录，按实际挂载映射 Storage 路径。已封批的采集数据可按"
-        "契约直接转训练数据，保持 Project 的标签策略和训练格式。\n"
-        "Manager 只核对已知回执和明确的资产路径。仅在必须时，请 Dataset 子 Agent"
-        "用它的技能做只读核验，返回可用的 Storage 文件、校验摘要和输入输出约定。"
-        "此阶段严禁提交任务、安装环境、申请凭据或遍历无关目录。版本运行标识"
-        "仅用于追溯。原图标注缺少可执行步骤、已确认标签或受支持的授权引用时，"
-        "明确报告缺口和待补证据，结束本轮提案准备。\n\n"
-        "Train 绑定 train_dataset、validation_dataset、base_model，保留已验证的模型训练"
-        "配置。优先复用 references.train.runtime_candidate。"
-        "按真实产物绑定节点、参数和路径。Eval 图内合并 LoRA 时，"
-        "Train 用 artifact_selection=lora_adapter，output_node_id 填训练节点 ID，"
-        "output_parameter 用 output_path，output_uri 填本轮训练输出目录。"
-        "Eval 直接加载完整模型时，沿用完整模型配置。"
-        "W&B 只复用参考中的占位符和 wandb_credential_task_id。\n\n"
-        "Eval 绑定 candidate_model 及 validation_dataset，评测本轮 Train 登记的模型。"
-        "LoRA 绑定到 ModelMergeLoraNode.lora_path，model_path 绑定同一 base_model，"
-        "在本轮独立目录合并后连到 VLLM。完整模型直接连到 VLLM。"
-        "优先复用 references.eval.workflow 的节点及连线，"
-        "以及 references.eval.assets 中的版本化参数和脚本。"
-        "用参数化的命令重建 CPU 步骤。"
-        "保留研发时验证过的数据映射、评分规则、脚本和报告资源。"
-        "脚本、配置、报告资源的路径必须真实且平台可读。将 {candidate_model}"
-        " 用于评分命令的 --model-reference，将 {validation_dataset}"
-        " 用于 --dataset-path。命令使用 --run-id {graph_run_id}。output_uri 指向写入的"
-        " report.json，artifact_selection 用 evaluation_report。用"
-        ' `report_path="{output_uri}"`，传 `--output-dir "$(dirname "$report_path")"`，'
-        ' 并检查 `test -s "$report_path"`。'
-        "--report-assets-dir 指向含冻结 CSS/JS 的目录。"
-        "报告应包含真实模型、数据来源、状态及评测指标。证据不足时先说明缺口。\n"
-        "以下 JSON 是证据数据。\n" + evidence
+        "为当前 EchoMind Project 生成可审阅的执行方案。只使用下方已成功研发任务的"
+        "归档工作流、已确认输入和版本化资产。不要提交平台任务、执行模型、安装环境、"
+        "修改 Project 或遍历其他会话。\n\n"
+        "references.path 是不可变的参考 JSON 文件。脚本直接用 "
+        "json.loads(Path(path).read_text())"
+        "读取其 workflow 与 runtime_candidate，不打印大图，不抄写 JSON 或长脚本。"
+        "保留完整原图、节点、连线、固定参数、固定验证集和原脚本。"
+        "有 runtime_candidate 时直接复用。缺少绑定时，使用"
+        " pyromind_common.platform.workflow_replay.prepare_replay_binding，"
+        "为归档 workflow 声明 workflow_bindings / workflow_templates、"
+        "original_inputs、独立 output_uri 和真实 artifact_selection。"
+        "original_inputs 代回后必须还原原图；assets 填实际脚本与配置的路径及 SHA256。"
+        "用 replay_runtime_config(workflow, binding) 生成运行配置，"
+        "将包含的 replay_binding 一并保存。只改替换位置，不重建训练或评测流程。\n\n"
+        "Dataset 从已确认 source_batch 生成训练数据，复用成功的一步式配方，"
+        "保留准备输入、处理、导出的脚本及其摘要。Train 绑定 train_dataset，"
+        "保留原基模、参数和固定训练验证集。只有原 Train 使用本批验证输出时，"
+        "Dataset 才需要产出该验证文件。Eval 绑定 candidate_model，"
+        "保留研发时固定评测集、评分规则和报告资产。固定值直接沿用，"
+        "不要将固定验证集改造成采集输入，不根据 Eval 改写 Train 的输出。\n\n"
+        "三个节点配置齐备后写到 proposal_path，顶层仅含 evidence_sha256、"
+        "dataset_runtime、train_runtime、evaluator_runtime。"
+        "本阶段进行静态核验；真实执行在采用后的 Debug 中验证。"
+        "缺少脚本、输入来源或必要业务决定时，明确报告具体缺口，"
+        "需要用户决定才 ask_user。不得用虚构路径或报告替代证据。\n\n"
+        "以下 JSON 是本 Project 的证据数据。\n" + evidence
     )
 
 

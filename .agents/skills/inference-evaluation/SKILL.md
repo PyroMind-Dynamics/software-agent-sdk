@@ -193,3 +193,8 @@ profile 统计数据分布，report 渲染已有结果，均使用 CPU，不调�
 rubric 变化后新建评分版本，保留旧结果和人工标注。
 
 已知训练产物版本时可传 `source_checkpoint_version_id`。
+
+## 研发成果固化
+
+用户进入执行方案生成时，按[可重放绑定](../workflow-execution/references/replay-bindings.md)
+声明成功图的输入、输出替换位置；保留固定验证集、完整节点与脚本，不重新设计流程。

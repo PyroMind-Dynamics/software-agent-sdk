@@ -6,6 +6,7 @@ import json
 import re
 import shlex
 from collections.abc import Callable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from importlib.metadata import version
 from io import BytesIO
@@ -139,23 +140,13 @@ def dataset_recipe_runtime(
     *,
     credential_task_id: str,
 ) -> JsonObject:
-    config = _cpu_config(workflow)
-    parameters = {k: v for k, v in config.items() if k not in {"command", "param"}}
-    parameters["command"] = ""
+    frozen = deepcopy(workflow)
+    command_config = _cpu_config(frozen)
+    command_config["command"] = recipe.command_template
     if recipe.uses_labeling_gateway:
-        parameters["param"] = "DF_API_KEY"
+        command_config["param"] = "DF_API_KEY"
     runtime: JsonObject = {
-        "workflow": {
-            "nodes": [
-                {
-                    "id": "1",
-                    "type": "default",
-                    "position": {"x": 0, "y": 0},
-                    "data": {"nodeType": "CustomCommandCPUNode", "config": parameters},
-                }
-            ],
-            "edges": [],
-        },
+        "workflow": frozen,
         "command_binding_path": "nodes[0].data.config.command",
         "command_template": recipe.command_template,
         "output_uri": f"/workspace/.pyromind-agent/{context.evidence.conversation_id}"
@@ -422,12 +413,16 @@ def _replay_key(
         lambda match: "\0" + normalized[match[0]] + "\0",
         command,
     )
+    semantic_runtime = deepcopy(runtime)
+    workflow = semantic_runtime.get("workflow")
+    assert isinstance(workflow, dict)
+    _cpu_config(workflow)["command"] = ""
     return canonical_sha256(
         {
             "runtime": {
                 **{
                     k: v
-                    for k, v in runtime.items()
+                    for k, v in semantic_runtime.items()
                     if k != "dataflow_credential_task_id"
                 },
                 "command_template": command,

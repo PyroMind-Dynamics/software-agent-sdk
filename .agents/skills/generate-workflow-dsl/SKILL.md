@@ -90,3 +90,8 @@ Reference 路径相对本 `SKILL.md` 所在目录；按 `<available_skills>` 的
 使用校验 Tool content 提供的 `validated_workflow_path` 实际图文件调用 SDK。
 
 最终简述所选节点、关键输入、参数依据和校验结果；说明影响执行的假设及未验证项，不复述完整 DSL。训练效果由独立评测报告判断。
+
+## 研发成果固化
+
+用户进入执行方案生成时，按[可重放绑定](../workflow-execution/references/replay-bindings.md)
+声明成功图的输入、输出替换位置；保留固定验证集、完整节点与脚本，不重新设计流程。

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -19,6 +21,7 @@ from pyromind_agent_server.echomind_projects import (
 from pyromind_agent_server.echomind_runtime_contracts import (
     RuntimeCredentialUnavailableError,
     RuntimeStageContext,
+    RuntimeSubmissionNotAttemptedError,
 )
 from pyromind_agent_server.echomind_storage import canonical_sha256
 from pyromind_agent_server.echomind_train_backend import PlatformTrainWorkflowBackend
@@ -282,6 +285,41 @@ def test_platform_train_backend_requires_owner_credentials(monkeypatch):
             spec=spec,
             request_context=None,
         )
+
+
+@pytest.mark.parametrize("asset", [b"frozen script", b"changed script", None])
+def test_platform_submission_checks_frozen_assets_before_create(monkeypatch, asset):
+    client = _FakeClient()
+    monkeypatch.setattr(backend_module, "_client", lambda **_: client)
+    submit = Mock(return_value=SimpleNamespace(task_id="verified-task"))
+    monkeypatch.setattr(backend_module, "submit_workflow_task", submit)
+    storage = Mock()
+    if asset is None:
+        storage.read.side_effect = OSError("temporarily unavailable")
+    else:
+        storage.read.return_value = asset
+    monkeypatch.setattr(backend_module, "build_runtime_storage", lambda **_: storage)
+    spec = TrainWorkflowSpec(
+        task_name="asset-verified-task",
+        conversation_id="conversation-1",
+        cluster="us-west-1#pre",
+        workflow={"nodes": [], "edges": []},
+        asset_sha256={
+            "/workspace/scripts/train.py": hashlib.sha256(b"frozen script").hexdigest()
+        },
+    )
+    backend = PlatformTrainWorkflowBackend()
+    if asset == b"frozen script":
+        assert (
+            backend.submit_workflow(spec=spec, request_context=None) == "verified-task"
+        )
+        submit.assert_called_once()
+    else:
+        with pytest.raises(RuntimeSubmissionNotAttemptedError) as failure:
+            backend.submit_workflow(spec=spec, request_context=None)
+        assert failure.value.failure_category == ("validation" if asset else None)
+        submit.assert_not_called()
+    storage.read.assert_called_once_with("/scripts/train.py")
 
 
 def test_platform_train_backend_waits_for_workflow_path_credentials():

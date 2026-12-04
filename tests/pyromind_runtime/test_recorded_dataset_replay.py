@@ -14,7 +14,11 @@ import pytest
 from starlette.requests import Request
 
 from harness_adapter.pi_adapter.actor_replay import RecordedActorReplayReader
-from harness_adapter.pi_adapter.actor_workspace import ActorTransport, ActorWorkspace
+from harness_adapter.pi_adapter.actor_workspace import (
+    ActorStartupUnconfirmed,
+    ActorTransport,
+    ActorWorkspace,
+)
 from harness_adapter.pi_adapter.adapter import PiAdapter
 from harness_adapter.pi_adapter.fixed_actor import FixedActorExecutionManager
 from harness_adapter.pi_adapter.persistence import PiSessionFiles, _atomic_json
@@ -261,6 +265,7 @@ def test_actor_file_fallback_rejects_changes_since_the_initial_digest(
     [
         ("transport", True),
         ("timeout", True),
+        ("unconfirmed", False),
         (502, True),
         ("exec404", True),
         (401, False),
@@ -282,6 +287,8 @@ def test_actor_inspection_retries_only_recoverable_read_only_execution_failures(
         error = httpx.ConnectError("connection reset")
     elif failure == "timeout":
         error = TimeoutError("response timed out")
+    elif failure == "unconfirmed":
+        error = ActorStartupUnconfirmed("a" * 32, httpx.ReadTimeout("response lost"))
     else:
         status = failure if isinstance(failure, int) else 404
         if failure == "persistent":
@@ -311,10 +318,30 @@ def test_actor_inspection_retries_only_recoverable_read_only_execution_failures(
     if recovers:
         assert reader.read("/.pyromind-agent/self/script.py") == content
     else:
-        with pytest.raises(EvaluationStorageUnavailableError):
+        with pytest.raises(EvaluationStorageUnavailableError) as caught:
             reader.read("/.pyromind-agent/self/script.py")
+        assert caught.value.__cause__ is error
         read.assert_not_called()
     assert attempts == (2 if recovers or failure == "persistent" else 1)
+
+
+@pytest.mark.parametrize("operation", ["materialize", "pcb"])
+def test_actor_batch_commands_do_not_retry_unconfirmed_startup(operation, replay_actor):
+    reader, execute, _, _ = replay_actor
+    error = ActorStartupUnconfirmed("a" * 32, httpx.ReadTimeout("response lost"))
+    execute.side_effect = error
+    with pytest.raises(EvaluationStorageUnavailableError) as caught:
+        if operation == "materialize":
+            reader.materialize_sample_batch(
+                source_path="/datasets/source",
+                output_root="/.pyromind-agent/self/project-batches/batch",
+                offset=0,
+                limit=5,
+            )
+        else:
+            reader.select_pcb_groups("/datasets/images", "/datasets/val.jsonl", 0)
+    assert caught.value.__cause__ is error
+    execute.assert_called_once()
 
 
 @pytest.mark.parametrize("code", [44, 2])
@@ -369,7 +396,7 @@ def test_actor_verification_pages_large_output_and_cleans_private_spool(
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("failure", ["exit", "timeout", "transport"])
+@pytest.mark.parametrize("failure", ["exit", "timeout", "transport", "unconfirmed"])
 def test_actor_verification_preserves_failures_and_always_cleans_spool(
     failure, replay_actor, tmp_path, monkeypatch
 ):
@@ -394,8 +421,16 @@ def test_actor_verification_preserves_failures_and_always_cleans_spool(
                 raise httpx.ReadTimeout("response lost")
             if failure == "timeout":
                 return result.model_copy(update={"timeout_occurred": True})
+            if failure == "unconfirmed":
+                raise ActorStartupUnconfirmed(
+                    "a" * 32, httpx.ReadTimeout("response lost")
+                )
         elif failure == "transport":
             raise ValueError("Invalid cleanup response")
+        elif failure == "unconfirmed":
+            raise ActorStartupUnconfirmed(
+                "b" * 32, httpx.ReadTimeout("cleanup response lost")
+            )
         return result
 
     execute.side_effect = fail
@@ -405,11 +440,43 @@ def test_actor_verification_preserves_failures_and_always_cleans_spool(
     if failure == "exit":
         assert reader.verify_splits(paths) == (7, "", "verification failed\n")
     else:
-        with pytest.raises(EvaluationStorageUnavailableError):
+        with pytest.raises(EvaluationStorageUnavailableError) as caught:
             reader.verify_splits(paths)
+        if failure == "unconfirmed":
+            assert isinstance(caught.value.__cause__, ActorStartupUnconfirmed)
+            assert caught.value.__cause__.run_id == "a" * 32
     assert execute.call_count == 2
     assert execute.call_args.args[0].startswith("rm -f -- /tmp/")
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("code", [0, 7])
+def test_actor_verification_keeps_result_when_cleanup_startup_is_unconfirmed(
+    code, replay_actor, monkeypatch
+):
+    reader, execute, _, _ = replay_actor
+    execute.side_effect = [
+        CommandResult(
+            command="verify",
+            exit_code=code,
+            stdout="",
+            stderr="verification detail",
+            timeout_occurred=False,
+        ),
+        ActorStartupUnconfirmed("a" * 32, httpx.ReadTimeout("cleanup response lost")),
+    ]
+    read = Mock(return_value=b"verified output")
+    monkeypatch.setattr(RecordedActorReplayReader, "_read_mounted_bytes", read)
+    paths = DatasetReplayPaths(
+        "/datasets/approved", "/datasets/b", "/.pyromind-agent/self/out"
+    )
+    assert reader.verify_splits(paths) == (
+        code,
+        "verified output" if code == 0 else "",
+        "verification detail",
+    )
+    assert execute.call_count == 2
+    assert read.call_count == (1 if code == 0 else 0)
 
 
 def test_actor_verification_rejects_oversized_output_and_cleans_spool(

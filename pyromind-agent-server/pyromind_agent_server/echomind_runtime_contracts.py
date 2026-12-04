@@ -29,6 +29,12 @@ class RuntimeCredentialUnavailableError(RuntimeError):
 class RuntimeSubmissionNotAttemptedError(RuntimeError):
     """The executor failed before it could send a create request."""
 
+    def __init__(
+        self, message: str, *, failure_category: Literal["validation"] | None = None
+    ) -> None:
+        super().__init__(message)
+        self.failure_category = failure_category
+
 
 def utc_now() -> datetime:
     return datetime.now(UTC)

@@ -176,7 +176,8 @@ class PlatformDatasetWorkflowBackend(PlatformTrainWorkflowBackend):
             credential_store=self.credential_store,
             recorded_storage=self.recorded_storage,
         )
-        missing = set(spec.output_filenames).difference(storage.list(prefix))
+        files = storage.list(prefix)
+        missing = set(spec.required_output_filenames).difference(files)
         if missing:
             return TrainTaskState(
                 status="failed",
@@ -186,8 +187,11 @@ class PlatformDatasetWorkflowBackend(PlatformTrainWorkflowBackend):
             )
         return TrainTaskState(
             status="succeeded",
-            message=f"Dataset task {task_id} produced both splits.",
+            message=f"Dataset task {task_id} produced its required outputs.",
             output_uri=spec.output_directory,
+            observed_output_files=tuple(
+                name for name in spec.output_filenames if name in files
+            ),
         )
 
 

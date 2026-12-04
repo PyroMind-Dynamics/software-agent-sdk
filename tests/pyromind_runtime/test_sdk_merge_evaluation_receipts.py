@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from pyromind_common.platform.workflow_replay import prepare_replay_binding
 from pyromind_runtime.application.model_evaluation_plan import (
     MISSING_INFERENCE_RECEIPT,
     check_inference_receipt,
@@ -27,6 +28,7 @@ from pyromind_runtime.application.plan_execution import (
     with_platform_states,
 )
 from pyromind_runtime.application.sdk_execution_metadata import (
+    bind_sdk_execution_metadata,
     sdk_inference_receipts,
     verified_sdk_inference_paths,
 )
@@ -740,11 +742,92 @@ async def test_selected_eval_submission_requires_its_own_inference_receipt(
         evaluated.experiment_executions
         and evaluated.experiment_executions[0].state == "succeeded"
     )
+
     ordinary = with_platform_states(delivered, set(), sdk_receipts=paths)
     assert (
         ordinary.experiment_executions
         and ordinary.experiment_executions[0].state == "failed"
     )
+
+
+@pytest.mark.parametrize("wrong_input", [None, "model", "dataset"])
+async def test_explicit_replay_eval_preserves_project_input_validation(
+    sdk_project_runtime, version_runtime, wrong_input
+):
+    runtime, context, project = sdk_project_runtime
+    runtime.versions = version_runtime[0].versions
+    scope = project.conversation_id
+    (entry,) = json.loads(
+        (await runtime.platform_sdk_context(scope, context))[
+            "PYROMIND_PROJECT_EXECUTIONS"
+        ]
+    )
+    address = TaskCorrelation.model_validate_json(entry["out_ids"]["workflow_run"])
+    await runtime.deliver_external_task_status(
+        scope,
+        task_id="explicit-eval",
+        status="Succeeded",
+        correlation=address,
+        trusted_platform=True,
+        auto_run=False,
+    )
+    task = project.plan.tasks[0]
+    resources = {r.id: r.storage_path for r in project.plan.resources}
+    model = resources["model"]
+    dataset = resources[task.inputs[0].resource_id]
+    original = {
+        "candidate_model": "/workspace/wrong-model"
+        if wrong_input == "model"
+        else model,
+        "validation_dataset": "/workspace/wrong.jsonl"
+        if wrong_input == "dataset"
+        else dataset,
+        "output_uri": "/workspace/results/original",
+    }
+    template = (
+        "python3 -u /workspace/custom_eval.py --checkpoint {candidate_model} "
+        "--records {validation_dataset} --result {output_uri}"
+    )
+    graph = {
+        "nodes": [
+            {
+                "id": "custom",
+                "data": {
+                    "nodeType": "CustomCommandCPUNode",
+                    "config": {"command": template.format_map(original)},
+                },
+            }
+        ],
+        "edges": [],
+    }
+    store = runtime._store(scope)
+    receipt, _ = bind_sdk_execution_metadata(
+        store,
+        runtime.versions,
+        {"task_id": "explicit-eval", "workflow": graph},
+        context,
+        platform_archive=True,
+    )
+    binding = prepare_replay_binding(
+        receipt.workflow,
+        original_inputs=original,
+        command_template=template,
+        command_binding_path="nodes[0].data.config.command",
+        output_uri="/workspace/results/{graph_run_id}/{stage_run_id}",
+        artifact_selection="evaluation_report",
+    )
+    bind_sdk_execution_metadata(
+        store,
+        runtime.versions,
+        {
+            "task_id": "explicit-eval",
+            "workflow": receipt.workflow,
+            "replay_binding": binding.model_dump(mode="json"),
+        },
+        context,
+    )
+    paths = verified_sdk_inference_paths(store, project, {task.id})
+    assert paths == ({"explicit-eval": (model, dataset)} if wrong_input is None else {})
 
 
 async def test_blocked_model_eval_projects_a_new_signed_retry(

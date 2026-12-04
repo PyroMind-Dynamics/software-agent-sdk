@@ -37,11 +37,8 @@ from pyromind_agent_server.echomind_storage import canonical_uuid
 from pyromind_agent_server.echomind_tracer_batch_admin import (
     is_tracer_batch_admin_response,
 )
-from pyromind_agent_server.echomind_train_runtime import (
-    TrainRuntimeError,
-    _json_path_tokens,
-)
 from pyromind_common.platform.pcb_collection import PCB_REPORT_IMAGES
+from pyromind_common.platform.workflow_replay import get_json_path
 from pyromind_runtime.domain.storage_paths import (
     from_storage_api_path,
     to_storage_api_path,
@@ -1610,10 +1607,8 @@ def _workflow_base_models(node: ProjectNode) -> set[str]:
         if port != "base_model" or not isinstance(path, str):
             continue
         try:
-            model: Any = workflow
-            for token in _json_path_tokens(path):
-                model = model[token]
-        except (IndexError, KeyError, TypeError, TrainRuntimeError) as exc:
+            model = get_json_path(workflow, path)
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
             raise AcquisitionPaused("Release base model binding is invalid") from exc
         if isinstance(model, str) and model.startswith(("/workspace/", "storage://")):
             models.add(model)

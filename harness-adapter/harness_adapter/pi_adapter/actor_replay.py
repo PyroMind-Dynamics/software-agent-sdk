@@ -15,7 +15,11 @@ from uuid import uuid4
 
 import httpx
 
-from harness_adapter.pi_adapter.actor_workspace import ActorWorkspace, _transient
+from harness_adapter.pi_adapter.actor_workspace import (
+    ActorStartupUnconfirmed,
+    ActorWorkspace,
+    _transient,
+)
 from pyromind_common.platform.dataset_replay import (
     MAX_DECODE_BYTES,
     MAX_DECODE_IMAGES,
@@ -120,6 +124,10 @@ class RecordedActorReplayReader:
             try:
                 result = self.workspace.execute_command(command, timeout=self.timeout)
                 break
+            except ActorStartupUnconfirmed as exc:
+                raise EvaluationStorageUnavailableError(
+                    "Replay workspace read could not be confirmed"
+                ) from exc
             except (httpx.HTTPError, TimeoutError) as exc:
                 recoverable = (
                     isinstance(exc, TimeoutError)
@@ -244,7 +252,7 @@ class RecordedActorReplayReader:
         )
         try:
             result = self.workspace.execute_command(shlex.join(command), timeout=180)
-        except (httpx.HTTPError, TimeoutError) as exc:
+        except (ActorStartupUnconfirmed, httpx.HTTPError, TimeoutError) as exc:
             raise EvaluationStorageUnavailableError("采集工作区暂不可用。") from exc
         if result.timeout_occurred:
             raise EvaluationStorageUnavailableError("准备采集批次超时。")
@@ -271,7 +279,7 @@ class RecordedActorReplayReader:
         )
         try:
             result = self.workspace.execute_command(shlex.join(command), timeout=180)
-        except (httpx.HTTPError, TimeoutError) as exc:
+        except (ActorStartupUnconfirmed, httpx.HTTPError, TimeoutError) as exc:
             raise EvaluationStorageUnavailableError("PCB 选图工作区不可用") from exc
         if result.timeout_occurred:
             raise EvaluationStorageUnavailableError("PCB 图片分组或评测集校验超时")
@@ -300,7 +308,7 @@ class RecordedActorReplayReader:
                     f"umask 077; set -C; {verifier} > {shlex.quote(str(output))}",
                     timeout=180,
                 )
-            except (httpx.HTTPError, TimeoutError) as exc:
+            except (ActorStartupUnconfirmed, httpx.HTTPError, TimeoutError) as exc:
                 raise EvaluationStorageUnavailableError(
                     "Replay workspace is unavailable"
                 ) from exc
@@ -313,7 +321,9 @@ class RecordedActorReplayReader:
             content = self._read_mounted_bytes(output, _MAX_VERIFICATION_BYTES)
             return result.exit_code, content.decode("utf-8"), result.stderr
         finally:
-            with suppress(httpx.HTTPError, TimeoutError, ValueError):
+            with suppress(
+                ActorStartupUnconfirmed, httpx.HTTPError, TimeoutError, ValueError
+            ):
                 self.workspace.execute_command(
                     shlex.join(["rm", "-f", "--", str(output)]), timeout=self.timeout
                 )

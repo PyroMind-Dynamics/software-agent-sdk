@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any, Literal, Protocol
@@ -22,6 +21,12 @@ from pyromind_agent_server.echomind_runtime_contracts import (
     StageSubmissionResult,
 )
 from pyromind_agent_server.echomind_stage_executors import StageArtifactPayload
+from pyromind_common.platform.workflow_replay import (
+    ReplayBinding,
+    json_path_tokens,
+    render_workflow_template as render_bound_template,
+    set_json_path,
+)
 from pyromind_common.tools.utils.training_source import (
     WANDB_BUILDER_NODE_TYPE,
     WANDB_BUILDER_NODE_TYPES,
@@ -37,14 +42,15 @@ TrainTaskStatus = Literal[
     "canceled",
 ]
 
-_JSON_PATH_TOKEN = re.compile(r"(?:^|\.)([^.[\]]+)|\[(\d+)\]")
-
 
 class TrainRuntimeError(RuntimeError):
     pass
 
 
 class TrainTaskState(BaseModel):
+    observed_output_files: tuple[str, ...] = Field(
+        default=(), exclude_if=lambda v: not v
+    )
     observed_model_files: tuple[str, ...] = Field(
         default=(), exclude_if=lambda v: not v
     )
@@ -67,6 +73,7 @@ class TrainWorkflowSpec(BaseModel):
     owner_user_id: str | None = None
     workflow: dict[str, Any] | None = None
     workflow_path: str | None = Field(default=None, max_length=4000)
+    workflow_prepared: bool = Field(default=False, exclude_if=lambda value: not value)
     wandb_credential_task_id: str | None = Field(
         default=None, pattern=r"^[0-9]+$", max_length=64
     )
@@ -89,6 +96,9 @@ class TrainWorkflowSpec(BaseModel):
     command_template: str | None = Field(default=None, max_length=20000)
     command_binding_path: str | None = Field(default=None, max_length=4000)
     template_values: dict[str, str] = Field(default_factory=dict)
+    asset_sha256: dict[str, str] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
 
     @model_validator(mode="after")
     def validate_workflow_source(self) -> TrainWorkflowSpec:
@@ -98,6 +108,8 @@ class TrainWorkflowSpec(BaseModel):
             raise ValueError("LoRA adapter selection requires the Train node ID")
         if (self.workflow is None) == (self.workflow_path is None):
             raise ValueError("Workflow runtime requires exactly one source")
+        if self.workflow_prepared and self.workflow is None:
+            raise ValueError("Prepared workflow requires an inline graph")
         if (self.command_template is None) != (self.command_binding_path is None):
             raise ValueError(
                 "command_template and command_binding_path must be configured together"
@@ -370,6 +382,7 @@ class TrainRuntimeExecutor:
         artifact_uri = _render_output_uri(
             _optional_string(config.get("artifact_uri")),
             context=context,
+            output_uri=output_uri,
         )
         artifact_selection = config.get("artifact_selection")
         if artifact_selection not in (
@@ -380,6 +393,11 @@ class TrainRuntimeExecutor:
             "evaluation_report",
         ):
             raise TrainRuntimeError(f"Unknown artifact selection: {artifact_selection}")
+        replay = (
+            ReplayBinding.model_validate(config["replay_binding"])
+            if config.get("replay_binding") is not None
+            else None
+        )
         spec = TrainWorkflowSpec(
             task_name=task_name,
             conversation_id=project.project.conversation_id,
@@ -401,6 +419,7 @@ class TrainRuntimeExecutor:
             command_template=_optional_string(config.get("command_template")),
             command_binding_path=_optional_string(config.get("command_binding_path")),
             template_values=_template_values(context=context, output_uri=output_uri),
+            asset_sha256=dict(replay.assets) if replay is not None else {},
         )
         if spec.workflow is not None:
             prepare_workflow_for_submission(spec.workflow, spec=spec)
@@ -461,12 +480,8 @@ def render_workflow_template(
     *,
     values: Mapping[str, str],
 ) -> str:
-    class _Values(dict[str, str]):
-        def __missing__(self, key: str) -> str:
-            raise TrainRuntimeError(f"Unknown workflow template placeholder: {key}")
-
     try:
-        return template.format_map(_Values(values))
+        return render_bound_template(template, values=values)
     except (IndexError, KeyError, ValueError) as exc:
         raise TrainRuntimeError(f"Workflow template is invalid: {exc}") from exc
 
@@ -509,7 +524,20 @@ def prepare_workflow_for_submission(
             values=template_values,
         )
         _set_json_path(effective, spec.command_binding_path, command)
-    if spec.output_uri and spec.output_node_id:
+    explicit = set(spec.bindings) | set(spec.workflow_templates)
+    if spec.command_binding_path:
+        explicit.add(spec.command_binding_path)
+    output_is_bound = any(
+        isinstance(node, dict)
+        and str(node.get("id")) == spec.output_node_id
+        and any(
+            json_path_tokens(path)
+            == ("nodes", index, "data", "config", spec.output_parameter)
+            for path in explicit
+        )
+        for index, node in enumerate(effective.get("nodes", []))
+    )
+    if spec.output_uri and spec.output_node_id and not output_is_bound:
         effective = bind_workflow_output(
             effective,
             node_id=spec.output_node_id,
@@ -573,6 +601,7 @@ def _render_output_uri(
     template: str | None,
     *,
     context: RuntimeStageContext,
+    output_uri: str | None = None,
 ) -> str | None:
     if template is None:
         return None
@@ -583,6 +612,8 @@ def _render_output_uri(
         "stage_run_id": context.stage_run_id,
         "node_id": context.node.id,
     }
+    if output_uri is not None:
+        values["output_uri"] = output_uri
     try:
         return template.format_map(values)
     except KeyError as exc:
@@ -650,44 +681,10 @@ def _workflow_input_value(value: Any) -> Any:
 
 
 def _set_json_path(target: Any, path: str, value: Any) -> None:
-    tokens = _json_path_tokens(path)
-    current = target
-    for index, token in enumerate(tokens):
-        next_token = tokens[index + 1] if index + 1 < len(tokens) else None
-        if isinstance(token, int):
-            if not isinstance(current, list) or token >= len(current):
-                raise TrainRuntimeError(
-                    f"Workflow binding path is out of range: {path}"
-                )
-            if next_token is None:
-                current[token] = value
-                return
-            current = current[token]
-            continue
-        if not isinstance(current, dict):
-            raise TrainRuntimeError(f"Workflow binding path is invalid: {path}")
-        if next_token is None:
-            if token not in current:
-                raise TrainRuntimeError(f"Workflow binding path does not exist: {path}")
-            current[token] = value
-            return
-        if token not in current:
-            raise TrainRuntimeError(f"Workflow binding path does not exist: {path}")
-        current = current[token]
-
-
-def _json_path_tokens(path: str) -> list[str | int]:
-    tokens: list[str | int] = []
-    position = 0
-    for match in _JSON_PATH_TOKEN.finditer(path):
-        if match.start() != position:
-            raise TrainRuntimeError(f"Invalid workflow binding path: {path}")
-        key, index = match.groups()
-        tokens.append(int(index) if index is not None else str(key))
-        position = match.end()
-    if position != len(path) or not tokens:
-        raise TrainRuntimeError(f"Invalid workflow binding path: {path}")
-    return tokens
+    try:
+        set_json_path(target, path, value)
+    except ValueError as exc:
+        raise TrainRuntimeError(str(exc)) from exc
 
 
 def _optional_string(value: Any) -> str | None:

@@ -1,5 +1,6 @@
 import hashlib
 import json
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -12,7 +13,6 @@ from pyromind_agent_server import echomind_consolidation, echomind_script_consol
 from pyromind_agent_server.api import echomind_projects as project_api
 from pyromind_agent_server.echomind_acquisition_runtime import platform_run_inputs
 from pyromind_agent_server.echomind_consolidation import (
-    ConsolidationBlocker,
     ConsolidationContext,
     ConsolidationDatasetReplay,
     ConsolidationProposal,
@@ -22,7 +22,6 @@ from pyromind_agent_server.echomind_consolidation import (
     compile_consolidation,
     consolidation_context,
 )
-from pyromind_agent_server.echomind_consolidation_replay import DatasetReplayResult
 from pyromind_agent_server.echomind_development_lineage import archive_release
 from pyromind_agent_server.echomind_lineage_storage import ArchiveOutbox
 from pyromind_agent_server.echomind_projects import (
@@ -48,11 +47,17 @@ from pyromind_agent_server.echomind_script_consolidation import (
 )
 from pyromind_agent_server.echomind_storage import canonical_sha256
 from pyromind_common.platform.recipe import RecipeAsset, compose_recipe
+from pyromind_common.platform.workflow_replay import (
+    prepare_replay_binding,
+    replay_runtime_config,
+    set_json_path,
+)
 from pyromind_runtime.application.consolidation_evidence import (
     ConsolidationEvidence,
     ConsolidationStageEvidence,
 )
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
+from pyromind_runtime.domain.commands import CommandReceipt
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.experiment_plans import ExperimentContext
 from pyromind_runtime.domain.preparation import (
@@ -445,6 +450,79 @@ def proposal(context: ConsolidationContext) -> ConsolidationProposal:
     )
 
 
+@pytest.fixture
+def archived_builder(project, context, proposal, tmp_path, monkeypatch):
+    receipts = {}
+    runtimes = {}
+    stages = {}
+    evidence = {"train": context.evidence.train, "eval": context.evidence.eval}
+    for stage, runtime, original in (
+        (
+            "train",
+            proposal.train_runtime,
+            {
+                "base_model": context.base_model,
+                "train_dataset": "/workspace/original/train.jsonl",
+                "validation_dataset": "/workspace/fixed-validation.jsonl",
+                "output_uri": "/workspace/original/model",
+            },
+        ),
+        (
+            "eval",
+            proposal.evaluator_runtime,
+            {
+                "candidate_model": "/workspace/original/model",
+                "validation_dataset": context.validation_dataset,
+                "output_uri": "/workspace/original/report.json",
+            },
+        ),
+    ):
+        workflow = deepcopy(runtime["workflow"])
+        set_json_path(
+            workflow,
+            runtime["command_binding_path"],
+            runtime["command_template"].format_map(original),
+        )
+        declaration = prepare_replay_binding(
+            workflow,
+            original_inputs=original,
+            **{key: value for key, value in runtime.items() if key != "workflow"},
+        )
+        source = evidence[stage]
+        stages[stage] = source.model_copy(
+            update={"definition_sha256": "sha256:" + declaration.workflow_sha256}
+        )
+        receipts[stage] = WorkflowExecutionRequest(
+            request_id="sdk:" + source.task_id,
+            conversation_id=context.evidence.conversation_id,
+            workflow_path="version://v" + source.task_id,
+            fingerprint="fingerprint",
+            workflow=workflow,
+            replay_binding=declaration,
+            summary={"metadata_source": "studio_task"},
+            task_id=source.task_id,
+            status="submitted",
+            revision=source.revision,
+        )
+        runtimes["train_runtime" if stage == "train" else "evaluator_runtime"] = (
+            replay_runtime_config(workflow, declaration)
+        )
+    selected = context.evidence.model_copy(update=stages)
+    monkeypatch.setattr(
+        echomind_consolidation,
+        "select_consolidation_evidence",
+        lambda *args, **kwargs: selected,
+    )
+    context = consolidation_context(project, tmp_path)
+    return (
+        context,
+        proposal.model_copy(
+            update={"evidence_sha256": context.evidence_sha256, **runtimes}
+        ),
+        receipts,
+    )
+
+
 def test_train_only_plan_compiles_without_training_validation(
     project: ProjectInfo,
     context: ConsolidationContext,
@@ -582,23 +660,24 @@ def test_consolidation_binds_train_adapter_to_eval_merge(project, context, propo
     assert train.config["train_runtime"]["artifact_selection"] == "lora_adapter"
     assert eval_node.inputs["base_model"].binding.value == context.base_model
     assert eval_node.inputs["candidate_model"].binding.node_id == train.id
-    with pytest.raises(ValueError, match="Eval 的模型绑定与 Train 产物不匹配"):
-        compile_consolidation(
-            project,
-            context,
-            proposal.model_copy(update={"train_runtime": adapter_train}),
-        )
+    compile_consolidation(
+        project,
+        context,
+        proposal.model_copy(update={"train_runtime": adapter_train}),
+    )
 
 
-@pytest.mark.parametrize("legacy_replay", [False, True])
+@pytest.mark.parametrize("replay_proof", [True, False])
 def test_reviews_and_applies_original_project(
-    legacy_replay,
+    replay_proof,
+    monkeypatch,
     train_reader_probe,
     tmp_path: Path,
     project: ProjectInfo,
     context: ConsolidationContext,
     proposal: ConsolidationProposal,
 ) -> None:
+    monkeypatch.setenv("PYROMIND_PROJECT_LINEAGE_ENABLED", "1")
     store = ProjectStore(tmp_path)
     policy = {
         "batch_validation_source": "fixed",
@@ -622,7 +701,7 @@ def test_reviews_and_applies_original_project(
     assert store.load(project.project.project_id, owner_user_id="42") == project
 
     reviewed = canonical_sha256(proposal.model_dump(mode="json"))
-    with pytest.raises(ValueError, match="换批"):
+    with pytest.raises(ValueError, match="当前研发证据"):
         apply_consolidation(
             store,
             project,
@@ -641,9 +720,7 @@ def test_reviews_and_applies_original_project(
             stages=(),
             blockers=(),
             dataset_replay=ConsolidationDatasetReplay(
-                train_reader_probes=None
-                if legacy_replay
-                else (train_reader_probe, train_reader_probe),
+                train_reader_probes=(train_reader_probe, train_reader_probe),
                 dataset_runtime_sha256=canonical_sha256(proposal.dataset_runtime),
                 task_ids=("112", "113"),
                 source_kinds=("jsonl", "jsonl"),
@@ -651,21 +728,12 @@ def test_reviews_and_applies_original_project(
                 train_fingerprints=("d" * 64, "e" * 64),
                 train_rows=(1, 2),
                 val_rows=(1, 1),
-            ),
+            )
+            if replay_proof
+            else None,
         ),
         tmp_path,
     )
-    if legacy_replay:
-        with pytest.raises(ValueError, match="换批"):
-            apply_consolidation(
-                store,
-                project,
-                conversations_root=tmp_path,
-                task_ids={},
-                proposal=proposal,
-                expected_proposal_sha256=reviewed,
-            )
-        return
     updated = apply_consolidation(
         store,
         project,
@@ -685,6 +753,28 @@ def test_reviews_and_applies_original_project(
     assert platform_run_inputs(
         published, RuntimeSlot(project_id=project.project.project_id)
     ) == ("source_batch", {})
+    documents = {}
+
+    def put(path, payload):
+        documents[path] = payload
+        return hashlib.sha256(payload).hexdigest(), len(payload)
+
+    writer = Mock()
+    writer.put.side_effect = put
+    ArchiveOutbox(tmp_path, project.project.project_id).flush(writer)
+    adoptions = [
+        json.loads(payload)
+        for path, payload in documents.items()
+        if path.startswith("dev/adoptions/")
+    ]
+    assert len(adoptions) == 3
+    if replay_proof:
+        dataset_evidence = next(
+            record for record in adoptions if record["node_id"] == dataset.id
+        )
+        assert dataset_evidence["dataset_replay"]["task_ids"] == ["112", "113"]
+    else:
+        assert all("dataset_replay" not in record for record in adoptions)
 
 
 def test_release_links_exact_reviewed_revision(
@@ -793,7 +883,7 @@ def test_release_links_exact_reviewed_revision(
 
 
 @pytest.mark.parametrize("authored_dataset", [False, True])
-def test_script_compilation_reports_missing_recipe_or_accepts_agent_output(
+def test_script_compilation_requires_original_dataset_recipe_or_binding(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     project: ProjectInfo,
@@ -801,7 +891,9 @@ def test_script_compilation_reports_missing_recipe_or_accepts_agent_output(
     proposal: ConsolidationProposal,
     authored_dataset: bool,
     dataset_receipts: dict[str, WorkflowExecutionRequest],
+    archived_builder,
 ) -> None:
+    context, proposal, archived = archived_builder
     dataset, *remaining = project.graph.nodes
     raw = "/workspace/text/records.jsonl"
     config = {
@@ -838,11 +930,6 @@ def test_script_compilation_reports_missing_recipe_or_accepts_agent_output(
             }
         ),
     )
-    monkeypatch.setattr(
-        echomind_script_consolidation,
-        "successful_dataset_recipe_runs",
-        Mock(return_value=[]),
-    )
     evidence_store = Mock()
     evidence_store.load_workflow_execution_requests.return_value = {}
     monkeypatch.setattr(
@@ -853,8 +940,12 @@ def test_script_compilation_reports_missing_recipe_or_accepts_agent_output(
     monkeypatch.setattr(
         echomind_script_consolidation,
         "_workflow_receipt",
-        Mock(
-            return_value=Mock(
+        lambda receipts, stage, conversation: (
+            archived["train"]
+            if stage.task_id == context.evidence.train.task_id
+            else archived["eval"]
+            if stage.task_id == context.evidence.eval.task_id
+            else Mock(
                 workflow=_workflow(command="historical prepare"), dataset_recipe=None
             )
         ),
@@ -884,7 +975,7 @@ def test_script_compilation_reports_missing_recipe_or_accepts_agent_output(
     assert review.assets["dataset_research_scripts"] == scripts
     assert [item.stage for item in review.blockers] == ["dataset"]
     if authored_dataset:
-        assert review.blockers[0].code == "dataset_replay_required"
+        assert review.blockers[0].code == "workflow_binding_required"
     else:
         assert review.blockers[0].code == "dataset_recipe_required"
         assert "dataset_research_recipe" not in review.assets
@@ -893,10 +984,9 @@ def test_script_compilation_reports_missing_recipe_or_accepts_agent_output(
 @pytest.mark.parametrize(
     "outcome",
     [
-        "unverified",
-        "field_mismatch",
+        "static",
         "invalid",
-        "fixed_verified",
+        "fixed_static",
         "compile_node_invalid",
         "compile_global_invalid",
     ],
@@ -909,7 +999,9 @@ def test_script_compilation_reads_archived_dataset_recipe(
     proposal: ConsolidationProposal,
     outcome: str,
     train_reader_probe,
+    archived_builder,
 ) -> None:
+    context, proposal, archived = archived_builder
     conversation_id = context.evidence.conversation_id
     output = f"/workspace/.pyromind-agent/{conversation_id}/data_preparation"
     prepared, command = compose_recipe(
@@ -934,54 +1026,9 @@ def test_script_compilation_reads_archived_dataset_recipe(
         "consolidation_references",
         Mock(return_value={"train": {"runtime_candidate": proposal.train_runtime}}),
     )
-    mismatch = ConsolidationBlocker(
-        stage="dataset",
-        code="dataset_train_fields_mismatch",
-        message="train_messages.jsonl 第 1 行缺少或无法读取 gt。",
-    )
-    monkeypatch.setattr(
-        echomind_script_consolidation,
-        "successful_dataset_recipe_runs",
-        Mock(return_value=[]),
-    )
-    if outcome == "field_mismatch":
-        monkeypatch.setattr(
-            echomind_script_consolidation,
-            "verify_dataset_replays",
-            Mock(return_value=DatasetReplayResult(blocker=mismatch)),
-        )
-    elif outcome in {
-        "fixed_verified",
-        "compile_node_invalid",
-        "compile_global_invalid",
-    }:
+    if outcome in {"fixed_static", "compile_node_invalid", "compile_global_invalid"}:
         context = context.model_copy(
             update={"training_validation": "/workspace/fixed-validation.jsonl"}
-        )
-        monkeypatch.setattr(
-            echomind_script_consolidation,
-            "train_reader_fields",
-            Mock(return_value={"messages_field": "messages"}),
-        )
-        proof = ConsolidationDatasetReplay(
-            dataset_runtime_sha256=canonical_sha256(proposal.dataset_runtime),
-            task_ids=("201", "202"),
-            source_kinds=("jsonl", "jsonl"),
-            source_fingerprints=("a" * 64, "b" * 64),
-            train_fingerprints=("c" * 64, "d" * 64),
-            train_rows=(2, 3),
-            val_rows=(0, 0),
-            batch_validation_source="none",
-            train_reader_probes=(train_reader_probe, train_reader_probe),
-        )
-        monkeypatch.setattr(
-            echomind_script_consolidation,
-            "verify_dataset_replays",
-            Mock(
-                return_value=DatasetReplayResult(
-                    runtime=proposal.dataset_runtime, proof=proof
-                )
-            ),
         )
     evidence_store = Mock()
     evidence_store.load_workflow_execution_requests.return_value = {}
@@ -993,8 +1040,12 @@ def test_script_compilation_reads_archived_dataset_recipe(
     monkeypatch.setattr(
         echomind_script_consolidation,
         "_workflow_receipt",
-        Mock(
-            return_value=Mock(
+        lambda receipts, stage, conversation: (
+            archived["train"]
+            if stage.task_id == context.evidence.train.task_id
+            else archived["eval"]
+            if stage.task_id == context.evidence.eval.task_id
+            else Mock(
                 workflow=_workflow(command=command if outcome != "invalid" else "true"),
                 dataset_recipe=original,
             )
@@ -1019,17 +1070,22 @@ def test_script_compilation_reads_archived_dataset_recipe(
             "compile_consolidation",
             Mock(side_effect=error),
         )
+    replay_check = Mock(
+        side_effect=AssertionError("Static compilation must not run replay")
+    )
     compiled = build_script_compilation(
         project,
         context,
         tmp_path,
         RequestContext(user_id="42"),
         versions=None,
+        check_replay=replay_check,
         recipe=ConsolidationRecipe(
             evidence_sha256=context.evidence_sha256,
             evaluator_runtime=proposal.evaluator_runtime,
         ),
     )
+    replay_check.assert_not_called()
     if outcome in {"compile_node_invalid", "compile_global_invalid"}:
         assert compiled.proposal is None
         statuses = {row.stage: row.status for row in compiled.stages}
@@ -1044,15 +1100,18 @@ def test_script_compilation_reads_archived_dataset_recipe(
             assert compiled.blockers == ()
             assert compiled.issue == "Global graph policy conflict"
         return
-    if outcome == "fixed_verified":
+    if outcome in {"static", "fixed_static"}:
         assert not compiled.blockers and compiled.proposal is not None
-        assert compiled.dataset_replay and compiled.dataset_replay.val_rows == (0, 0)
+        assert compiled.dataset_replay is None
+        assert compiled.stages[0].verification == "static"
         draft = compile_consolidation(project, context, compiled.proposal)
         train = next(node for node in draft.nodes if node.type == "train")
-        assert train.inputs["validation_dataset"].binding.kind == "literal"
-        assert train.inputs["validation_dataset"].binding.value == (
-            context.training_validation
-        )
+        if outcome == "fixed_static":
+            assert train.inputs["validation_dataset"].binding.kind == "literal"
+            assert (
+                train.inputs["validation_dataset"].binding.value
+                == context.training_validation
+            )
         return
     assert compiled.proposal is None and compiled.dataset_replay is None
     assert compiled.stages[0].status == "blocked"
@@ -1067,11 +1126,6 @@ def test_script_compilation_reads_archived_dataset_recipe(
     assert compiled.assets["dataset"] == [
         asset.model_dump(mode="json") for asset in original.assets
     ]
-    if outcome == "field_mismatch":
-        assert compiled.blockers == (mismatch,)
-    else:
-        assert compiled.blockers[0].code == "dataset_replay_required"
-        assert "完整配方已读取" in compiled.blockers[0].message
 
 
 @pytest.mark.parametrize(
@@ -1260,3 +1314,31 @@ def test_plan_selects_recorded_source_and_external_training_validation(
     reviewed = consolidation_context(project, tmp_path)
     assert reviewed.training_validation == "/workspace/fixed-train.parquet"
     assert reviewed.validation_dataset != reviewed.training_validation
+
+
+@pytest.mark.parametrize(
+    "stage,field",
+    [
+        ("dataset", "dataset_runtime"),
+        ("train", "train_runtime"),
+        ("eval", "evaluator_runtime"),
+    ],
+)
+async def test_generation_reads_static_stage_patch(context, stage, field):
+    runtime = Mock()
+    payload = {
+        "evidence_sha256": context.evidence_sha256,
+        field: {"workflow": {"nodes": []}},
+    }
+    runtime.read_persisted_workspace_text = AsyncMock(return_value=json.dumps(payload))
+    receipt = CommandReceipt(
+        command_id=f"consolidation-{context.evidence_sha256[7:]}-{stage}-repair",
+        status="completed",
+    )
+    recipe, invalid, revisions = await project_api._read_repair_recipes(
+        runtime, context, RequestContext(user_id="42"), (receipt,)
+    )
+    assert invalid == []
+    assert recipe.model_dump()[field] == payload[field]
+    assert set(revisions) == {stage}
+    assert recipe.dataset_local_runs == ()

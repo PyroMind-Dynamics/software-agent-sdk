@@ -60,6 +60,7 @@ from pyromind_agent_server.echomind_runtime_contracts import (
     RuntimeNodeExecutor,
     RuntimeStageContext,
     RuntimeSubmissionNotAttemptedError,
+    StageSubmissionResult,
     utc_now,
 )
 from pyromind_agent_server.echomind_runtime_slots import RuntimeSlotStore
@@ -1345,12 +1346,17 @@ class RuntimeGraphScheduler:
                 ),
             )
         except RuntimeSubmissionNotAttemptedError as exc:
-            return self._wait_for_task(
-                run=run,
-                stage=stage,
-                task=task,
-                message=f"Platform task submission could not start: {exc}",
-            )
+            if exc.failure_category == "validation":
+                submitted = StageSubmissionResult(
+                    status="failed", message=str(exc), failure_category="validation"
+                )
+            else:
+                return self._wait_for_task(
+                    run=run,
+                    stage=stage,
+                    task=task,
+                    message=f"Platform task submission could not start: {exc}",
+                )
         except Exception as exc:
             uncertain = uncertain.model_copy(
                 update={"error": f"{type(exc).__name__}: {exc}"[:4000]}
