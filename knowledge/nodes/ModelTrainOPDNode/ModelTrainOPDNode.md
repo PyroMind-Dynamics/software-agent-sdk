@@ -17,7 +17,7 @@
 | teacher_model_config | STRING\|TEACHER_MODEL_CONFIG | 是 | 未声明 | — | Teacher 模型配置 YAML 字符串（OPD/GKD） |
 | accelerate_config | ACCELERATE_CONFIG | 是 | 未声明 | — | Accelerate 启动配置 YAML |
 | gpu_count | INT | 是 | `1` | 最小 1；最大 8 | GPU 数量 |
-| gpu_product | STRING | 是 | `"NVIDIA-H100-NVL"` | 可选值：`"NVIDIA-H100-NVL"`、`"NVIDIA-L40S"` | GPU 型号（以部署环境实际可用的显卡为准） |
+| gpu_product | STRING | 是 | — | 以当前集群查询结果及节点校验为准 | GPU 型号（以部署环境实际可用的显卡为准） |
 | lmbda | FLOAT | 否 | `0.5` | — | OPD lambda 混合系数 |
 | beta | FLOAT | 否 | `0.5` | — | OPD beta 系数 |
 | temperature | FLOAT | 否 | `0.9` | — | 采样温度 |

@@ -62,6 +62,8 @@ parse_record 应支持 context.source=test，标识必须与 dataset_config 一�
 `dataset_config_path`、`evaluation_config_path`，参见
 [执行契约](references/command-node-pipeline.md)。
 
+可用 `client.get_gpu_info(available_only=True)` 查询客户端所在集群的可用 GPU，返回项的 `display_name` 对应 `gpu_product`。
+
 GPU 按任务实际需求选择：结合模型规模与精度、上下文长度、媒体分辨率和并发估算显存，
 优先满足需求的最小卡型、最少卡数，并考虑平台资源可用性和排队情况。
 明确填写 gpu_product、gpu_count；卡型须来自当前节点允许值，不沿用文档或旧任务中的型号。
@@ -72,6 +74,9 @@ GPU 按任务实际需求选择：结合模型规模与精度、上下文长度�
 定义或依据校验反馈补齐，查询结果在本轮复用。正常准备只查看用户指定的数据与当前
 会话文件，不扫描共享 `public_data` 或其他会话来统计 GPU 用法。
 SDK 参数有具体缺口时定向读取对应参考，不先遍历源码或 schema，也不反复探测环境。
+
+用户未指定模型且信息不足时，可查询当前环境的 Clone Model 候选或 `/workspace/models/` 缓存，
+按任务与资源推荐；复用已核实结果，不将文档示例当作实时可用名单。
 
 模型来源只写在 evaluation_config_path 指向的 JSON 的 model_source 中，不是提交参数。
 storage 仅用于 Storage 中已有的模型文件，model_path 为其 Storage 绝对路径。

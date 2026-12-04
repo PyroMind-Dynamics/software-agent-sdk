@@ -13,7 +13,7 @@ GPU node example using accelerate launch mode
 | message | STRING | 是 | `"Accelerate GPU Node executed successfully"` | — | Message |
 | accelerate_config | ACCELERATE_CONFIG | 是 | 未声明 | — | Accelerate 启动配置 YAML |
 | gpu_count | INT | 是 | `1` | 最小 1；最大 8 | GPU 数量 |
-| gpu_product | STRING | 是 | `"NVIDIA-H100-NVL"` | 可选值：`"NVIDIA-H100-NVL"`、`"NVIDIA-L40S"` | GPU 型号（以部署环境实际可用的显卡为准） |
+| gpu_product | STRING | 是 | — | 以当前集群查询结果及节点校验为准 | GPU 型号（以部署环境实际可用的显卡为准） |
 
 > **注意：** GPU 型号与数量以部署环境实际可用的显卡为准。
 

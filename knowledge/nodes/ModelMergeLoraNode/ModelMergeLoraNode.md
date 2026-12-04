@@ -14,7 +14,7 @@
 | output_path | STRING | 是 | 未声明 | — | 合并模型的持久化输出目录，使用 `/workspace/...` |
 | model_path | STRING | 是 | `""` | — | HuggingFace 模型名或本地路径 |
 | gpu_count | INT | 是 | `1` | 最小 1；最大 1 | GPU 数量 |
-| gpu_product | STRING | 是 | `"NVIDIA-H100-NVL"` | 可选值：`"NVIDIA-H100-NVL"`、`"NVIDIA-L40S"` | GPU 型号（以部署环境实际可用的显卡为准） |
+| gpu_product | STRING | 是 | — | 以当前集群查询结果及节点校验为准 | GPU 型号（以部署环境实际可用的显卡为准） |
 | model_type | STRING | 否 | `"auto"` | 可选值：`"auto"`、`"qwen3vl"`、`"qwen3.5"` | 模型架构类型（`auto`、`qwen3vl`、`qwen3.5`） |
 
 > **注意：** GPU 型号与数量以部署环境实际可用的显卡为准。

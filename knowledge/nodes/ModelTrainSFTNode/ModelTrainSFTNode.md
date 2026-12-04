@@ -17,7 +17,7 @@ Run SFT training and return output directory.
 | wandb_config | WANDB_CONFIG | 是 | 未声明 | — | W&B 配置对象 |
 | accelerate_config | ACCELERATE_CONFIG | 是 | 未声明 | — | Accelerate 启动配置 YAML |
 | gpu_count | INT | 是 | `1` | 最小 1；最大 8 | GPU 数量 |
-| gpu_product | STRING | 是 | `"NVIDIA-H100-NVL"` | 可选值：`"NVIDIA-H100-NVL"`、`"NVIDIA-L40S"` | GPU 型号（以部署环境实际可用的显卡为准） |
+| gpu_product | STRING | 是 | — | 以当前集群查询结果及节点校验为准 | GPU 型号（以部署环境实际可用的显卡为准） |
 | lora_config | STRING\|LORA_CONFIG | 否 | 未声明 | — | 来自 Lora Config Builder 的 LoRA 配置 YAML |
 | thinking_as_input_ratio | FLOAT | 否 | `0.0` | — | 将思维链内容作为输入的比例 |
 

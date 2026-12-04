@@ -17,7 +17,7 @@ GRPO training aligned with SFT-style YAML: dataset_config, training_config (shar
 | reward_config | STRING\|REWARD_CONFIG | 是 | 未声明 | — | 来自 Reward Config Builder 的奖励配置 YAML |
 | accelerate_config | ACCELERATE_CONFIG | 是 | 未声明 | — | Accelerate 启动配置 YAML |
 | gpu_count | INT | 是 | `1` | 最小 1；最大 8 | GPU 数量 |
-| gpu_product | STRING | 是 | `"NVIDIA-H100-NVL"` | 可选值：`"NVIDIA-H100-NVL"`、`"NVIDIA-L40S"` | GPU 型号（以部署环境实际可用的显卡为准） |
+| gpu_product | STRING | 是 | — | 以当前集群查询结果及节点校验为准 | GPU 型号（以部署环境实际可用的显卡为准） |
 | grpo_extra_config | STRING\|GRPO_EXTRA_CONFIG | 否 | `""` | — | GRPO 专用额外训练配置 YAML |
 | lora_config | STRING\|LORA_CONFIG | 否 | 未声明 | — | 来自 Lora Config Builder 的 LoRA 配置 YAML |
 | wandb_config | WANDB_CONFIG | 否 | 未声明 | — | W&B 配置对象 |

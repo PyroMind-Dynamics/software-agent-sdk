@@ -14,7 +14,7 @@
 | cpu | INT | 是 | `4` | 最小 1；最大 64 | CPU 核数限制（1–64） |
 | memory | INT | 是 | `32` | 最小 1；最大 256 | 内存限制，单位 GiB（1–256） |
 | gpu_count | INT | 是 | `1` | 最小 1；最大 8 | 要申请的 GPU 数量（1–8） |
-| gpu_product | STRING | 是 | `"NVIDIA-H100-NVL"` | 可选值：`"NVIDIA-H100-NVL"`、`"NVIDIA-L40S"` | gpu_count 大于零时要申请的 GPU 产品型号 |
+| gpu_product | STRING | 是 | — | 以当前集群查询结果及节点校验为准 | gpu_count 大于零时要申请的 GPU 产品型号 |
 | param | STRING | 否 | `"param-value"` | — | 传递给 shell 命令的可选参数，命令中通过 `$param` 引用 |
 
 ## 1.3 输出类型

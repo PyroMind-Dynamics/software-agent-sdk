@@ -28,6 +28,13 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 
 用户要审阅训练方案时，Prepare 先执行原 Init。当前输入、指令、基模足以推理即可提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。按 [inference-evaluation](../inference-evaluation/SKILL.md) 走 `pyromind_common.platform.evaluation.stage_evaluation` → `validate_workflow_dsl` → `pyromind_common.platform.workflows.submit_workflow`。AVI 质检另读 [AVI 基线口径](../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。未指定 Storage 基模时按中心仓标识 clone，缺少业务选择时给出选项。
 
+用户未指定基模时，先复用当前已核实的模型信息；不足时定向查询当前环境的 Clone Model
+候选，或检查 `/workspace/models/` 下可用的基模。已有可信候选不必重复探测两处。
+缓存模型需核对模态、权重完整性及基模来源，不能仅凭目录名或 config.json 排除历史微调产物。
+结合任务模态、训练方式、资源与预算给出候选和推荐理由；可用的完整缓存可直接复用。
+已有核实候选时用具体选项提问，推荐项在前，不让用户从零填写模型 ID。
+没有合适候选或查询不可用时说明缺口，允许用户提供模型来源；不编造固定候选名单。
+
 有 GT 时用原 Init 评分并产出 HTML 和逐条预测。待校准时可用 `mode="baseline_predictions"`、`task_prompt` 和 `baseline_dataset_sha256` 保存预测。视觉 Judge 可在原图上生成预测。保留标签来源，区分机器预测与人工 GT，核对训练、校准与独立测试分组，保持原任务指令和输入图片。
 
 必要输入齐全后直接准备；只有具体验证错误才定向查对应字段，不预先反复导出 schema 或源码。

@@ -189,10 +189,8 @@ Inference 与 VLLMInference 的 startup_probe_max_duration 默认 1200 秒，可
 ## 平台边界
 
 - 训练节点（SFT/DPO/GRPO）的 `accelerate_config`、`gpu_count`、`gpu_product` 端口必填。
-- Merge LoRA 的 `model_path`、`gpu_count`、`gpu_product` 同为必填；`gpu_product` 文档枚举同推理
-  （当前基准为 `NVIDIA-H100-NVL`、`NVIDIA-L40S`）；gpu_count 仅允许 1。
-- 当前基准的训练、合并、推理及 GPU 命令节点 gpu_product 均为 `NVIDIA-H100-NVL`、
-  `NVIDIA-L40S`，默认前者。其他集群应读取各自定义，不能把本集群枚举推广到全部部署。
+- Merge LoRA 的 `model_path`、`gpu_count`、`gpu_product` 同为必填；gpu_count 仅允许 1。
+- 训练、合并、推理及 GPU 命令节点的 `gpu_product` 以当前集群查询结果及节点校验为准。
 - 训练和推理 `gpu_count` 为 1～8（推理节点端口标 `gpu_count`、`gpu_product` 均必填）。
 - 用户授权的 W&B/WORB Key 可用于节点执行配置；回复、日志、报告和固化快照不得回显真实值。归档中的 `WANDB_API_KEY` 标记由 Runtime 专用绑定恢复，不是可直接提交的普通 Builder 输入。
 - DatasetValidator、DatasetToJsonl、DataPreprocess 不是训练生成默认阶段；格式不合规时停止，

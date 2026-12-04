@@ -11,7 +11,7 @@
 | model_weight_path | STRING | 是 | 未声明 | — | `.pt` 权重文件或训练 run 目录；目录会依次查找 `weights/best.pt`、`weights/last.pt` 和 `best.pt` |
 | test_data_path | STRING | 是 | 未声明 | — | 单个测试 JSONL 文件，格式和视图数应与训练数据一致 |
 | gpu_count | INT | 是 | `1` | 最小 1；最大 8 | GPU 数量 |
-| gpu_product | STRING | 是 | `"NVIDIA-H100-NVL"` | 可选值：`"NVIDIA-H100-NVL"`、`"NVIDIA-L40S"` | GPU 型号（以部署环境实际可用的显卡为准） |
+| gpu_product | STRING | 是 | — | 以当前集群查询结果及节点校验为准 | GPU 型号（以部署环境实际可用的显卡为准） |
 | output_dir | STRING | 否 | `""` | — | 结果目录；为空时使用测试 JSONL 所在目录 |
 | yolo_extra_config | STRING | 否 | `""` | — | YOLO 配置；推理主要使用其中的 `imgsz` 和 `task` |
 | batch_size | INT | 否 | `8` | — | 推理批大小 |
