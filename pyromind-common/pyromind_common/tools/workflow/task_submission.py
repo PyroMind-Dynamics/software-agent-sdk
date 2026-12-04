@@ -33,7 +33,8 @@ from pyromind_runtime.domain.workflow_execution import DatasetRecipeReceipt
 PYROMIND_WORKFLOW_AUTH_TOKEN_SECRET = "auth_token"
 
 _SHANGHAI_PIP_PREAMBLE = (
-    "export PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/\n"
+    "export PIP_INDEX_URL=http://mirrors.cloud.aliyuncs.com/pypi/simple/\n"
+    "export PIP_TRUSTED_HOST=mirrors.cloud.aliyuncs.com\n"
 )
 _CUSTOM_COMMAND_NODES = (
     "CustomCommandCPUNode",

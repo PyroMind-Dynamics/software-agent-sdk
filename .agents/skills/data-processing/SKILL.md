@@ -120,8 +120,17 @@ proof = verify_pipeline_locally(
 print(proof)
 ```
 
-使用 `"$PYROMIND_SDK_PYTHON"` 执行准备或小样脚本，保留命令退出码，不用 `| tail`
-把失败变成成功。长日志重定向到已知文件，结束后单独读取日志末段。
+使用 `"$PYROMIND_SDK_PYTHON"` 前台执行完整小样或回放脚本，终端工具显式传
+`timeout=1860`。SDK 为运行时准备和配方执行各预留 900 秒。示例保存为
+`public_data/data-preparation/sample.py` 后，调用终端工具 `command` 为
+`"$PYROMIND_SDK_PYTHON" public_data/data-preparation/sample.py`，并传入上述 `timeout`。
+脚本会输出阶段和本轮日志目录，出错时报告退出码或超时阶段。保留前台输出和真实退出状态，
+无需把它重定向到另一个日志或使用 `| tail`。本地小样没有平台终态回调，应在当前回合
+读取执行结果并决定下一步，禁止用 `nohup` 或 `&` 脱离回合后等待。
+structured 小样还会按已记录的响应 Schema，在独立目录检查可选字段缺失和合法 `null`
+时能否正常导出。该检查复用打标结果，只运行导出脚本，不再调用模型或提交平台任务；
+原始结果和训练、验证文件保持不变。失败时按 `export_contract` 阶段日志修正导出脚本，
+不要把可选字段改成必填或补造标签来绕过。
 接口信息不足时只查询当前解释器中的目标方法，不扫描 `/tmp` 下的多个 SDK 版本或整份源码。
 `Platform SDK setup failed` 表示终端前置准备失败，不据此修改业务脚本或重装 DataFlow。
 

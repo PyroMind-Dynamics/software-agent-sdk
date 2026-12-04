@@ -1300,7 +1300,15 @@ def test_image_utils_discards_uncheckpointed_batch_part(tmp_path: Path) -> None:
     assert not (storage.parts_dir / "part-00000001.jsonl").exists()
 
 
-def test_managed_image_pipeline_static_contract(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("runner", "call"),
+    [
+        ("run_image_pipeline_from_cli", "run_image_pipeline_from_cli(CONFIG)"),
+        ("run_image_pipeline", "run_image_pipeline(CONFIG, 'input', 'output', None)"),
+        ("run_image_pipeline as run", "run(CONFIG, 'input', 'output', None)"),
+    ],
+)
+def test_managed_image_pipeline_static_contract(tmp_path: Path, runner, call) -> None:
     image_utils_path = (
         Path(__file__).parents[3]
         / ".agents"
@@ -1313,13 +1321,20 @@ def test_managed_image_pipeline_static_contract(tmp_path: Path) -> None:
     public_names = runtime_public_names(image_utils_path)
     valid = tmp_path / "valid.py"
     valid.write_text(
-        "from image_utils import ImagePipelineConfig, "
-        "run_image_pipeline_from_cli\n"
+        f"from image_utils import ImagePipelineConfig, {runner}\n"
         "CONFIG = ImagePipelineConfig("
         "labeling_system_prompt='x', training_system_prompt='y')\n"
-        "run_image_pipeline_from_cli(CONFIG)\n"
+        f"{call}\n"
     )
     validate_managed_image_pipeline(valid, public_names)
+
+    valid.write_text(
+        "from image_utils import ImagePipelineConfig, "
+        "run_image_pipeline, run_image_pipeline_from_cli\n"
+        "print('unused imports')\n"
+    )
+    with pytest.raises(ValueError, match="must call run_image_pipeline"):
+        validate_managed_image_pipeline(valid, public_names)
 
     invalid = tmp_path / "invalid.py"
     invalid.write_text(

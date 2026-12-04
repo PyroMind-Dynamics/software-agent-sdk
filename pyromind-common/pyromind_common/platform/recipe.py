@@ -44,6 +44,9 @@ RECIPE_INPUT = "/__pyromind_recipe_input__"
 RECIPE_OUTPUT = "/__pyromind_recipe_output__"
 
 
+LOCAL_DATASET_STAGE_LOG = "local-stages.log"
+
+
 _RECIPE_COMMENT = "# pyromind-dataset-recipe-v1 "
 _GATEWAY_EXPORT = 'export DF_API_KEY="$param"'
 _CREDENTIAL_ASSIGNMENT = re.compile(
@@ -201,6 +204,14 @@ def compose_recipe(
         f'recipe_output="{storage_mount}${{output_path#/workspace}}"',
         'mkdir -p "$recipe_output"',
     ]
+    local_stage_signal = (
+        "printf '%s\\n' "
+        f'"$dataset_stage" >> "$recipe_output/{LOCAL_DATASET_STAGE_LOG}"'
+        if local_python is not None
+        else ""
+    )
+    if local_stage_signal:
+        body.append(local_stage_signal)
     for asset in assets:
         mounted = storage_mount + asset.path.removeprefix("/workspace")
         path = shlex.quote(mounted)
@@ -212,6 +223,8 @@ def compose_recipe(
         body.append(f'cp {paths["support_file"]} "$recipe_output/job-spec.json"')
 
     def stage(name: str, command: str) -> str:
+        if local_stage_signal:
+            return f"dataset_stage={name}\n{local_stage_signal}\n{command}"
         return f"dataset_stage={name}\n{command}"
 
     if "prepare" in paths:

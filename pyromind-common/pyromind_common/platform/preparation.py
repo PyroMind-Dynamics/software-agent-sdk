@@ -7,12 +7,18 @@ import hashlib
 import json
 import os
 import re
+import shlex
+import signal
 import subprocess
 import sys
-from collections.abc import Mapping
+import tempfile
+import threading
+import time
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, Self, TypedDict
+from typing import IO, Any, Literal, Self, TypedDict
 from uuid import UUID
 
 from pydantic import BaseModel
@@ -24,6 +30,7 @@ from pyromind_common.platform.credentials import (
 )
 from pyromind_common.platform.paths import to_agent_storage_path, to_storage_api_path
 from pyromind_common.platform.recipe import (
+    LOCAL_DATASET_STAGE_LOG,
     RECIPE_INPUT,
     RECIPE_OUTPUT,
     compose_recipe,
@@ -324,7 +331,7 @@ def prepare_pipeline(
     if script.suffix != ".py":
         raise ValueError("Pipeline script must be a Python file")
     ast.parse(script.read_text(encoding="utf-8-sig"), filename=str(script))
-    if output_schema in {"vision", "structured"}:
+    if model_profile == "vision":
         validate_managed_image_pipeline(
             script, runtime_public_names(effective_runtime / "image_utils.py")
         )
@@ -481,6 +488,14 @@ def _verify_local_train_splits(
     receipt = json.loads((directory / "verification.json").read_bytes())
     for split, required in (("train", True), ("val", uses_validation)):
         path = directory / f"{split}_messages.jsonl"
+        if not path.exists() and not path.is_symlink():
+            if required:
+                raise ValueError(f"{path.name} must be nonempty")
+            if receipt[f"{split}_rows"] != 0 or (
+                receipt[f"{split}_sha256"] != hashlib.sha256(b"").hexdigest()
+            ):
+                raise ValueError(f"{path.name} changed after Dataset verification")
+            continue
         if path.resolve(strict=True) != path or not path.is_file():
             raise ValueError(f"{path.name} must be a regular file in the replay output")
         with path.open("rb") as stream:
@@ -519,19 +534,205 @@ class LocalDatasetRun(TypedDict):
     workflow: dict[str, Any]
 
 
+LOCAL_DATASET_STAGE_TIMEOUT = 900
+_LOCAL_DATASET_STAGES = (
+    "asset_verification",
+    "input_preparation",
+    "processing",
+    "export",
+    "verification",
+    "export_contract",
+)
+
+
+class LocalDatasetExecutionError(ValueError):
+    """A local Dataset command failed or exceeded its time budget."""
+
+    def __init__(
+        self,
+        stage: str,
+        directory: Path,
+        *,
+        exit_code: int | None = None,
+        diagnostic: str | None = None,
+    ) -> None:
+        self.stage = stage
+        self.exit_code = exit_code
+        self.output_dir = str(directory)
+        failure = (
+            f"failed at {stage} with exit {exit_code}"
+            if exit_code is not None
+            else f"timed out at {stage} after {LOCAL_DATASET_STAGE_TIMEOUT} seconds"
+        )
+        super().__init__(
+            f"Local Dataset execution {failure}. "
+            + (f"{diagnostic}. " if diagnostic else "")
+            + f"Check the artifacts and logs under {directory}."
+        )
+
+
+def _local_dataset_progress(
+    stage: str, started: float, directory: Path, detail: str = ""
+) -> None:
+    print(
+        f"PYROMIND_DATASET_PROGRESS stage={stage} "
+        f"elapsed_seconds={time.monotonic() - started:.1f} "
+        f"logs_dir={directory}{detail}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def _local_dataset_stage_signals(directory: Path) -> list[str]:
+    try:
+        with (directory / LOCAL_DATASET_STAGE_LOG).open("rb") as progress:
+            markers = progress.read(512).decode("ascii", errors="ignore").splitlines()
+    except FileNotFoundError:
+        return []
+    return [stage for stage in _LOCAL_DATASET_STAGES if stage in markers]
+
+
+def _exit_local_dataset_on_signal(signum: int, _frame: object) -> None:
+    raise SystemExit(128 + signum)
+
+
+@contextmanager
+def _local_dataset_process(
+    args: list[str],
+    *,
+    cwd: Path,
+    environment: Mapping[str, str],
+    stdout: int | IO[bytes],
+    stderr: int | IO[bytes],
+) -> Iterator[subprocess.Popen[bytes]]:
+    # A foreground terminal normally cancels the SDK with SIGTERM. Unwind the
+    # context so its separate child group is cleaned up before the SDK exits.
+    handle_term = (
+        threading.current_thread() is threading.main_thread()
+        and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+    )
+    if handle_term:
+        signal.signal(signal.SIGTERM, _exit_local_dataset_on_signal)
+    try:
+        process = subprocess.Popen(
+            args,
+            cwd=cwd,
+            env=environment,
+            stdout=stdout,
+            stderr=stderr,
+            start_new_session=True,
+        )
+        completed = False
+        try:
+            yield process
+            completed = process.returncode == 0
+        finally:
+            if not completed:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                with suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=2)
+    finally:
+        if handle_term:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
+def _run_local_dataset_command(
+    command: str,
+    *,
+    cwd: Path,
+    environment: Mapping[str, str],
+    directory: Path,
+    started: float,
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    args = ["sh", "-c", command]
+    deadline = time.monotonic() + LOCAL_DATASET_STAGE_TIMEOUT
+    stage = "execution"
+    reported = set()
+    # The recipe only logs fixed stage names. Raw command output stays private.
+    with (
+        tempfile.TemporaryFile() as stderr,
+        _local_dataset_process(
+            args,
+            cwd=cwd,
+            environment=environment,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr,
+        ) as process,
+    ):
+        while True:
+            try:
+                code = process.wait(timeout=min(1, max(0, deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                code = None
+            for marker in _local_dataset_stage_signals(directory):
+                if marker not in reported:
+                    stage = marker
+                    reported.add(marker)
+                    _local_dataset_progress(marker, started, directory)
+            if code is not None:
+                break
+            if time.monotonic() >= deadline:
+                raise LocalDatasetExecutionError(stage, directory) from None
+        stderr.seek(0, os.SEEK_END)
+        stderr.seek(max(0, stderr.tell() - 65536))
+        diagnostics = stderr.read().decode("utf-8", errors="replace")
+    return subprocess.CompletedProcess(args, code, "", diagnostics), stage
+
+
+def _prepare_local_dataset_runtime(
+    *, runtime_dir: Path, cwd: Path, environment: Mapping[str, str], directory: Path
+) -> str:
+    with (
+        tempfile.TemporaryFile() as stdout,
+        _local_dataset_process(
+            [sys.executable, str(runtime_dir / "sandbox_sample.py"), "--prepare"],
+            cwd=cwd,
+            environment=environment,
+            stdout=stdout,
+            stderr=subprocess.DEVNULL,
+        ) as process,
+    ):
+        try:
+            code = process.wait(timeout=LOCAL_DATASET_STAGE_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise LocalDatasetExecutionError("runtime_preparation", directory) from None
+        if code != 0:
+            raise LocalDatasetExecutionError(
+                "runtime_preparation",
+                directory,
+                exit_code=code,
+                diagnostic="The sandbox could not prepare its CPU DataFlow runtime",
+            )
+        stdout.seek(0)
+        try:
+            runtime = json.loads(stdout.read())
+        except ValueError:
+            runtime = None
+    if (
+        not isinstance(runtime, dict)
+        or not runtime.get("ready")
+        or not isinstance(runtime.get("interpreter"), str)
+    ):
+        raise ValueError("The sandbox did not return a prepared DataFlow interpreter")
+    return runtime["interpreter"]
+
+
 def _local_dataset_failure(
     result: subprocess.CompletedProcess[str],
     directory: Path,
     fields: Mapping[str, str],
-) -> ValueError:
+    last_stage: str,
+) -> LocalDatasetExecutionError:
     stages = re.findall(
         r"^PYROMIND_DATASET_FAILURE stage="
-        r"(asset_verification|input_preparation|processing|export|verification) "
+        r"(asset_verification|input_preparation|processing|export|verification|"
+        r"export_contract) "
         r"exit=\d+$",
         result.stderr,
         re.MULTILINE,
     )
-    stage = stages[-1] if stages else "execution"
+    stage = stages[-1] if stages else last_stage
     diagnostics = (
         "Replay requires 1-5 manifest rows",
         "Replay needs at least 2 rows for the train/validation split",
@@ -543,19 +744,18 @@ def _local_dataset_failure(
         "Vision image placeholders do not match training media",
         "Sample does not identify one source record",
         "Sample duplicated across training or validation",
-        "Exported splits do not cover the input batch exactly once",
+        "Empty training split",
         "Fixed train-time validation has changed",
         "Fixed validation overlaps with this batch",
         "Media resolves outside Storage",
         "Expected a regular Storage file without symlinks",
         "Pillow is required to decode training images",
+        "Optional-field export check failed",
         *(f"cannot read {name}" for name in fields.values()),
     )
     reason = next((text for text in diagnostics if text in result.stderr), None)
-    return ValueError(
-        f"Local Dataset execution failed at {stage} with exit {result.returncode}. "
-        + (f"{reason}. " if reason else "")
-        + f"Check the artifacts and logs under {directory}."
+    return LocalDatasetExecutionError(
+        stage, directory, exit_code=result.returncode, diagnostic=reason
     )
 
 
@@ -584,6 +784,8 @@ def run_pipeline_locally(
     ):
         raise ValueError("Local Dataset execution needs a fresh mounted run directory")
     staging.local.mkdir(parents=True)
+    started = time.monotonic()
+    _local_dataset_progress("recipe_preparation", started, staging.local)
     graph = prepare_pipeline(
         options,
         files=files,
@@ -603,24 +805,13 @@ def run_pipeline_locally(
     environment.pop("PYROMIND_DATAFLOW_PROFILES", None)
     environment.pop("DF_API_KEY", None)
     environment.pop("param", None)
-    result = subprocess.run(
-        [sys.executable, str(runtime_dir / "sandbox_sample.py"), "--prepare"],
+    _local_dataset_progress("runtime_preparation", started, staging.local)
+    python = _prepare_local_dataset_runtime(
+        runtime_dir=runtime_dir,
         cwd=files.root,
-        env=environment,
-        capture_output=True,
-        text=True,
-        timeout=900,
-        check=False,
+        environment=environment,
+        directory=staging.local,
     )
-    if result.returncode != 0:
-        raise ValueError(
-            "Local Dataset runtime_preparation failed: "
-            "the sandbox could not prepare its CPU DataFlow runtime"
-        )
-    runtime = json.loads(result.stdout)
-    if not runtime.get("ready") or not isinstance(runtime.get("interpreter"), str):
-        raise ValueError("The sandbox did not return a prepared DataFlow interpreter")
-    python = runtime["interpreter"]
     profile = (
         dataflow_environment(inputs.model_profile)
         if inputs.model_profile != "none"
@@ -646,21 +837,48 @@ def run_pipeline_locally(
         ),
         train_fields=train_fields,
     )
-    execution = subprocess.run(
-        ["sh", "-c", command],
+    exporter = next(asset for asset in recipe.assets if asset.role == "export")
+    probe = [
+        python,
+        str(runtime_dir / "verify_export_contract.py"),
+        "--exporter",
+        exporter.path,
+        "--output-dir",
+        str(staging.local),
+    ]
+    if recipe.fixed_validation_path:
+        probe.extend(["--fixed-validation", recipe.fixed_validation_path])
+    command += (
+        "\ndataset_stage=export_contract\n"
+        "printf '%s\\n' export_contract >> "
+        + shlex.quote(str(staging.local / LOCAL_DATASET_STAGE_LOG))
+        + "\n"
+        + shlex.join(probe)
+    )
+    execution, last_stage = _run_local_dataset_command(
+        command,
         cwd=files.root,
-        env=environment,
-        capture_output=True,
-        text=True,
-        timeout=900,
-        check=False,
+        environment=environment,
+        directory=staging.local,
+        started=started,
     )
     environment.pop("param", None)
     if execution.returncode != 0:
-        raise _local_dataset_failure(execution, staging.local, train_fields or {})
+        raise _local_dataset_failure(
+            execution, staging.local, train_fields or {}, last_stage
+        )
     _verify_local_train_splits(
         staging.local, uses_validation=train_uses_validation, fields=train_fields or {}
     )
+    counts = re.findall(
+        r"^PYROMIND_DATASET_COUNTS source=[0-9]+ retained=[0-9]+ "
+        r"train=[0-9]+ val=[0-9]+ unconsumed=[0-9]+$",
+        execution.stderr,
+        re.MULTILINE,
+    )
+    if counts:
+        print(counts[-1], file=sys.stderr, flush=True)
+    _local_dataset_progress("completed", started, staging.local, " exit=0")
     return {
         "output_dir": str(staging.local),
         "train_path": str(staging.local / "train_messages.jsonl"),

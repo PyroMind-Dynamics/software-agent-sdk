@@ -93,8 +93,13 @@ if __name__ == "__main__":
 Pipeline。需要程序化调用时可使用：
 
 ```python
+from image_utils import ImagePipelineConfig, run_image_pipeline
+
 run_image_pipeline(CONFIG, input_path, output_path, limit)
 ```
+
+受管图片脚本须显式导入并调用其中一个入口。程序化调用不需要额外导入 CLI
+入口；仅导入而不调用不会通过准备校验。
 
 `MultiImageSemanticLabelOperator` 定义在 `image_utils.py` 内（不在 `dataflow.operators`
 里），导入路径是 `from image_utils import MultiImageSemanticLabelOperator`；它由

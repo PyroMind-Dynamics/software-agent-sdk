@@ -41,6 +41,10 @@ INVALID_PLAN_STATUS = (
     "工作流任务的 business_status 无效。请使用 pending、in_progress、"
     "blocked、completed 或 failed。"
 )
+UNSUBMITTED_TURN_PAUSED = "unsubmitted_turn_paused"
+UNSUBMITTED_TURN_PAUSED_REASON = (
+    "本轮执行已停止，当前步骤尚未提交平台任务。可继续当前步骤，沿用本次执行。"
+)
 _BUSINESS_STATES = {
     "pending": "queued",
     "in_progress": "preparing",
@@ -48,6 +52,88 @@ _BUSINESS_STATES = {
     "completed": "succeeded",
     "failed": "failed",
 }
+
+
+def resumable_plan_execution(
+    project: ProjectView, snapshot: ConversationSnapshot
+) -> ExperimentExecutionView | None:
+    if (
+        snapshot.status not in {"idle", "finished", "paused"}
+        or snapshot.active_run_id
+        or snapshot.pending_inputs
+        or snapshot.pending_permissions
+        or snapshot.experiment_queue
+        or any(
+            task.status in {"pending", "running", "waiting"}
+            for task in snapshot.external_tasks
+        )
+    ):
+        return None
+    stages = {
+        stage.id
+        for stage in project.plan.stages
+        if stage.enabled and not stage.placeholder
+    }
+    tasks = {
+        task.id
+        for task in project.plan.tasks
+        if task.stage_id in stages and task.kind != "analysis"
+    }
+    current: dict[str, ExperimentExecutionView] = {}
+    for run in snapshot.experiment_executions or ():
+        if (
+            run.project_id != project.project_id
+            or run.plan_sequence != project.plan_sequence
+            or run.role_id != "main"
+            or run.task_id not in tasks
+        ):
+            continue
+        previous = current.get(run.task_id)
+        if previous is None or (run.plan_attempt or 1) > (previous.plan_attempt or 1):
+            current[run.task_id] = run
+    candidates = [
+        run
+        for run in current.values()
+        if (
+            run.state == "preparing"
+            or (run.state == "needs_input" and UNSUBMITTED_TURN_PAUSED in run.blockers)
+        )
+        and not run.platform_task_id
+        and not run.platform_task_ids
+        and not run.preparation_run_id
+        and not run.report_input_paths
+        and not run.registered_report_ids
+    ]
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def pause_unsubmitted_plan_execution(
+    run: ExperimentExecutionView, snapshot: ConversationSnapshot
+) -> ExperimentExecutionView:
+    if (
+        run.role_id != "main"
+        or run.state != "preparing"
+        or run.platform_task_id
+        or run.platform_task_ids
+        or run.preparation_run_id
+        or run.report_input_paths
+        or run.registered_report_ids
+        or snapshot.pending_inputs
+        or snapshot.pending_permissions
+        or snapshot.experiment_queue
+        or any(
+            task.status in {"pending", "running", "waiting"}
+            for task in snapshot.external_tasks
+        )
+    ):
+        return run
+    return run.model_copy(
+        update={
+            "state": "needs_input",
+            "waiting_reason": UNSUBMITTED_TURN_PAUSED_REASON,
+            "blockers": (*run.blockers, UNSUBMITTED_TURN_PAUSED),
+        }
+    )
 
 
 def _business_status(row: dict) -> object:

@@ -263,6 +263,11 @@ graph = prepare_pipeline(
 | `run_pipeline_locally(options, *, files, staging, runtime_dir, run_id, train_uses_validation=True, train_fields=None)` | 本地执行小样，返回 `output_dir`、`train_path`、`validation_path`、`recipe`、`workflow`。要求 full 模式、导出脚本及新的挂载运行目录。 |
 | `verify_pipeline_locally(options, *, files, staging, runtime_dir, run_id, train_uses_validation=True, train_fields=None)` | 本地回放，返回 `local-replay.json` 路径；另须 `options.replay_of_task_id`。 |
 
+完整小样和回放使用当前 SDK 解释器前台运行，终端工具传 `timeout=1860`，为 SDK 的
+运行时准备和配方执行各 900 秒预留余量。SDK 通过标准错误流显示准备、处理、导出和验证阶段，
+以及耗时和本轮日志目录。失败时查看返回的阶段和退出码。终端工具应保留真实退出结果；
+本地执行没有平台终态回调，需在执行回合处理结果。
+
 `train_fields` 是训练读取器字段名到实际列名的映射。模型 profile 的公开配置会冻结指纹，
 提交时必须匹配；不要移除指纹。自定义网关须使用完整、匹配的非密钥配置与已授权密钥，
 跨 Python 进程需要重建相同 profile，不能把新网关与其他服务的密钥混用。

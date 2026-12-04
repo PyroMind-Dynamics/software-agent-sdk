@@ -67,7 +67,14 @@ def _pip_install_command(
     options = ["--timeout", "20", "--retries", "2", "--progress-bar", "off"]
     route = cluster if cluster is not None else os.environ.get(ENV_CLUSTER, "")
     if parse_cluster_code(route)[0] == "cn-east-1":
-        options.extend(["--index-url", "https://mirrors.aliyun.com/pypi/simple/"])
+        options.extend(
+            [
+                "--index-url",
+                "http://mirrors.cloud.aliyuncs.com/pypi/simple/",
+                "--trusted-host",
+                "mirrors.cloud.aliyuncs.com",
+            ]
+        )
     wrapper = (
         "import subprocess, sys\n"
         "try:\n"
@@ -172,6 +179,8 @@ def validate_managed_image_pipeline(
         raise ValueError(f"Could not parse image pipeline: {exc}") from exc
 
     imported_image_utils: set[str] = set()
+    runners: set[str] = set()
+    runner_names = {"run_image_pipeline", "run_image_pipeline_from_cli"}
     for node in ast.walk(tree):
         if isinstance(node, (ast.For, ast.AsyncFor, ast.While, ast.comprehension)):
             raise ValueError(
@@ -205,11 +214,24 @@ def validate_managed_image_pipeline(
                 + ", ".join(unknown)
             )
         imported_image_utils.update(imported)
+        runners.update(
+            alias.asname or alias.name
+            for alias in node.names
+            if alias.name in runner_names
+        )
 
-    required = {"ImagePipelineConfig", "run_image_pipeline_from_cli"}
-    missing = sorted(required - imported_image_utils)
-    if missing:
-        raise ValueError("Managed image pipeline must import: " + ", ".join(missing))
+    if "ImagePipelineConfig" not in imported_image_utils:
+        raise ValueError("Managed image pipeline must import ImagePipelineConfig")
+    if not any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in runners
+        for node in ast.walk(tree)
+    ):
+        raise ValueError(
+            "Managed image pipeline must call run_image_pipeline "
+            "or run_image_pipeline_from_cli"
+        )
 
 
 RUNTIME_FILENAMES = DATAFLOW_RUNTIME_FILENAMES

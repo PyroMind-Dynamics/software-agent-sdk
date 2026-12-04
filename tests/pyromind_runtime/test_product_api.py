@@ -66,6 +66,7 @@ from pyromind_runtime.application.consolidation_evidence import (
     ConsolidationStageEvidence,
 )
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
+from pyromind_runtime.application.versions import Versions
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.commands import UserMessageCommand
 from pyromind_runtime.domain.content import JsonObject, TextContent
@@ -75,7 +76,11 @@ from pyromind_runtime.domain.echomind_resources import RuntimeResourceProposalAr
 from pyromind_runtime.domain.errors import ProductRuntimeError
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
+from pyromind_runtime.infrastructure.file_artifact_snapshots import (
+    FileArtifactSnapshots,
+)
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
+from pyromind_runtime.infrastructure.sqlite_version_store import SQLiteVersionStore
 from pyromind_runtime.ports.harness import SessionSpec
 from pyromind_runtime.ports.storage import EvaluationStorageMissingError
 
@@ -298,7 +303,13 @@ def test_composed_app_mounts_echomind_project_routes(tmp_path) -> None:
 async def test_project_consolidation_rejects_other_owner_and_stale_review(
     tmp_path, monkeypatch
 ):
-    runtime = ConversationRuntime(tmp_path / "conversations", FakeAdapter())
+    versions = Versions(
+        SQLiteVersionStore(tmp_path / "versions.sqlite3"),
+        FileArtifactSnapshots(tmp_path / "storage"),
+    )
+    runtime = ConversationRuntime(
+        tmp_path / "conversations", FakeAdapter(), versions=versions
+    )
     app = _app(tmp_path, runtime)
     app.include_router(echomind_router)
     projects = ProjectStore.for_conversations_dir(tmp_path / "conversations")
@@ -328,6 +339,9 @@ async def test_project_consolidation_rejects_other_owner_and_stale_review(
             profile_id="echomind",
         ),
         RequestContext(user_id="42", profile_id="echomind"),
+    )
+    versions.project(
+        conversation_id, RequestContext(user_id="42", profile_id="echomind")
     )
     receipt = ConsolidationStageEvidence(
         task_id="101",

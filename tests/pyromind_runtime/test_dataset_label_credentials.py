@@ -468,7 +468,8 @@ test "$DF_MODEL_NAME" = "$EXPECTED_MODEL" &&
 test "$DF_API_URL" = "$EXPECTED_ENDPOINT" &&
 test "$recipe_source" = '/target-workspace/new round/batch-2' &&
 test "$recipe_output" = "$EXPECTED_OUTPUT" &&
-test "$PIP_INDEX_URL" = 'https://mirrors.aliyun.com/pypi/simple/'
+test "$PIP_INDEX_URL" = 'http://mirrors.cloud.aliyuncs.com/pypi/simple/' &&
+test "$PIP_TRUSTED_HOST" = 'mirrors.cloud.aliyuncs.com'
 """
     )
     subprocess.run(

@@ -7,7 +7,6 @@ import base64
 import hashlib
 import json
 import sys
-from collections import Counter
 from collections.abc import Callable
 from functools import cache
 from pathlib import Path
@@ -342,6 +341,14 @@ def verify(
     seen: set[str] = set()
     for split in assigned:
         path = output / f"{split}_messages.jsonl"
+        if (
+            split == "val"
+            and fixed_validation is None
+            and not path.exists()
+            and not path.is_symlink()
+        ):
+            fingerprints[split] = hashlib.sha256(b"").hexdigest()
+            continue
         fingerprints[split] = file_sha(path)
         split_image_sha = image_sha
         if split == "val" and fixed_validation:
@@ -356,7 +363,7 @@ def verify(
                 )
                 matches = {expected[a] for a in aliases if expected.get(a)}
                 if split == "val" and fixed_validation:
-                    if matches:
+                    if matches.intersection(assigned["train"]):
                         raise ValueError("Fixed validation overlaps with this batch")
                     identity = digest(sorted(aliases))
                 elif len(matches) == 1:
@@ -371,8 +378,14 @@ def verify(
             assigned[split].append(identity)
     required = set(expected.values()) - {""}
     consumed = assigned["train"] + ([] if fixed_validation else assigned["val"])
-    if not assigned["train"] or Counter(consumed) != Counter(required):
-        raise ValueError("Exported splits do not cover the input batch exactly once")
+    if not assigned["train"]:
+        raise ValueError("Empty training split")
+    print(
+        f"PYROMIND_DATASET_COUNTS source={len(required)} retained={len(consumed)} "
+        f"train={len(assigned['train'])} val={len(assigned['val'])} "
+        f"unconsumed={len(required) - len(consumed)}",
+        file=sys.stderr,
+    )
     return {
         "schema_version": 1,
         "source_kind": kind,

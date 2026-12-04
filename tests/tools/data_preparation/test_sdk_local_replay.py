@@ -1,6 +1,10 @@
 import json
+import os
+import shlex
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import httpx
@@ -9,8 +13,11 @@ from PIL import Image
 from pyromind_sdk.client.studio import StudioClient
 
 from pyromind_common.platform.preparation import (
+    LocalDatasetExecutionError,
     LocalFiles,
     StagingDirectory,
+    _prepare_local_dataset_runtime,
+    _run_local_dataset_command,
     run_pipeline_locally,
     verify_pipeline_locally,
 )
@@ -32,6 +39,20 @@ from pyromind_runtime.domain.workflow_execution import DatasetRecipeReceipt
         (6, True, "messages", None, "1-5 manifest rows"),
         (1, False, "vision", None, None),
         (1, False, "vision_missing_gt", None, "cannot read target"),
+        (
+            1,
+            False,
+            "vision_optional_missing",
+            None,
+            "Optional-field export check failed",
+        ),
+        (
+            1,
+            False,
+            "vision_optional_null",
+            None,
+            "Optional-field export check failed",
+        ),
     ],
 )
 def test_local_replay_executes_frozen_recipe_and_only_marks_success(
@@ -40,6 +61,7 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
     processing_scripts,
     sdk_model_profiles,
     monkeypatch,
+    capsys,
     sample_count,
     uses_validation,
     field,
@@ -56,6 +78,7 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
     monkeypatch.setattr(StagingDirectory, "mounted", lambda path: staging)
     source = mount / "input.jsonl"
     vision = field.startswith("vision")
+    optional_export = field.startswith("vision_optional_")
     source_rows = []
     for number in range(sample_count):
         row = {"id": number, "text": f"prompt {number}"}
@@ -63,6 +86,8 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
             image = mount / f"image-{number}.png"
             Image.new("RGB", (2, 2), (number, 0, 0)).save(image)
             row["images"] = [str(image)]
+        if optional_export:
+            row["optional_info"] = "answer"
         source_rows.append(row)
     source.write_text("".join(json.dumps(row) + "\n" for row in source_rows))
     copy_script = (
@@ -74,11 +99,33 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
     (root / "pipeline.py").write_text(
         "import os\nassert os.environ.get('DF_API_KEY')\n" + copy_script
     )
+    if optional_export:
+        metadata = {
+            "output_format": "structured",
+            "response_json_schema": {
+                "type": "object",
+                "required": ["text", "images"],
+                "properties": {
+                    "text": {"type": "string"},
+                    "images": {"type": "array"},
+                    "optional_info": {"type": ["string", "null"]},
+                },
+            },
+        }
+        with (root / "pipeline.py").open("a") as pipeline:
+            pipeline.write(
+                f"(destination.parent / 'runtime_metadata.json').write_text("
+                f"{json.dumps(metadata)!r})\n"
+            )
+    target = "    row['target'] = 'answer'\n" if field == "vision" else ""
+    if field == "vision_optional_missing":
+        target = "    row['target'] = row['optional_info']\n"
+    elif field == "vision_optional_null":
+        target = "    row['target'] = row.get('optional_info', 'answer').strip()\n"
     export_fields = (
         "    row['media'] = row.pop('images')\n"
         "    row['question'] = row['text']\n"
-        "    row['instructions'] = ''\n"
-        + ("    row['target'] = 'answer'\n" if field == "vision" else "")
+        "    row['instructions'] = ''\n" + target
         if vision
         else '    row["messages"] = [{"role": "user", "content": row["text"]},\n'
         '                       {"role": "assistant", "content": "answer"}]\n'
@@ -86,6 +133,7 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
     (root / "export.py").write_text(
         "import json, os, sys\n"
         "from pathlib import Path\n"
+        "print(os.environ['DF_API_KEY'])\n"
         "print(os.environ['DF_API_KEY'], file=sys.stderr)\n"
         "source, output = map(Path, sys.argv[1:])\n"
         "rows = []\n"
@@ -96,27 +144,26 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
         "(output / 'train_messages.jsonl').write_text(rows[0])\n"
         "(output / 'val_messages.jsonl').write_text(''.join(rows[1:]))\n"
     )
-    real_run = subprocess.run
+    real_process = subprocess.Popen
 
-    def run_in_test_mount(command, **kwargs):
+    def execute_in_test_mount(command, **kwargs):
+        assert kwargs["start_new_session"]
         if command[-1] == "--prepare":
             assert "param" not in kwargs["env"]
-            return subprocess.CompletedProcess(
-                command,
-                0,
-                json.dumps({"ready": True, "interpreter": sys.executable}),
-                "",
+            response = json.dumps({"ready": True, "interpreter": sys.executable})
+            return real_process(
+                [sys.executable, "-c", f"print({response!r})"], **kwargs
             )
         assert command[:2] == ["sh", "-c"]
         key = sdk_model_profiles["text"]["DF_API_KEY"]
         assert kwargs["env"]["param"] == key and key not in command[2]
         assert "PYROMIND_DATAFLOW_PROFILES" not in kwargs["env"]
         assert " -m venv " not in command[2]
-        return real_run(
+        return real_process(
             [*command[:2], command[2].replace("/workspace", str(mount))], **kwargs
         )
 
-    monkeypatch.setattr(subprocess, "run", run_in_test_mount)
+    monkeypatch.setattr(subprocess, "Popen", execute_in_test_mount)
 
     def forbidden(*args, **kwargs):
         pytest.fail("Local proof must not call Studio or a platform validator")
@@ -163,13 +210,44 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
         with pytest.raises(ValueError, match=error) as exc:
             execute()
         assert sdk_model_profiles["text"]["DF_API_KEY"] not in str(exc.value)
+        assert sdk_model_profiles["text"]["DF_API_KEY"] not in capsys.readouterr().err
         if error.startswith("cannot read"):
             assert "at verification" in str(exc.value)
+            assert isinstance(exc.value, LocalDatasetExecutionError)
+            assert exc.value.exit_code == 1
+        if optional_export:
+            assert isinstance(exc.value, LocalDatasetExecutionError)
+            assert exc.value.stage == "export_contract"
+            assert exc.value.exit_code == 1
+            assert (staging.local / "train_messages.jsonl").is_file()
         assert not marker.exists()
         if error.endswith("rows"):
             assert not (staging.local / "processed.jsonl").exists()
         return
     outcome = execute()
+    progress = capsys.readouterr().err
+    stages = [
+        line.split("stage=")[1].split()[0]
+        for line in progress.splitlines()
+        if line.startswith("PYROMIND_DATASET_PROGRESS ")
+    ]
+    assert stages == [
+        "recipe_preparation",
+        "runtime_preparation",
+        "asset_verification",
+        "input_preparation",
+        "processing",
+        "export",
+        "verification",
+        "export_contract",
+        "completed",
+    ]
+    assert "exit=0" in progress
+    assert (
+        f"PYROMIND_DATASET_COUNTS source={sample_count} retained={sample_count} "
+        f"train=1 val={sample_count - 1} unconsumed=0"
+    ) in progress
+    assert sdk_model_profiles["text"]["DF_API_KEY"] not in progress
     if original_task is None:
         assert isinstance(outcome, dict)
         assert not marker.exists()
@@ -207,3 +285,122 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
     )
     with pytest.raises(FileExistsError):
         execute()
+
+
+@pytest.fixture
+def local_dataset_worker(tmp_path):
+    script = tmp_path / "worker.py"
+    script.write_text(
+        "import os, time\n"
+        "from pathlib import Path\n"
+        "Path('worker.pid').write_text(str(os.getpid()))\n"
+        "time.sleep(1.6)\n"
+        "Path('unexpected-write').touch()\n"
+        "time.sleep(10)\n"
+    )
+    return script
+
+
+def assert_local_worker_stopped(directory):
+    pid = int((directory / "worker.pid").read_text())
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline:
+        state = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "stat="],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if state.returncode != 0 or state.stdout.strip().startswith("Z"):
+            break
+        time.sleep(0.02)
+    else:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        pytest.fail(f"Local Dataset worker PID {pid} is still running")
+    assert not (directory / "unexpected-write").exists()
+
+
+@pytest.mark.parametrize("failure", ["execution_timeout", "runtime_timeout", "error"])
+def test_local_dataset_failure_stops_the_process_tree(
+    tmp_path, local_dataset_worker, monkeypatch, capsys, failure
+):
+    monkeypatch.setattr(
+        "pyromind_common.platform.preparation.LOCAL_DATASET_STAGE_TIMEOUT", 1
+    )
+    environment = {"param": "dummy-secret-do-not-print"}
+    if failure == "runtime_timeout":
+        (tmp_path / "sandbox_sample.py").write_text(
+            "import subprocess, sys\n"
+            f"subprocess.run([sys.executable, {str(local_dataset_worker)!r}])\n"
+        )
+        with pytest.raises(LocalDatasetExecutionError) as caught:
+            _prepare_local_dataset_runtime(
+                runtime_dir=tmp_path,
+                cwd=tmp_path,
+                environment=environment,
+                directory=tmp_path,
+            )
+        assert caught.value.stage == "runtime_preparation"
+    else:
+        worker_command = shlex.join([sys.executable, str(local_dataset_worker)])
+        command = (
+            "printf 'asset_verification\\nprocessing\\n' > local-stages.log; "
+            'printf "%s\\n" "$param" >&2; '
+            f"{worker_command} & wait"
+        )
+        if failure == "error":
+
+            def read_error(_directory):
+                raise OSError("Test progress read failure")
+
+            monkeypatch.setattr(
+                "pyromind_common.platform.preparation._local_dataset_stage_signals",
+                read_error,
+            )
+        expected = OSError if failure == "error" else LocalDatasetExecutionError
+        with pytest.raises(expected) as caught:
+            _run_local_dataset_command(
+                command,
+                cwd=tmp_path,
+                environment=environment,
+                directory=tmp_path,
+                started=time.monotonic(),
+            )
+        if failure == "execution_timeout":
+            assert isinstance(caught.value, LocalDatasetExecutionError)
+            assert caught.value.stage == "processing"
+            assert caught.value.exit_code is None
+            assert caught.value.output_dir == str(tmp_path)
+            stderr = capsys.readouterr().err
+            assert "stage=processing" in stderr
+            assert f"logs_dir={tmp_path}" in stderr
+            assert environment["param"] not in stderr + str(caught.value)
+    assert_local_worker_stopped(tmp_path)
+
+
+def test_local_dataset_sigterm_stops_the_process_tree(tmp_path, local_dataset_worker):
+    shell = f"{shlex.join([sys.executable, str(local_dataset_worker)])} & wait"
+    runner = (
+        "import time\n"
+        "from pathlib import Path\n"
+        "from pyromind_common.platform.preparation import _run_local_dataset_command\n"
+        f"_run_local_dataset_command({shell!r}, cwd=Path.cwd(), environment={{}}, "
+        "directory=Path.cwd(), started=time.monotonic())\n"
+    )
+    parent = subprocess.Popen([sys.executable, "-c", runner], cwd=tmp_path)
+    try:
+        deadline = time.monotonic() + 4
+        while not (tmp_path / "worker.pid").exists() and time.monotonic() < deadline:
+            assert parent.poll() is None
+            time.sleep(0.02)
+        assert (tmp_path / "worker.pid").exists()
+        parent.terminate()
+        assert parent.wait(timeout=2) == 128 + signal.SIGTERM
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait()
+    assert_local_worker_stopped(tmp_path)

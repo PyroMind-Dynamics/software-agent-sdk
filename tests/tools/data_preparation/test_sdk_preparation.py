@@ -38,6 +38,14 @@ from pyromind_common.platform.workflows import prepare_workflow
 from pyromind_runtime.domain import storage_paths as product_paths
 
 
+MANAGED_IMAGE_PIPELINE = (
+    "from image_utils import ImagePipelineConfig, run_image_pipeline_from_cli\n"
+    "CONFIG = ImagePipelineConfig("
+    "output_format='structured', labeling_system_prompt='Inspect')\n"
+    "run_image_pipeline_from_cli(CONFIG)\n"
+)
+
+
 @pytest.mark.parametrize(
     ("directory", "expected"),
     [
@@ -247,7 +255,9 @@ def test_pipeline_requires_model_configuration_before_freezing(
 def test_pipeline_binds_model_credentials_only_to_the_transport_graph(
     sdk_files, sdk_staging, sdk_run_id, processing_scripts, sdk_model_profiles, profile
 ):
-    (sdk_files.root / "pipeline.py").write_text("print('model pipeline')\n")
+    (sdk_files.root / "pipeline.py").write_text(
+        MANAGED_IMAGE_PIPELINE if profile == "vision" else "print('model pipeline')\n"
+    )
     graph = prepare_pipeline(
         PipelineOptions(
             script_path="pipeline.py",
@@ -271,6 +281,39 @@ def test_pipeline_binds_model_credentials_only_to_the_transport_graph(
     assert f"export DF_API_KEY={key}" in command
     assert sdk_model_profiles[profile]["DF_MODEL_NAME"] in command
     assert key not in graph["nodes"][0]["data"]["config"]["command"]
+
+
+@pytest.mark.parametrize("profile", ["none", "text", "vision"])
+def test_structured_output_only_uses_managed_image_rules_for_vision(
+    sdk_files, sdk_staging, sdk_run_id, processing_scripts, sdk_model_profiles, profile
+):
+    (sdk_files.root / "pipeline.py").write_text(
+        "records = [str(number) for number in range(2)]\n"
+    )
+    options = PipelineOptions(
+        script_path="pipeline.py",
+        input_path="/workspace/input.jsonl",
+        model_profile=profile,
+        output_schema="structured",
+    )
+    if profile == "vision":
+        with pytest.raises(ValueError, match="configuration-only"):
+            prepare_pipeline(
+                options,
+                files=sdk_files,
+                staging=sdk_staging,
+                runtime_dir=processing_scripts / "preparation",
+                run_id=sdk_run_id,
+            )
+        return
+    graph = prepare_pipeline(
+        options,
+        files=sdk_files,
+        staging=sdk_staging,
+        runtime_dir=processing_scripts / "preparation",
+        run_id=sdk_run_id,
+    )
+    assert graph["nodes"][0]["data"]["config"]["command"]
 
 
 @pytest.mark.parametrize(
@@ -484,7 +527,11 @@ def test_pipeline_recipe_reuses_frozen_business_builders(
     monkeypatch,
 ):
     for name in ("pipeline.py", "export.py"):
-        (sdk_files.root / name).write_text("print('recipe')\n")
+        (sdk_files.root / name).write_text(
+            MANAGED_IMAGE_PIPELINE
+            if name == "pipeline.py" and profile == "vision"
+            else "print('recipe')\n"
+        )
     options = PipelineOptions(
         script_path="pipeline.py",
         sft_export_script_path="export.py",

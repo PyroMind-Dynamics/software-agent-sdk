@@ -1,0 +1,417 @@
+import asyncio
+import json
+import threading
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from requests.adapters import HTTPAdapter
+
+from pyromind_common.platform.workflows import submit_workflow
+from pyromind_runtime.application.conversation_runtime import ConversationRuntime
+from pyromind_runtime.application.echomind_chat import MANAGER_PROFILE
+from pyromind_runtime.application.plan_execution import (
+    PLAN_PATH,
+    UNSUBMITTED_TURN_PAUSED,
+    pause_unsubmitted_plan_execution,
+    plan_executions,
+)
+from pyromind_runtime.application.preparation import Preparations
+from pyromind_runtime.domain.commands import UserMessageCommand
+from pyromind_runtime.domain.content import TextContent
+from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.errors import ProductRuntimeError
+from pyromind_runtime.domain.events import ProductEvent
+from pyromind_runtime.domain.experiment_plans import PlanInput, PlanOutput
+from pyromind_runtime.domain.preparation import PreparationPolicy
+from pyromind_runtime.domain.snapshot import ExternalTaskState
+from pyromind_runtime.domain.task_correlation import TaskCorrelation
+from pyromind_runtime.infrastructure.file_product_store import FileProductStore
+from pyromind_runtime.ports.harness import SessionSpec
+
+from .fake_adapter import FakeAdapter
+from .test_preparation import (
+    preparation_setup as preparation_setup,
+    ready_request as ready_request,
+)
+
+
+@pytest.fixture
+async def stopped_project(preparation_setup, ready_request, tmp_path, monkeypatch):
+    preparations, owner, original_policy = preparation_setup
+    owner = owner.model_copy(update={"profile_id": MANAGER_PROFILE})
+    preparations.initialize(owner)
+    policy = PreparationPolicy(
+        workflow_nodes=tuple(
+            node.model_copy(update={"roles": ()})
+            for node in original_policy.workflow_nodes
+        )
+    )
+    Preparations(preparations).set_plan(owner, ready_request, policy, 0)
+    original = preparations.activate(owner, 1, "create", cluster="test-cluster")
+    runtime = ConversationRuntime(
+        tmp_path / "conversations", FakeAdapter(), preparation_store=preparations
+    )
+    context = RequestContext(
+        user_id=owner.user_id, profile_id=owner.profile_id, x_cluster="test-cluster"
+    )
+    await runtime.create_conversation(
+        SessionSpec(
+            conversation_id=owner.conversation_id,
+            user_id=owner.user_id,
+            profile_id=owner.profile_id,
+            workspace_root=str(tmp_path / "conversations" / owner.conversation_id),
+            preparation_policy=policy,
+            delegated_roles=(),
+        ),
+        context,
+    )
+    task = original.plan.tasks[0].model_copy(
+        update={"id": "prepare_data", "stage_id": "dataset", "inputs": ()}
+    )
+    stage = original.plan.stages[0].model_copy(
+        update={"id": "dataset", "kind": "dataset"}
+    )
+    project = original.model_copy(
+        update={
+            "plan": original.plan.model_copy(
+                update={"stages": (stage,), "tasks": (task,)}
+            )
+        }
+    )
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    monkeypatch.setattr(runtime, "_schedule_read_recovery", lambda *a, **kw: None)
+    monkeypatch.setattr(runtime, "_schedule_notification_retry", lambda *a: None)
+    store = runtime._store(project.conversation_id)
+    active = runtime._active[project.conversation_id]
+    assert isinstance(active.adapter, FakeAdapter)
+    row = {
+        "id": task.id,
+        "stage_id": task.stage_id,
+        "attempt": 2,
+        "business_status": "in_progress",
+    }
+    (execution,) = plan_executions(project, [row])
+    runtime._record_execution(store, execution)
+    (store.conversation_dir / PLAN_PATH).write_text(json.dumps({"tasks": [row]}))
+    case = SimpleNamespace(
+        runtime=runtime,
+        context=context,
+        project=project,
+        store=store,
+        active=active,
+        adapter=active.adapter,
+        execution=execution,
+        row=row,
+        task=task,
+    )
+    try:
+        yield case
+    finally:
+        await runtime.close()
+
+
+async def _start_user_turn(case, command, *, context=None):
+    await case.runtime.submit_command(
+        case.project.conversation_id, command, context or case.context
+    )
+    case.adapter.emit(
+        case.project.conversation_id,
+        "status.changed",
+        {"status": "running"},
+        event_id=command.command_id + ":running",
+        run_id=command.command_id,
+    )
+    async with asyncio.timeout(2):
+        while case.store.load_snapshot().active_run_id != command.command_id:
+            await asyncio.sleep(0.01)
+    return json.loads(
+        (
+            await case.runtime.platform_sdk_context(
+                case.project.conversation_id, context or case.context
+            )
+        )["PYROMIND_PROJECT_EXECUTIONS"]
+    )
+
+
+async def test_first_sdk_context_keeps_admitted_scope_before_running_is_persisted(
+    stopped_project, monkeypatch
+):
+    case = stopped_project
+    command = UserMessageCommand(
+        command_id="continue-before-status-flush",
+        immediate=True,
+        content=(TextContent(text="继续当前步骤"),),
+    )
+    loop = asyncio.get_running_loop()
+    appending, appended = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    original = FileProductStore.append
+
+    def delayed_append(store, event):
+        delay = (
+            store.conversation_dir.name == case.project.conversation_id
+            and event.run_id == command.command_id
+            and event.type == "status.changed"
+            and event.payload.get("status") == "running"
+        )
+        if delay:
+            loop.call_soon_threadsafe(appending.set)
+            assert release.wait(2), "test did not release the status write"
+        result = original(store, event)
+        if delay:
+            loop.call_soon_threadsafe(appended.set)
+        return result
+
+    monkeypatch.setattr(FileProductStore, "append", delayed_append)
+    await case.runtime.submit_command(
+        case.project.conversation_id, command, case.context
+    )
+    case.adapter.emit(
+        case.project.conversation_id,
+        "status.changed",
+        {"status": "running"},
+        event_id=command.command_id + ":running",
+        run_id=command.command_id,
+    )
+    try:
+        async with asyncio.timeout(2):
+            await appending.wait()
+        assert case.store.load_snapshot().active_run_id is None
+        environment = await case.runtime.platform_sdk_context(
+            case.project.conversation_id, case.context
+        )
+        entries = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])
+        [target] = [entry for entry in entries if entry["is_current_turn"]]
+        assert (target["task_id"], target["attempt"]) == (case.task.id, 2)
+        assert target["out_ids"]["data_preparation"]
+        address = TaskCorrelation.model_validate_json(
+            target["out_ids"]["data_preparation"]
+        )
+        assert address.origin_run_id == command.command_id
+        assert address.execution
+        assert address.execution.plan_sequence == case.project.plan_sequence
+    finally:
+        release.set()
+        async with asyncio.timeout(2):
+            await appended.wait()
+
+
+async def test_pending_user_admissions_do_not_guess_the_current_turn(stopped_project):
+    case = stopped_project
+    for identity in ("first-admission", "second-admission"):
+        await case.runtime.submit_command(
+            case.project.conversation_id,
+            UserMessageCommand(
+                command_id=identity,
+                immediate=True,
+                content=(TextContent(text="当前步骤的状态？"),),
+            ),
+            case.context,
+        )
+    environment = await case.runtime.platform_sdk_context(
+        case.project.conversation_id, case.context
+    )
+    entries = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])
+    assert all(not entry["is_current_turn"] for entry in entries)
+    assert not case.adapter.external_task_notifications
+
+
+async def test_immediate_user_turn_keeps_scope_and_stopped_step_can_continue(
+    stopped_project, monkeypatch
+):
+    case = stopped_project
+    question = UserMessageCommand(
+        command_id="ask-current-status",
+        immediate=True,
+        content=(TextContent(text="当前进度是什么？"),),
+    )
+    entries = await _start_user_turn(case, question)
+    [current] = [entry for entry in entries if entry["is_current_turn"]]
+    assert (current["task_id"], current["attempt"]) == (case.task.id, 2)
+    assert not case.adapter.external_task_notifications
+    assert len(case.store.load_snapshot().experiment_executions) == 1
+    scope = case.runtime._continuation_id(case.project, case.task.id, 2)
+    assert case.store.load_snapshot().task_runs[question.command_id].task_id == scope
+    for event_type in ("status.changed", "run.finished"):
+        case.adapter.emit(
+            case.project.conversation_id,
+            event_type,
+            {"status": "idle"},
+            event_id=question.command_id + ":" + event_type,
+            run_id=question.command_id,
+        )
+    async with asyncio.timeout(2):
+        while (
+            UNSUBMITTED_TURN_PAUSED
+            not in case.store.load_snapshot().experiment_executions[0].blockers
+        ):
+            await asyncio.sleep(0.01)
+    await case.runtime._capture_plan_progress(case.active, case.store)
+    [paused] = case.store.load_snapshot().experiment_executions
+    assert paused.state == "needs_input" and paused.waiting_reason
+    assert paused.plan_sequence == case.project.plan_sequence
+    assert paused.plan_attempt == 2 and paused.platform_task_id is None
+    assert case.store.load_snapshot().task_runs[question.command_id].status == "idle"
+    resume = question.model_copy(
+        update={
+            "command_id": "continue-current-step",
+            "content": (TextContent(text="继续当前步骤"),),
+        }
+    )
+    entries = await _start_user_turn(case, resume)
+    [current] = [entry for entry in entries if entry["is_current_turn"]]
+    [resumed] = case.store.load_snapshot().experiment_executions
+    assert resumed.run_id == paused.run_id
+    assert resumed.plan_attempt == 2
+    assert resumed.state == "preparing" and resumed.waiting_reason is None
+    assert UNSUBMITTED_TURN_PAUSED not in resumed.blockers
+    assert not case.adapter.external_task_notifications
+    for name, value in (
+        await case.runtime.platform_sdk_context(
+            case.project.conversation_id, case.context
+        )
+    ).items():
+        monkeypatch.setenv(name, value)
+    client = Mock()
+    client.studio.session.get_adapter.return_value = HTTPAdapter(max_retries=0)
+    client.studio.create.return_value.task_id = "fixture-submission"
+    assert (
+        submit_workflow(
+            client,
+            {"name": "test-scoped-submit", "nodes": []},
+            out_id=current["out_ids"]["data_preparation"],
+        ).task_id
+        == "fixture-submission"
+    )
+    client.studio.create.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "case_name",
+    ["business_blocked", "external", "multiple", "upstream", "other_target"],
+)
+async def test_immediate_turn_does_not_guess_or_bypass_another_scope(
+    stopped_project, monkeypatch, case_name
+):
+    case = stopped_project
+    if case_name == "business_blocked":
+        case.runtime._record_execution(
+            case.store,
+            case.execution.model_copy(
+                update={"state": "needs_input", "waiting_reason": "需要确认标签策略"}
+            ),
+        )
+    elif case_name == "external":
+        case.store.append(
+            ProductEvent(
+                conversation_id=case.project.conversation_id,
+                type="external_task.submitted",
+                payload=ExternalTaskState(
+                    task_id="pending-platform-task",
+                    kind="data_preparation",
+                    status="running",
+                    submitted_at="2026-12-04T00:00:00Z",
+                    updated_at="2026-12-04T00:00:00Z",
+                ).model_dump(mode="json"),
+            )
+        )
+    elif case_name in {"multiple", "upstream"}:
+        other = case.task.model_copy(
+            update={"id": "other", "outputs": (PlanOutput(name="data"),)}
+        )
+        task = case.task
+        if case_name == "upstream":
+            task = task.model_copy(
+                update={
+                    "inputs": (
+                        PlanInput(name="input", task_id="other", output_name="data"),
+                    )
+                }
+            )
+        case.project = case.project.model_copy(
+            update={
+                "plan": case.project.plan.model_copy(update={"tasks": (other, task)})
+            }
+        )
+        monkeypatch.setattr(
+            case.runtime, "get_project", AsyncMock(return_value=case.project)
+        )
+        if case_name == "multiple":
+            case.runtime._record_execution(
+                case.store,
+                case.execution.model_copy(
+                    update={"run_id": "other:1", "task_id": "other", "plan_attempt": 1}
+                ),
+            )
+    context = (
+        replace(case.context, plan_task_id="explicit-other-target")
+        if case_name == "other_target"
+        else case.context
+    )
+    command = UserMessageCommand(
+        command_id="user-control",
+        immediate=True,
+        content=(TextContent(text="继续处理"),),
+    )
+    entries = await _start_user_turn(case, command, context=context)
+    assert all(not entry["is_current_turn"] for entry in entries)
+    assert not case.adapter.external_task_notifications
+    for name, value in (
+        await case.runtime.platform_sdk_context(case.project.conversation_id, context)
+    ).items():
+        monkeypatch.setenv(name, value)
+    entry = next(entry for entry in entries if entry["task_id"] == case.task.id)
+    client = Mock()
+    with pytest.raises(ValueError, match="is_current_turn|out_id"):
+        submit_workflow(
+            client,
+            {"name": "must-not-submit", "nodes": []},
+            out_id=entry["out_ids"].get("data_preparation", ""),
+        )
+    client.studio.create.assert_not_called()
+
+
+async def test_ordinary_message_or_unowned_project_cannot_inherit_scope(
+    stopped_project, monkeypatch
+):
+    case = stopped_project
+    command = UserMessageCommand(
+        command_id="ordinary-new-request", content=(TextContent(text="新的需求"),)
+    )
+    await case.runtime._bind_project_user_turn(
+        case.active, case.store, command, case.store.load_snapshot(), case.context
+    )
+    assert not case.active.project_user_turns
+    with pytest.raises(PermissionError):
+        await case.runtime.platform_sdk_context(
+            case.project.conversation_id,
+            replace(case.context, user_id="another-user"),
+        )
+    monkeypatch.setattr(case.runtime, "get_project", AsyncMock(return_value=None))
+    with pytest.raises(ProductRuntimeError, match="active EchoMind project"):
+        await case.runtime.submit_command(
+            case.project.conversation_id,
+            command.model_copy(update={"immediate": True}),
+            case.context,
+        )
+
+
+@pytest.mark.parametrize("waiting", ["business", "queue", "external", "report"])
+def test_turn_pause_does_not_replace_real_waiting_or_delivery(stopped_project, waiting):
+    case = stopped_project
+    snapshot, run = case.store.load_snapshot(), case.execution
+    if waiting == "business":
+        run = run.model_copy(
+            update={"state": "needs_input", "waiting_reason": "确认范围"}
+        )
+    elif waiting == "queue":
+        snapshot = snapshot.model_copy(update={"experiment_queue": ({"task_id": "q"},)})
+    elif waiting == "external":
+        run = run.model_copy(update={"platform_task_id": "already-submitted"})
+    else:
+        run = run.model_copy(
+            update={"report_input_paths": ("/workspace/output.jsonl",)}
+        )
+    assert pause_unsubmitted_plan_execution(run, snapshot) == run

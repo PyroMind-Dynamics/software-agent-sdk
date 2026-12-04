@@ -80,6 +80,7 @@ from pyromind_runtime.application.plan_artifact_delivery import (
 from pyromind_runtime.application.plan_execution import (
     INVALID_PLAN_STATUS,
     PLAN_PATH,
+    UNSUBMITTED_TURN_PAUSED,
     accepts_pending_retry,
     completed_callback_task,
     completed_plan_write,
@@ -88,6 +89,7 @@ from pyromind_runtime.application.plan_execution import (
     independent_plan_steps,
     model_evaluation_retry,
     next_approved_task,
+    pause_unsubmitted_plan_execution,
     plan_delivery_source,
     plan_evidence_instruction,
     plan_executions,
@@ -98,6 +100,7 @@ from pyromind_runtime.application.plan_execution import (
     recover_plan_delivery_rows,
     resolve_plan_output_paths,
     restore_saved_data_status,
+    resumable_plan_execution,
     shared_plan_tasks,
     with_plan_report,
     with_platform_states,
@@ -426,6 +429,7 @@ class _ActiveConversation:
     workflow_task_context: set[str] = field(default_factory=set)
     notification_resume_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     chat_dispatching: str | None = None
+    project_user_turns: dict[str, str] = field(default_factory=dict)
     stopping: asyncio.Event | None = None
 
     def touch(self) -> None:
@@ -2085,6 +2089,39 @@ class ConversationRuntime:
                 return task.id
         return None
 
+    async def _bind_project_user_turn(
+        self,
+        active: _ActiveConversation,
+        store: FileProductStore,
+        command: UserMessageCommand,
+        snapshot: ConversationSnapshot,
+        context: RequestContext,
+    ) -> None:
+        if not command.immediate:
+            return
+        project = await self.get_project(active.handle.session_id, context)
+        if project is None:
+            return
+        run = resumable_plan_execution(project, snapshot)
+        if run is None:
+            return
+        reference = ProjectTaskReference(
+            project_id=project.project_id,
+            plan_sequence=project.plan_sequence,
+            task_id=run.task_id,
+            attempt=run.plan_attempt or 1,
+        )
+        if (
+            context.task_origin and context.task_origin.type != "main"
+        ) or context.plan_task_id not in (None, run.task_id):
+            return
+        task = next(task for task in project.plan.tasks if task.id == run.task_id)
+        if self._submission_prerequisites(store, snapshot, project, task):
+            return
+        active.project_user_turns[command.command_id] = self._continuation_id(
+            project, run.task_id, reference.attempt
+        )
+
     def _submission_prerequisites(
         self,
         store: FileProductStore,
@@ -2479,16 +2516,28 @@ class ConversationRuntime:
         local_only = consolidation_repair_active(snapshot)
         submission_target = None
         turn = (snapshot.task_runs or {}).get(snapshot.active_run_id or "")
-        if project is not None and turn is not None:
+        turn_task_id = turn.task_id if turn else None
+        origin_run_id = snapshot.active_run_id
+        active = self._active.get(conversation_id)
+        if turn_task_id is None and active is not None:
+            pending = active.project_user_turns
+            pending_run = snapshot.active_run_id or (
+                next(iter(pending)) if len(pending) == 1 else None
+            )
+            if pending_run is not None:
+                turn_task_id = pending.get(pending_run)
+                if turn_task_id is not None:
+                    origin_run_id = pending_run
+        if project is not None and turn_task_id is not None:
             task_id = None
             attempt = 1
-            if turn.task_id == f"project-start:{project.project_id}":
+            if turn_task_id == f"project-start:{project.project_id}":
                 entry_task = (
                     await self.get_preparation(conversation_id, context)
                 ).entry_task
                 task_id = entry_task.request_id if entry_task else None
-            elif turn.task_id.startswith("project-continue:"):
-                task_id = self._continuation_task(project, snapshot, turn.task_id)
+            elif turn_task_id.startswith("project-continue:"):
+                task_id = self._continuation_task(project, snapshot, turn_task_id)
                 current = (
                     self._plan_attempt(snapshot, project, task_id) if task_id else None
                 )
@@ -2498,7 +2547,7 @@ class ConversationRuntime:
                     (
                         item
                         for item in snapshot.external_tasks
-                        if item.task_id == turn.task_id
+                        if item.task_id == turn_task_id
                     ),
                     None,
                 )
@@ -2525,7 +2574,7 @@ class ConversationRuntime:
                         task_kind=kind,
                         cluster=cluster,
                         execution=execution,
-                        origin_run_id=snapshot.active_run_id,
+                        origin_run_id=origin_run_id,
                     )
                 ).to_out_id()
                 for kind in PLATFORM_TASK_KINDS
@@ -3308,6 +3357,13 @@ class ConversationRuntime:
                     if run.state != "queued" or (
                         previous and previous.waiting_reason == INVALID_PLAN_STATUS
                     ):
+                        if (
+                            previous
+                            and UNSUBMITTED_TURN_PAUSED in previous.blockers
+                            and snapshot.status in {"idle", "finished"}
+                            and snapshot.active_run_id is None
+                        ):
+                            run = pause_unsubmitted_plan_execution(run, snapshot)
                         self._record_execution(
                             store, run, failed_output_dirs=failed_output_dirs
                         )
@@ -7638,8 +7694,13 @@ class ConversationRuntime:
                         await self._user_input.interrupt_pending(
                             store, conversation_id, "run_cancelled"
                         )
+                if isinstance(command, UserMessageCommand) and pre_send is not None:
+                    await self._bind_project_user_turn(
+                        active, store, command, pre_send, context
+                    )
                 response = await active.adapter.send(active.handle, command, context)
             except Exception as exc:
+                active.project_user_turns.pop(command.command_id, None)
                 self._finish_observation(conversation_id, command.command_id, "error")
                 if isinstance(command, UserMessageCommand):
                     self._first_delta_started_at.pop(
@@ -7656,6 +7717,8 @@ class ConversationRuntime:
                 )
                 store.complete_command(failed)
                 raise
+            if response.get("accepted") is False:
+                active.project_user_turns.pop(command.command_id, None)
             if first_command:
                 self._first_command_pending.discard(conversation_id)
                 self._log_timing(
@@ -9584,6 +9647,64 @@ class ConversationRuntime:
             context=context,
         )
 
+    async def _pause_finished_project_turn(
+        self,
+        active: _ActiveConversation,
+        store: FileProductStore,
+        run_id: str | None,
+    ) -> None:
+        if self._preparations is None or store.preparation_policy() is None:
+            return
+        snapshot = store.load_snapshot()
+        if snapshot.active_run_id not in (None, run_id):
+            return
+        project = await self.get_project(active.handle.session_id, active.context)
+        if project is None:
+            return
+        tasks = {task.id for task in project.plan.tasks if task.kind != "analysis"}
+        for run in snapshot.experiment_executions or ():
+            if (
+                run.project_id == project.project_id
+                and run.plan_sequence == project.plan_sequence
+                and run.task_id in tasks
+            ):
+                paused = pause_unsubmitted_plan_execution(run, snapshot)
+                if paused != run:
+                    self._record_execution(store, paused)
+
+    async def _resume_project_user_turn(
+        self,
+        active: _ActiveConversation,
+        store: FileProductStore,
+        task_id: str,
+    ) -> None:
+        snapshot = store.load_snapshot()
+        if not any(
+            UNSUBMITTED_TURN_PAUSED in run.blockers
+            for run in snapshot.experiment_executions or ()
+        ):
+            return
+        project = await self.get_project(active.handle.session_id, active.context)
+        if project is None:
+            return
+        target = self._continuation_task(project, snapshot, task_id)
+        run = self._plan_attempt(snapshot, project, target) if target else None
+        if run and UNSUBMITTED_TURN_PAUSED in run.blockers:
+            self._record_execution(
+                store,
+                run.model_copy(
+                    update={
+                        "state": "preparing",
+                        "waiting_reason": None,
+                        "blockers": tuple(
+                            item
+                            for item in run.blockers
+                            if item != UNSUBMITTED_TURN_PAUSED
+                        ),
+                    }
+                ),
+            )
+
     async def _pump(
         self,
         handle: SessionHandle,
@@ -9631,6 +9752,14 @@ class ConversationRuntime:
                             if isinstance(outcome, dict)
                             else "unknown"
                         )
+                        if active is not None:
+                            active.project_user_turns.pop(
+                                harness_event.run_id or "", None
+                            )
+                            if status in {"idle", "finished"}:
+                                await self._pause_finished_project_turn(
+                                    active, store, harness_event.run_id
+                                )
                         if (
                             active is not None
                             and active.chat_dispatching == harness_event.run_id
@@ -9694,6 +9823,24 @@ class ConversationRuntime:
                 if product_event is None:
                     continue
                 if (
+                    product_event.type == "status.changed"
+                    and product_event.task_id is None
+                    and product_event.run_id
+                ):
+                    active = self._active.get(handle.session_id)
+                    prior = (store.load_snapshot().task_runs or {}).get(
+                        product_event.run_id
+                    )
+                    task_id = (
+                        active.project_user_turns.get(product_event.run_id)
+                        if active is not None
+                        else None
+                    ) or (prior.task_id if prior else None)
+                    if task_id is not None:
+                        product_event = product_event.model_copy(
+                            update={"task_id": task_id}
+                        )
+                if (
                     product_event.type == "message.completed"
                     and product_event.run_id
                     and product_event.task_id
@@ -9741,6 +9888,12 @@ class ConversationRuntime:
                 persisted, snapshot = await asyncio.to_thread(
                     store.append, product_event
                 )
+                if (
+                    persisted.type == "status.changed"
+                    and persisted.run_id
+                    and (active := self._active.get(handle.session_id)) is not None
+                ):
+                    active.project_user_turns.pop(persisted.run_id, None)
                 if product_event.type == "input.requested":
                     # A new pending question invalidates the recovery result.
                     self._user_input.invalidate(handle.session_id)
@@ -9758,6 +9911,16 @@ class ConversationRuntime:
                             handle.session_id,
                         )
                 self._publish(persisted)
+                if (
+                    persisted.type == "status.changed"
+                    and persisted.payload.get("status") == "running"
+                    and persisted.task_id
+                    and persisted.task_id.startswith("project-continue:")
+                    and (active := self._active.get(handle.session_id)) is not None
+                ):
+                    await self._resume_project_user_turn(
+                        active, store, persisted.task_id
+                    )
                 if (
                     persisted.type in {"message.started", "message.completed"}
                     and persisted.payload.get("role") == "user"

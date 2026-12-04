@@ -224,7 +224,7 @@ def test_submit_workflow_task_applies_shanghai_pip_index(
     cluster, use_handler, uses_mirror
 ):
     original = (
-        """sh -c 'printf "%s\\n" "$PIP_INDEX_URL"'\n"""
+        """sh -c 'printf "%s\\n" "$PIP_INDEX_URL" "$PIP_TRUSTED_HOST"'\n"""
         """pip() { printf "%s\\n" "$@"; }\n"""
         "pip install -i https://private.example/simple package\n"
         "exit 7"
@@ -263,8 +263,14 @@ def test_submit_workflow_task_applies_shanghai_pip_index(
     else:
         submitted = client.studio.create.call_args.args[0].workflow
 
-    mirror = "https://mirrors.aliyun.com/pypi/simple/"
-    expected = f"export PIP_INDEX_URL={mirror}\n{original}" if uses_mirror else original
+    mirror = "http://mirrors.cloud.aliyuncs.com/pypi/simple/"
+    trusted_host = "mirrors.cloud.aliyuncs.com"
+    expected = (
+        f"export PIP_INDEX_URL={mirror}\n"
+        f"export PIP_TRUSTED_HOST={trusted_host}\n{original}"
+        if uses_mirror
+        else original
+    )
     assert [node["data"]["config"]["command"] for node in workflow["nodes"]] == [
         original
     ] * len(node_types)
@@ -278,6 +284,7 @@ def test_submit_workflow_task_applies_shanghai_pip_index(
         assert completed.returncode == 7
         assert completed.stdout.splitlines() == [
             mirror,
+            trusted_host,
             "install",
             "-i",
             "https://private.example/simple",

@@ -67,10 +67,14 @@ def test_dataflow_installation_uses_the_execution_cluster(monkeypatch, cluster):
         assert args[args.index("--progress-bar") + 1] == "off"
         if cluster.startswith("cn-east-1"):
             assert args[args.index("--index-url") + 1] == (
-                "https://mirrors.aliyun.com/pypi/simple/"
+                "http://mirrors.cloud.aliyuncs.com/pypi/simple/"
+            )
+            assert args[args.index("--trusted-host") + 1] == (
+                "mirrors.cloud.aliyuncs.com"
             )
         else:
             assert "--index-url" not in args
+            assert "--trusted-host" not in args
     assert "--no-deps" in shlex.split(commands[1])
     assert "open-dataflow==1.0.13" in shlex.split(commands[1])
 
@@ -126,7 +130,8 @@ def test_legacy_bundle_keeps_the_cpu_manifest_and_no_deps_dataflow():
         limit=None,
         cluster="cn-east-1",
     )
-    assert "--index-url https://mirrors.aliyun.com/pypi/simple/" in render
+    assert "--index-url http://mirrors.cloud.aliyuncs.com/pypi/simple/" in render
+    assert "--trusted-host mirrors.cloud.aliyuncs.com" in render
 
 
 def test_setup_failure_stops_before_pipeline_and_source_integrity(tmp_path):
