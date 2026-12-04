@@ -1,10 +1,10 @@
 """Subprocess runner and LLM credential helpers for DataFlow pipelines.
 
-DataFlow runs in an isolated subprocess with pinned CPU dependencies. The
-``text`` profile uses the conversation LLM. The ``vision`` profile prefers
-server-wide ``DF_*`` configuration, then DataFlow defaults, with the
-conversation LLM as a final fallback. Both profiles call remote model APIs.
-Pipelines must never hardcode secrets.
+DataFlow runs in an isolated subprocess with pinned CPU dependencies. Both the
+``text`` and ``vision`` profiles prefer server-wide ``DF_*`` configuration;
+when unset, ``vision`` falls back to DataFlow defaults then the conversation
+LLM, while ``text`` falls back to the conversation LLM. Both profiles call
+remote model APIs. Pipelines must never hardcode secrets.
 """
 
 from __future__ import annotations
@@ -300,10 +300,11 @@ def build_dataflow_env(
 ) -> dict[str, str]:
     """Resolve DataFlow LLM env vars for an explicit text or vision profile.
 
-    Process-wide ``DF_*`` values configure the vision model without changing
-    the conversation's main coding model. Text always uses the conversation
-    model. Missing vision values fall back to ``LLM_BASE_URL``, then the
-    conversation LLM, then the DataFlow defaults.
+    Process-wide ``DF_*`` values configure both ``vision`` and ``text`` models
+    without changing the conversation's main coding model. Missing ``vision``
+    values fall back to ``LLM_BASE_URL``, then the conversation LLM, then the
+    DataFlow defaults; missing ``text`` values fall back to the conversation
+    LLM.
 
     ``gateway`` is a per-run user-supplied labeling endpoint. When given it
     replaces the whole vision configuration rather than merging with it: a
@@ -320,6 +321,9 @@ def build_dataflow_env(
             "model_profile='vision'."
         )
 
+    if model_profile == "vision" and gateway is not None:
+        return gateway.resolve_env()
+
     llm = conversation.state.agent.llm
     if llm.api_key is None:
         llm_api_key = None
@@ -328,29 +332,24 @@ def build_dataflow_env(
     else:
         llm_api_key = str(llm.api_key)
     fallback_base_url = (llm.base_url or DEFAULT_DATAFLOW_API_BASE_URL).rstrip("/")
-    if model_profile == "vision":
-        if gateway is not None:
-            return gateway.resolve_env()
-        api_key = _nonempty_env(ENV_DF_API_KEY) or llm_api_key
-        env_model_name = _nonempty_env(ENV_DF_MODEL_NAME)
-        if env_model_name is not None and _is_unsubstituted_placeholder_model(
-            env_model_name
-        ):
-            raise ValueError(
-                f"{ENV_DF_MODEL_NAME} is still an unsubstituted placeholder "
-                f"({env_model_name!r}) — the run environment did not substitute "
-                "the template value. Set a concrete model name such as "
-                f"{DEFAULT_DATAFLOW_MODEL_NAME!r} or fix the environment "
-                "injection."
-            )
-        model_name = env_model_name or DEFAULT_DATAFLOW_MODEL_NAME
-        base_url, api_url = _resolve_dataflow_urls(
-            _nonempty_env(ENV_DF_API_BASE_URL),
-            _nonempty_env(ENV_DF_API_URL),
-            _nonempty_env(ENV_LLM_BASE_URL) or fallback_base_url,
+
+    api_key = _nonempty_env(ENV_DF_API_KEY) or llm_api_key
+    env_model_name = _nonempty_env(ENV_DF_MODEL_NAME)
+    if env_model_name is not None and _is_unsubstituted_placeholder_model(
+        env_model_name
+    ):
+        raise ValueError(
+            f"{ENV_DF_MODEL_NAME} is still an unsubstituted placeholder "
+            f"({env_model_name!r}) — the run environment did not substitute "
+            "the template value. Set a concrete model name such as "
+            f"{DEFAULT_DATAFLOW_MODEL_NAME!r} or fix the environment "
+            "injection."
         )
+    if env_model_name is not None:
+        model_name = env_model_name
+    elif model_profile == "vision":
+        model_name = DEFAULT_DATAFLOW_MODEL_NAME
     else:
-        api_key = llm_api_key
         model_name = openai_compatible_model_name(str(llm.model))
         if _is_unsubstituted_placeholder_model(model_name):
             raise ValueError(
@@ -360,11 +359,17 @@ def build_dataflow_env(
                 "(DF_MODEL_NAME comes from the conversation model, not from "
                 "this process environment)."
             )
-        base_url, api_url = _resolve_dataflow_urls(
-            None,
-            None,
-            fallback_base_url,
-        )
+
+    url_fallback = (
+        (_nonempty_env(ENV_LLM_BASE_URL) or fallback_base_url)
+        if model_profile == "vision"
+        else fallback_base_url
+    )
+    base_url, api_url = _resolve_dataflow_urls(
+        _nonempty_env(ENV_DF_API_BASE_URL),
+        _nonempty_env(ENV_DF_API_URL),
+        url_fallback,
+    )
 
     missing = [
         name

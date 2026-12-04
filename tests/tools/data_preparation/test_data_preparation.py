@@ -166,21 +166,38 @@ def test_build_dataflow_env_prefers_global_vision_model(monkeypatch) -> None:
     assert "openrouter-secret" not in summary
 
 
-def test_build_dataflow_env_text_profile_uses_conversation_model(
+def test_build_dataflow_env_text_profile_prefers_global_df_config(
     monkeypatch,
 ) -> None:
-    monkeypatch.setenv("DF_API_KEY", "vision-secret")
-    monkeypatch.setenv("DF_API_BASE_URL", "https://vision.example/v1")
+    monkeypatch.setenv("DF_API_KEY", "df-text-secret")
+    monkeypatch.setenv("DF_API_BASE_URL", "https://df.example/v1")
     monkeypatch.setenv(
         "DF_API_URL",
-        "https://vision.example/v1/chat/completions",
+        "https://df.example/v1/chat/completions",
     )
     monkeypatch.setenv("DF_MODEL_NAME", "gemma")
 
     env = build_dataflow_env(_conversation_with_llm(), "text")
 
+    assert env == {
+        "DF_API_KEY": "df-text-secret",
+        "DF_API_BASE_URL": "https://df.example/v1",
+        "DF_API_URL": "https://df.example/v1/chat/completions",
+        "DF_MODEL_NAME": "gemma",
+    }
+
+
+def test_build_dataflow_env_text_profile_falls_back_to_conversation_model(
+    monkeypatch,
+) -> None:
+    for name in ("DF_API_KEY", "DF_API_BASE_URL", "DF_API_URL", "DF_MODEL_NAME"):
+        monkeypatch.delenv(name, raising=False)
+
+    env = build_dataflow_env(_conversation_with_llm(), "text")
+
     assert env["DF_MODEL_NAME"] == "vision-model"
     assert env["DF_API_BASE_URL"] == "https://example.com/v1"
+    assert env["DF_API_URL"] == "https://example.com/v1/chat/completions"
     assert env["DF_API_KEY"] == "secret"
 
 
