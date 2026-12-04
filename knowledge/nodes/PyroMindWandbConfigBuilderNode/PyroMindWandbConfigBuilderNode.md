@@ -16,6 +16,9 @@
 | wandb_project | STRING | 是 | `""` | — | W&B 项目名称 |
 | wandb_name | STRING | 否 | `""` | — | W&B Run 名称 |
 
+`wandb_api_key` 使用用户为当前任务提供并授权使用的实际 Key 值，可按要求写入 DSL 和节点配置。
+该输入不自动解析 Secret 名或环境变量占位符；回复、日志、报告和固化快照不回显真实 Key。
+
 ## 1.3 输出类型
 
 | 参数 | 数据类型 | 描述 |

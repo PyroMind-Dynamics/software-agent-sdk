@@ -123,8 +123,12 @@ Model Config 的 model_path 仍必填，平台声明的默认值为空字符串�
 
 SFT 的 `wandb_config` 必填，连接 `PyroMindWandbConfigBuilderNode.wandb_config`；DPO/GRPO 的该输入可选，
 保留用户已有有效设置，需记录训练曲线时连接。
-`PyroMindWandbConfigBuilderNode.wandb_api_key` 只填 Secret 名，不填明文 Key；`wandb_project` 必填，
-`wandb_name` 可选。`accelerate_config` 同样按必填连接，缺省会被校验拦截。
+`PyroMindWandbConfigBuilderNode.wandb_api_key` 接收实际 W&B/WORB API Key。
+用户为当前任务提供并要求使用时，按授权填写 DSL 和节点配置，不要求另建 Secret 或重复授权。
+普通 Builder 输入不会自动解析 Secret 名、字面量 `WANDB_API_KEY` 或 `${WANDB_API_KEY}`，
+不能用它们代替实际 Key。缺少可用 Key 时说明缺口，不猜测值或省略 SFT 必需的 W&B 配置。
+`wandb_project` 必填，`wandb_name` 可选。`accelerate_config` 同样按必填连接，缺省会被校验拦截。
+DSL 静态校验只证明结构与参数类型合法，不代表 W&B 已认证成功。
 
 `GRPOTrainingExtraConfigBuilderNode` 平台默认：`max_steps=200`、`num_generations=8`、
 `temperature=0.7`、`max_prompt_length`/`max_completion_length=2048`；用户未指定时可不写这些
@@ -190,7 +194,7 @@ Inference 与 VLLMInference 的 startup_probe_max_duration 默认 1200 秒，可
 - 当前基准的训练、合并、推理及 GPU 命令节点 gpu_product 均为 `NVIDIA-H100-NVL`、
   `NVIDIA-L40S`，默认前者。其他集群应读取各自定义，不能把本集群枚举推广到全部部署。
 - 训练和推理 `gpu_count` 为 1～8（推理节点端口标 `gpu_count`、`gpu_product` 均必填）。
-- `PyroMindWandbConfigBuilderNode.wandb_api_key` 只填 Secret 名，不填 Secret 值。
+- 用户授权的 W&B/WORB Key 可用于节点执行配置；回复、日志、报告和固化快照不得回显真实值。归档中的 `WANDB_API_KEY` 标记由 Runtime 专用绑定恢复，不是可直接提交的普通 Builder 输入。
 - DatasetValidator、DatasetToJsonl、DataPreprocess 不是训练生成默认阶段；格式不合规时停止，
   不自动插入清洗节点。
 - GPU 枚举随平台迭代漂移；生成后按 `validate_workflow_dsl` 的 `ENUM_VALUE_INVALID` 修正当前 DSL。

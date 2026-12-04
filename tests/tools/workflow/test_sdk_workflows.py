@@ -160,9 +160,15 @@ def test_submission_checks_project_context_before_platform_create(
     "builder", ["WandbConfigBuilderNode", "PyroMindWandbConfigBuilderNode"]
 )
 def test_submission_requires_platform_wandb_builder(builder, studio_http, direct_sdk):
+    api_key = "K" * 40
     graph = {
         "name": "training",
-        "nodes": [{"id": "10", "data": {"nodeType": builder, "config": {}}}],
+        "nodes": [
+            {
+                "id": "10",
+                "data": {"nodeType": builder, "config": {"wandb_api_key": api_key}},
+            }
+        ],
         "edges": [],
     }
     if builder == "WandbConfigBuilderNode":
@@ -177,6 +183,9 @@ def test_submission_requires_platform_wandb_builder(builder, studio_http, direct
             submit_workflow(direct_sdk, graph, out_id="signed-context").task_id == "111"
         )
         assert len(studio_http.requests) == 1
+        submitted = studio_http.requests[0][1]["workflow"]
+        assert submitted["nodes"][0]["data"]["config"]["wandb_api_key"] == api_key
+        assert graph["nodes"][0]["data"]["config"]["wandb_api_key"] == api_key
 
 
 def _inference_graph():

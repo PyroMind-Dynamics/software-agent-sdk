@@ -35,7 +35,8 @@ description: >-
 - 顶层赋值只用于声明节点实例；节点参数使用字面量或上游节点输出。禁止模块级字面量常量，如 `TRAIN_DATA = "..."`；需复用时也将值直接写入各节点参数。
 - 数据处理、训练和推理由 Pyromind 平台节点执行；上游数据、模型及训练产物通过输出端口绑定，不写死下游产物路径，不用 Agent 本地运行替代平台节点。
 - 节点写入用户 Storage 的持久化输出路径统一使用 `/workspace/...`；不要把 `/models/...`、`/tmp/...` 或其他容器目录当作持久化产物目录。
-- SFT 的 `wandb_config` 必填；DPO/GRPO 的该输入可选，保留用户已有有效配置，需记录训练曲线时连接。SFT/DPO/GRPO 的 `accelerate_config` 均必填。WandB 仅写 Secret 名，不写明文凭据。
+- SFT 的 `wandb_config` 必填；DPO/GRPO 的该输入可选，保留用户已有有效配置，需记录训练曲线时连接。SFT/DPO/GRPO 的 `accelerate_config` 均必填。
+- W&B 的 `wandb_api_key` 接收实际 API Key。用户为本任务提供并要求使用时，按授权填入 DSL 和节点配置，无需另建 Secret 或重复授权；不能用 Secret 名或占位符代替实际值。回复、日志、报告和固化快照不回显真实 Key，归档脱敏不限制已授权的执行配置。
 - 内置 Metric/Reward 不满足目标时才读取 `custom-python-assets.md`；脚本校验并上传成功后，使用真实返回的 Storage 路径填写入口，上传失败停止，不伪造路径。
 - 节点契约以 `validate_workflow_dsl` 的实时结果为准。缺少契约时先查下列 reference，再从 `knowledge/index.md` 定向读取节点原文；已有信息足够时直接落图。
 
