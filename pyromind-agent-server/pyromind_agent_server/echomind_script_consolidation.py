@@ -272,17 +272,6 @@ def build_script_compilation(
     verified: dict[ConsolidationStageName, JsonObject] = {}
     blockers: list[ConsolidationBlocker] = []
     if replay.proof:
-        if (
-            context.training_validation
-            and context.training_validation != replay.proof.fixed_validation_path
-        ):
-            blockers.append(
-                ConsolidationBlocker(
-                    stage="dataset",
-                    code="dataset_policy_conflict",
-                    message="回放使用的训练中验证集与 Train 在 Plan 中确认的文件不同。",
-                )
-            )
         node = next(node for node in project.graph.nodes if node.type == "dataset")
         for field, value in replay.proof.model_dump(
             include={

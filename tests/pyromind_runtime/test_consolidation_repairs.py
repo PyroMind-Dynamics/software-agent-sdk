@@ -84,7 +84,12 @@ def test_dataset_repair_checks_export_against_accepted_train_fields():
     assert "在沙箱先导出一行，对照 train_input_fields" in guidance
     assert "修正 Dataset 导出" in guidance
     assert "train_fields=train_input_fields" in guidance
-    assert "train_uses_validation=inputs.train_uses_validation" in guidance
+    assert (
+        "train_uses_validation=(inputs.train_uses_validation "
+        "and not inputs.training_validation)" in guidance
+    )
+    assert "Dataset 无需读取、复制或重新导出该文件" in guidance
+    assert "fixed_validation_path 填 None" in guidance
     assert "replay_of_task_id=development_task.task_id" in guidance
     assert "dataset_local_runs" in guidance
     assert "local-replay.json" in guidance

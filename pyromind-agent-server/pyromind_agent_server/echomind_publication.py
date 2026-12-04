@@ -1275,7 +1275,7 @@ _REQUIRED_INPUTS: dict[
         ),
         "validation_dataset": (
             "val_messages",
-            frozenset({"node_output"}),
+            frozenset({"node_output", "literal"}),
             "dataset",
             "val_messages",
         ),
@@ -2279,10 +2279,12 @@ def _validate_workflow_wandb_config(workflow: dict[str, Any]) -> None:
 
 def _validate_ports(project: ProjectInfo, issues: list[PublicationIssue]) -> None:
     nodes_by_id = {node.id: node for node in project.graph.nodes}
-    train_only = any(
-        node.type == "dataset" and node.config.get("batch_validation_source") == "none"
+    train_only_datasets = {
+        node.id
         for node in project.graph.nodes
-    )
+        if node.type == "dataset"
+        and node.config.get("batch_validation_source") == "none"
+    }
     for node in project.graph.nodes:
         for input_name, (
             required_port,
@@ -2292,11 +2294,17 @@ def _validate_ports(project: ProjectInfo, issues: list[PublicationIssue]) -> Non
         ) in _REQUIRED_INPUTS.get(node.type, {}).items():
             node_input = node.inputs.get(input_name)
             if (
-                train_only
+                train_only_datasets
                 and node.type == "train"
                 and input_name == "validation_dataset"
             ):
-                if node_input is not None:
+                if node_input is None:
+                    continue
+                if (
+                    node_input.binding.kind == "node_output"
+                    and node_input.binding.node_id in train_only_datasets
+                    and node_input.binding.port == "val_messages"
+                ):
                     issues.append(
                         PublicationIssue(
                             code="input_binding_invalid",
@@ -2307,7 +2315,7 @@ def _validate_ports(project: ProjectInfo, issues: list[PublicationIssue]) -> Non
                             node_id=node.id,
                         )
                     )
-                continue
+                    continue
             if node_input is None:
                 issues.append(
                     PublicationIssue(

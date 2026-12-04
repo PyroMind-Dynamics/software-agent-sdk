@@ -47,7 +47,17 @@ from pyromind_runtime.application.consolidation_evidence import (
     ConsolidationStageEvidence,
 )
 from pyromind_runtime.domain.context import RequestContext
-from pyromind_runtime.domain.workflow_execution import DatasetRecipeReceipt
+from pyromind_runtime.domain.experiment_plans import ExperimentContext
+from pyromind_runtime.domain.preparation import (
+    BaselineInputs,
+    PreparationBaseline,
+    ProjectView,
+)
+from pyromind_runtime.domain.workflow_execution import (
+    DatasetRecipeReceipt,
+    WorkflowExecutionRequest,
+)
+from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 
 
 @pytest.fixture
@@ -127,8 +137,44 @@ def project(tmp_path: Path) -> ProjectInfo:
 
 
 @pytest.fixture
+def dataset_receipts(
+    project: ProjectInfo, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, WorkflowExecutionRequest]:
+    receipts = {
+        "sdk:1086": _dataset_receipt(
+            project.project.conversation_id, "/workspace/images"
+        )
+    }
+    store = Mock(spec=FileProductStore)
+    store.load_workflow_execution_requests.return_value = receipts
+    monkeypatch.setattr(echomind_consolidation, "FileProductStore", lambda _: store)
+    return receipts
+
+
+def _dataset_receipt(conversation: str, source: str) -> WorkflowExecutionRequest:
+    return WorkflowExecutionRequest(
+        request_id="sdk:1086",
+        conversation_id=conversation,
+        workflow_path="public_data/workflow.py",
+        fingerprint="fingerprint",
+        workflow={},
+        summary={},
+        dataset_recipe=DatasetRecipeReceipt(
+            source_path=source,
+            output_directory="/workspace/output",
+            command_template="prepare {source_batch} {output_uri}",
+            assets=(),
+            uses_labeling_gateway=False,
+        ),
+    )
+
+
+@pytest.fixture
 def context(
-    project: ProjectInfo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    project: ProjectInfo,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dataset_receipts: dict[str, WorkflowExecutionRequest],
 ) -> ConsolidationContext:
     def receipt(task_id: str) -> ConsolidationStageEvidence:
         return ConsolidationStageEvidence(
@@ -166,32 +212,87 @@ def test_eval_accepts_approved_dataset_input(
     )
 
 
-@pytest.mark.parametrize("invalid", [None, "unbound", "ambiguous"])
-def test_dataset_source_samples_ignores_baseline_predictions(
+@pytest.mark.parametrize("input_name", ["cases", "records", "source_samples"])
+def test_dataset_source_uses_recipe_and_resource_binding(
     project: ProjectInfo,
     context: ConsolidationContext,
     tmp_path: Path,
-    invalid: str | None,
+    input_name: str,
 ):
     dataset = next(node for node in project.graph.nodes if node.type == "dataset")
     inputs = [
-        {"name": "source_samples", "resource_id": "image"},
+        {"name": input_name, "resource_id": "image"},
         {"name": "baseline_predictions", "resource_id": "manifest"},
+        {"name": "prelabel_model", "resource_id": "base"},
     ]
     dataset.config["tasks"][0]["inputs"] = inputs
+    assert consolidation_context(project, tmp_path).source_batch == context.source_batch
+
+
+@pytest.mark.parametrize("invalid", ["unbound", "upstream", "recipe_mismatch"])
+def test_dataset_source_requires_an_approved_external_binding(
+    project: ProjectInfo,
+    context: ConsolidationContext,
+    tmp_path: Path,
+    dataset_receipts: dict[str, WorkflowExecutionRequest],
+    invalid: str,
+):
+    dataset = project.graph.nodes[0]
+    source = {"name": "cases", "resource_id": "image"}
+    dataset.config["tasks"][0]["inputs"] = [source]
     if invalid == "unbound":
-        inputs[0]["resource_id"] = "missing"
-    elif invalid == "ambiguous":
-        inputs.append({"name": "source_dataset", "resource_id": "manifest"})
-    if invalid:
-        message = "unbound input resource" if invalid == "unbound" else "one confirmed"
-        with pytest.raises(ValueError, match=message):
-            consolidation_context(project, tmp_path)
-    else:
-        assert (
-            consolidation_context(project, tmp_path).source_batch
-            == context.source_batch
+        source["resource_id"] = "missing"
+    elif invalid == "upstream":
+        source.update(task_id="another", output_name="data")
+    elif invalid == "recipe_mismatch":
+        dataset_receipts["sdk:1086"] = _dataset_receipt(
+            project.project.conversation_id, "/workspace/unapproved"
         )
+    with pytest.raises(ValueError, match="not bound to an approved input resource"):
+        consolidation_context(project, tmp_path)
+
+
+def test_dataset_without_recipe_uses_confirmed_baseline_source(
+    project: ProjectInfo,
+    context: ConsolidationContext,
+    tmp_path: Path,
+    dataset_receipts: dict[str, WorkflowExecutionRequest],
+):
+    dataset_receipts.clear()
+    approved = ProjectView(
+        project_id=project.project.project_id,
+        conversation_id=project.project.conversation_id,
+        plan_sequence=1,
+        plan=ExperimentContext(),
+        creation_command_id="create",
+        baseline=PreparationBaseline(
+            run_id="baseline",
+            output_dir="/baseline",
+            cluster=project.project.cluster,
+            request=BaselineInputs(
+                source_path="/datasets/source",
+                dataset_path="/datasets/sample.jsonl",
+                dataset_sha256="a" * 64,
+                model_path="/models/base",
+                task_prompt="classify",
+                dataset_mapping={},
+            ),
+        ),
+    )
+    dataset = project.graph.nodes[0]
+    dataset.config["resources"].append(
+        {"id": "confirmed", "uri": "/workspace/datasets/source"}
+    )
+    dataset.config["tasks"][0]["inputs"] = [
+        {"name": "custom_input", "resource_id": "confirmed"}
+    ]
+    assert (
+        consolidation_context(project, tmp_path, approved_project=approved).source_batch
+        == "/workspace/datasets/source"
+    )
+    dataset.config["tasks"][0]["inputs"] = []
+    with pytest.raises(ValueError, match="not bound to an approved input resource"):
+        consolidation_context(project, tmp_path, approved_project=approved)
 
 
 def _workflow(**params: str) -> dict:
@@ -266,6 +367,28 @@ def test_train_only_plan_compiles_without_training_validation(
     assert (
         evaluation.inputs["validation_dataset"].binding.value
         == context.validation_dataset
+    )
+
+
+def test_train_fixed_validation_does_not_require_a_dataset_validation_split(
+    project: ProjectInfo,
+    context: ConsolidationContext,
+    proposal: ConsolidationProposal,
+) -> None:
+    fixed = "/workspace/fixed/train-validation.jsonl"
+    context = context.model_copy(update={"training_validation": fixed})
+    draft = compile_consolidation(
+        project,
+        context,
+        proposal.model_copy(update={"batch_validation_source": "none"}),
+    )
+    dataset, train, evaluation = draft.nodes
+    assert dataset.config["batch_validation_source"] == "none"
+    assert train.inputs["train_dataset"].binding.node_id == dataset.id
+    assert train.inputs["validation_dataset"].binding.kind == "literal"
+    assert train.inputs["validation_dataset"].binding.value == fixed
+    assert evaluation.inputs["validation_dataset"].binding.value == (
+        context.validation_dataset
     )
 
 
@@ -571,6 +694,7 @@ def test_script_compilation_reports_missing_recipe_or_accepts_agent_output(
     context: ConsolidationContext,
     proposal: ConsolidationProposal,
     authored_dataset: bool,
+    dataset_receipts: dict[str, WorkflowExecutionRequest],
 ) -> None:
     dataset, *remaining = project.graph.nodes
     raw = "/workspace/text/records.jsonl"
@@ -587,6 +711,9 @@ def test_script_compilation_reports_missing_recipe_or_accepts_agent_output(
                 }
             ),
         }
+    )
+    dataset_receipts["sdk:1086"] = _dataset_receipt(
+        project.project.conversation_id, raw
     )
     store = ProjectStore(tmp_path)
     store.save(project)
@@ -657,7 +784,9 @@ def test_script_compilation_reports_missing_recipe_or_accepts_agent_output(
         assert "dataset_research_recipe" not in review.assets
 
 
-@pytest.mark.parametrize("outcome", ["unverified", "field_mismatch", "invalid"])
+@pytest.mark.parametrize(
+    "outcome", ["unverified", "field_mismatch", "invalid", "fixed_verified"]
+)
 def test_script_compilation_reads_archived_dataset_recipe(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -665,6 +794,7 @@ def test_script_compilation_reads_archived_dataset_recipe(
     context: ConsolidationContext,
     proposal: ConsolidationProposal,
     outcome: str,
+    train_reader_probe,
 ) -> None:
     conversation_id = context.evidence.conversation_id
     output = f"/workspace/.pyromind-agent/{conversation_id}/data_preparation"
@@ -706,6 +836,35 @@ def test_script_compilation_reads_archived_dataset_recipe(
             "verify_dataset_replays",
             Mock(return_value=DatasetReplayResult(blocker=mismatch)),
         )
+    elif outcome == "fixed_verified":
+        context = context.model_copy(
+            update={"training_validation": "/workspace/fixed-validation.jsonl"}
+        )
+        monkeypatch.setattr(
+            echomind_script_consolidation,
+            "train_reader_fields",
+            Mock(return_value={"messages_field": "messages"}),
+        )
+        proof = ConsolidationDatasetReplay(
+            dataset_runtime_sha256=canonical_sha256(proposal.dataset_runtime),
+            task_ids=("201", "202"),
+            source_kinds=("jsonl", "jsonl"),
+            source_fingerprints=("a" * 64, "b" * 64),
+            train_fingerprints=("c" * 64, "d" * 64),
+            train_rows=(2, 3),
+            val_rows=(0, 0),
+            batch_validation_source="none",
+            train_reader_probes=(train_reader_probe, train_reader_probe),
+        )
+        monkeypatch.setattr(
+            echomind_script_consolidation,
+            "verify_dataset_replays",
+            Mock(
+                return_value=DatasetReplayResult(
+                    runtime=proposal.dataset_runtime, proof=proof
+                )
+            ),
+        )
     evidence_store = Mock()
     evidence_store.load_workflow_execution_requests.return_value = {}
     monkeypatch.setattr(
@@ -734,6 +893,16 @@ def test_script_compilation_reads_archived_dataset_recipe(
             evaluator_runtime=proposal.evaluator_runtime,
         ),
     )
+    if outcome == "fixed_verified":
+        assert not compiled.blockers and compiled.proposal is not None
+        assert compiled.dataset_replay and compiled.dataset_replay.val_rows == (0, 0)
+        draft = compile_consolidation(project, context, compiled.proposal)
+        train = next(node for node in draft.nodes if node.type == "train")
+        assert train.inputs["validation_dataset"].binding.kind == "literal"
+        assert train.inputs["validation_dataset"].binding.value == (
+            context.training_validation
+        )
+        return
     assert compiled.proposal is None and compiled.dataset_replay is None
     assert compiled.stages[0].status == "blocked"
     assert len(compiled.blockers) == 1
@@ -861,8 +1030,13 @@ def test_rejects_stale_review(
         )
 
 
-def test_plan_selects_explicit_source_and_external_training_validation(
-    tmp_path: Path, project: ProjectInfo, context: ConsolidationContext
+@pytest.mark.parametrize("validation_name", ["val_data", "heldout_records"])
+def test_plan_selects_recorded_source_and_external_training_validation(
+    tmp_path: Path,
+    project: ProjectInfo,
+    context: ConsolidationContext,
+    dataset_receipts: dict[str, WorkflowExecutionRequest],
+    validation_name: str,
 ):
     dataset, train, evaluator = project.graph.nodes
     evaluator.config["tasks"][0]["inputs"][0].update(
@@ -874,6 +1048,9 @@ def test_plan_selects_explicit_source_and_external_training_validation(
     ):
         dataset.config["resources"].append({"id": name, "uri": uri})
         dataset.config["tasks"][0]["inputs"].append({"name": name, "resource_id": name})
+    dataset_receipts["sdk:1086"] = _dataset_receipt(
+        project.project.conversation_id, "/workspace/approved"
+    )
     train.config["tasks"][0]["inputs"].append(
         {
             "name": "training_validation",
@@ -881,6 +1058,45 @@ def test_plan_selects_explicit_source_and_external_training_validation(
             "output_name": "val_messages",
         }
     )
+    workflow = {
+        "nodes": [
+            {
+                "id": "reader",
+                "data": {
+                    "nodeType": "DatasetConfigBuilderMessageNode",
+                    "config": {"messages_field": "messages"},
+                },
+            },
+            {
+                "id": "data",
+                "data": {
+                    "nodeType": "DatasetConfigBuilderNode",
+                    "config": {
+                        "train_data_path": "/workspace/train.jsonl",
+                        "val_data_path": "/workspace/fixed-train.parquet",
+                    },
+                },
+            },
+            {"id": "train", "data": {"nodeType": "ModelTrainSFTNode", "config": {}}},
+        ],
+        "edges": [
+            {
+                "source": "reader",
+                "sourceHandle": "dataset_kind_config",
+                "target": "data",
+                "targetHandle": "dataset_kind_config",
+            },
+            {
+                "source": "data",
+                "sourceHandle": "dataset_config",
+                "target": "train",
+                "targetHandle": "dataset_config",
+            },
+        ],
+    }
+    dataset_receipts["sdk:1102"] = _dataset_receipt(
+        project.project.conversation_id, context.source_batch
+    ).model_copy(update={"request_id": "sdk:1102", "workflow": workflow})
     reviewed = consolidation_context(project, tmp_path)
     assert reviewed.source_batch == "/workspace/approved"
     assert reviewed.training_validation is None
@@ -888,7 +1104,7 @@ def test_plan_selects_explicit_source_and_external_training_validation(
         {"id": "fixed", "uri": "/workspace/fixed-train.parquet"}
     )
     train.config["tasks"][0]["inputs"].append(
-        {"name": "fixed_train_validation", "resource_id": "fixed"}
+        {"name": validation_name, "resource_id": "fixed"}
     )
     reviewed = consolidation_context(project, tmp_path)
     assert reviewed.training_validation == "/workspace/fixed-train.parquet"

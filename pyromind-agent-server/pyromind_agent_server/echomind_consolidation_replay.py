@@ -329,10 +329,20 @@ def _summary(
     if len(raw) > 4096:
         raise ValueError("Unexpected validation artifact")
     result = _Verification.model_validate_json(raw)
-    if context.train_uses_validation and not result.val_rows:
+    needs_batch_val = context.train_uses_validation and not context.training_validation
+    if needs_batch_val and not result.val_rows:
         raise _DatasetSplitIssue(
             "未导出验证样本，但当前 Train 绑定了训练中验证集。"
             "请使用能实际导出验证样本的小批，或复用已确认的固定训练验证集。"
+        )
+    if (
+        context.training_validation
+        and not recipe.fixed_validation_path
+        and result.val_rows
+    ):
+        raise _DatasetSplitIssue(
+            "当前 Train 已绑定固定训练验证集，Dataset 本批应全部用于训练，"
+            "不应另行拆出验证样本。"
         )
     if not context.train_uses_validation and (
         result.val_rows or recipe.fixed_validation_path
@@ -647,11 +657,11 @@ def _verify_replays(
             proof=ConsolidationDatasetReplay(
                 batch_label_source=recipe.batch_label_source,
                 batch_validation_source=(
-                    "none"
-                    if not context.train_uses_validation
-                    else "fixed"
+                    "fixed"
                     if recipe.fixed_validation_path
                     else "batch"
+                    if context.train_uses_validation and not context.training_validation
+                    else "none"
                 ),
                 fixed_validation_path=recipe.fixed_validation_path,
                 train_reader_probes=(

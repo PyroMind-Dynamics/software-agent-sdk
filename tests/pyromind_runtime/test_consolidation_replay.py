@@ -269,6 +269,7 @@ def test_read_only_fixed_validation_does_not_use_batch_media_budget(tmp_path: Pa
         "unrelated",
         "tampered",
         "sdk_train_only",
+        "sdk_external_validation",
         "empty_required",
         "sdk_asset_changed",
         "sdk_bundle_changed",
@@ -282,6 +283,8 @@ def test_read_only_fixed_validation_does_not_use_batch_media_budget(tmp_path: Pa
         "local_wrong_command",
         "local_missing_reader",
         "local_split",
+        "local_external_validation",
+        "local_external_split",
     ],
 )
 def test_text_replay_compiles_only_a_verified_pair(
@@ -315,7 +318,11 @@ def test_text_replay_compiles_only_a_verified_pair(
     )
     local = change.startswith("local_")
     sdk = local or change.startswith("sdk_")
-    if sdk and change != "local_split":
+    if "external" in change:
+        context = context.model_copy(
+            update={"training_validation": "/workspace/eval.jsonl"}
+        )
+    elif sdk and change != "local_split":
         context = context.model_copy(update={"train_uses_validation": False})
     receipts = []
     local_paths = []
@@ -346,7 +353,11 @@ def test_text_replay_compiles_only_a_verified_pair(
     for i, text in enumerate(("first", "first" if change == "identical" else "second")):
         source = tmp_path / f"batch{i}.jsonl"
         validation = (
-            [] if sdk or change == "empty_required" else [{"text": "fixed val"}]
+            [{"text": "fixed val"}]
+            if change == "local_external_split"
+            else []
+            if sdk or change == "empty_required"
+            else [{"text": "fixed val"}]
         )
         _jsonl(source, [{"text": text}, *validation])
         output = tmp_path / f"run{i}"
@@ -506,10 +517,19 @@ def test_text_replay_compiles_only_a_verified_pair(
             if change == "local_missing_reader"
             else {"messages_field": "messages"},
         )
-        if change in ("local_pair", "local_gateway", "local_older_verifier"):
+        if change in (
+            "local_pair",
+            "local_gateway",
+            "local_older_verifier",
+            "local_external_validation",
+        ):
             assert result.runtime and result.proof and result.local_assets
             assert result.proof.local_run_ids == tuple(local_ids)
             assert result.proof.task_ids == ()
+            if change == "local_external_validation":
+                assert result.proof.batch_validation_source == "none"
+                assert result.proof.fixed_validation_path is None
+                assert result.proof.val_rows == (0, 0)
             assert result.runtime.get("dataflow_credential_task_id") == (
                 "100" if change == "local_gateway" else None
             )
@@ -518,7 +538,10 @@ def test_text_replay_compiles_only_a_verified_pair(
             assert result.blocker.code == {
                 "local_missing_reader": "dataset_train_reader_missing",
                 "local_split": "dataset_validation_split_mismatch",
+                "local_external_split": "dataset_validation_split_mismatch",
             }.get(change, "dataset_local_replay_invalid")
+            if change == "local_external_split":
+                assert "全部用于训练" in result.blocker.message
         return
     replay = verify_dataset_replays(
         context,
@@ -527,13 +550,14 @@ def test_text_replay_compiles_only_a_verified_pair(
         lambda r: live[r.output_directory],
         train_fields={"messages_field": "messages"},
     )
-    if change in ("original", "sdk_train_only"):
+    if change in ("original", "sdk_train_only", "sdk_external_validation"):
         assert (
             replay.runtime and replay.proof and replay.proof.task_ids == ("100", "101")
         )
         assert "source_batch" in str(replay.runtime)
         if sdk:
             assert replay.proof.batch_validation_source == "none"
+            assert replay.proof.fixed_validation_path is None
             assert replay.proof.val_rows == (0, 0)
             template = replay.runtime["command_template"]
             assert isinstance(template, str) and "run1/recipe-assets" in template

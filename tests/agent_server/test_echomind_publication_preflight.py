@@ -60,6 +60,53 @@ def test_compile_working_graph_is_stable_and_read_only(tmp_path):
     assert not (store.root / project.project.project_id / "published_graphs").exists()
 
 
+@pytest.mark.parametrize(
+    ("validation", "issue_code"),
+    [
+        ("missing", None),
+        ("batch", "input_binding_invalid"),
+        ("fixed", None),
+        ("invalid_fixed", "input_binding_source_invalid"),
+    ],
+)
+def test_train_only_dataset_allows_independent_fixed_training_validation(
+    tmp_path, validation, issue_code
+):
+    _, project = _publishable_project(tmp_path)
+    dataset, train, _ = project.graph.nodes
+    dataset.config["batch_validation_source"] = "none"
+    if validation == "missing":
+        train.inputs.pop("validation_dataset")
+    elif validation in {"fixed", "invalid_fixed"}:
+        train.inputs["validation_dataset"] = train.inputs[
+            "validation_dataset"
+        ].model_copy(
+            update={
+                "binding": ProjectNodeInputBinding(
+                    kind="literal",
+                    value=(
+                        "/workspace/datasets/fixed-val.jsonl"
+                        if validation == "fixed"
+                        else "/outside/fixed-val.jsonl"
+                    ),
+                )
+            }
+        )
+
+    preflight = build_publication_preflight(project)
+    if issue_code:
+        assert [(issue.node_id, issue.code) for issue in preflight.issues] == [
+            ("train", issue_code)
+        ]
+        with pytest.raises(PublicationValidationError):
+            compile_working_graph(project)
+    else:
+        assert preflight.ready
+        compiled = compile_working_graph(project)
+        compiled_train = next(node for node in compiled.nodes if node.id == "train")
+        assert compiled_train.inputs == train.inputs
+
+
 def test_production_preflight_rejects_debug_executors(tmp_path):
     store, project = _publishable_project(tmp_path)
     before = _file_snapshot(store.root)

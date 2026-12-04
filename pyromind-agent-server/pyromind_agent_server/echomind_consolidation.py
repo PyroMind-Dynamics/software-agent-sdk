@@ -59,7 +59,10 @@ from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.sft_reader import sft_reader
-from pyromind_runtime.domain.storage_paths import normalize_workspace_path
+from pyromind_runtime.domain.storage_paths import (
+    from_storage_api_path,
+    normalize_workspace_path,
+)
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 
 
@@ -213,11 +216,6 @@ _EXECUTORS = {
     "train": "train_runtime",
     "evaluator": "evaluator_runtime",
 }
-_TRAIN_VALIDATION_INPUTS = {
-    "training_validation",
-    "fixed_train_validation",
-    "validation_dataset",
-}
 _MESSAGES = "echomind://schemas/messages-dataset/v1"
 _MODEL = "echomind://schemas/model/v1"
 _TRAIN_ROWS = ProjectNodeOutput(
@@ -314,27 +312,24 @@ def consolidation_context(
         task_ids=task_ids,
         approved_project=approved_project,
     )
+    dataset_receipt = store.load_workflow_execution_requests().get(
+        "sdk:" + evidence.dataset.task_id
+    )
+    if dataset_receipt and dataset_receipt.dataset_recipe:
+        dataset_source = normalize_workspace_path(
+            dataset_receipt.dataset_recipe.source_path
+        )
+    elif approved_project and approved_project.baseline:
+        dataset_source = from_storage_api_path(
+            approved_project.baseline.request.source_path
+        )
+    else:
+        raise ValueError("Dataset needs a confirmed source in its recipe or baseline.")
     data = {
         "project_id": project.project.project_id,
         "evidence": evidence.model_dump(mode="json"),
         "source_graph_sha256": canonical_sha256(project.graph.model_dump(mode="json")),
-        "source_batch": _approved_path(
-            by_type["dataset"], names={"source_batch"}, optional=True
-        )
-        or _approved_path(
-            by_type["dataset"],
-            names={
-                "raw_images",
-                "image_directory",
-                "source_dataset",
-                "source_samples",
-                "raw_dataset",
-                "raw_data",
-                "source_data",
-            },
-            optional=True,
-        )
-        or _approved_path(by_type["dataset"], names={"data", "dataset"}),
+        "source_batch": _approved_path(by_type["dataset"], source_path=dataset_source),
         "base_model": _approved_path(by_type["train"], names={"base_model"}),
         "validation_dataset": _approved_path(
             by_type["evaluator"],
@@ -342,10 +337,15 @@ def consolidation_context(
             evaluation_role="dataset",
         ),
     }
-    fixed_train = _approved_path(
-        by_type["train"],
-        names=_TRAIN_VALIDATION_INPUTS,
-        optional=True,
+    train_receipt = store.load_workflow_execution_requests().get(
+        "sdk:" + evidence.train.task_id
+    )
+    reader = sft_reader(train_receipt.workflow) if train_receipt else None
+    validation_path = reader.paths.get("val_data_path") if reader else None
+    fixed_train = (
+        _approved_path(by_type["train"], source_path=validation_path, optional=True)
+        if validation_path
+        else None
     )
     if fixed_train:
         data["training_validation"] = fixed_train
@@ -371,12 +371,6 @@ def _confirmed_train_only(
     task_id = receipt.correlation.execution.task_id
     task = next((t for t in project.plan.tasks if t.id == task_id), None)
     if not task:
-        return False
-    dataset_inputs = {"train_dataset", "train_data", "train_messages", "train_sft"}
-    names = {item.name for item in task.inputs}
-    if not (names & dataset_inputs) or names & (
-        _TRAIN_VALIDATION_INPUTS | {"val_messages"}
-    ):
         return False
     nodes, edges = receipt.workflow.get("nodes"), receipt.workflow.get("edges")
     if not isinstance(nodes, list) or not isinstance(edges, list):
@@ -417,15 +411,17 @@ def _stages(project: ProjectInfo) -> dict[str, ProjectNode]:
 def _approved_path(
     node: ProjectNode,
     *,
-    names: set[str],
+    names: set[str] | None = None,
     optional: bool = False,
     evaluation_role: str | None = None,
+    source_path: str | None = None,
 ) -> str | None:
     resources = {
         resource["id"]: resource.get("uri")
         for resource in (node.config.get("resources") or ())
         if isinstance(resource, dict) and isinstance(resource.get("id"), str)
     }
+    source_resources = {key for key, value in resources.items() if value == source_path}
     inputs = [
         item
         for task in (node.config.get("tasks") or ())
@@ -433,9 +429,13 @@ def _approved_path(
         for item in (task.get("inputs") or ())
         if isinstance(item, dict)
         and (
-            item.get("evaluation_role") == evaluation_role
-            if evaluation_role and item.get("evaluation_role")
-            else item.get("name") in names
+            item.get("resource_id") in source_resources
+            if source_path is not None
+            else (
+                item.get("evaluation_role") == evaluation_role
+                if evaluation_role and item.get("evaluation_role")
+                else item.get("name") in (names or ())
+            )
         )
         and not item.get("task_id")
         and not item.get("output_name")
@@ -444,9 +444,12 @@ def _approved_path(
         return None
     paths = {resources.get(item.get("resource_id")) for item in inputs}
     if len(paths) != 1:
-        raise ValueError(
-            f"Stage {node.id} needs one confirmed {' or '.join(sorted(names))} source."
-        )
+        if source_path is not None:
+            raise ValueError(
+                f"Stage {node.id} source is not bound to an approved input resource."
+            )
+        expected = " or ".join(sorted(names or ()))
+        raise ValueError(f"Stage {node.id} needs one confirmed {expected} source.")
     path = paths.pop()
     if not isinstance(path, str):
         raise ValueError(f"Stage {node.id} has an unbound input resource.")
@@ -489,8 +492,15 @@ def _stage_inputs_outputs(
             ),
         }
         if context.train_uses_validation:
-            inputs["validation_dataset"] = _input(
-                _VAL_ROWS, kind="node_output", node_id=dataset.id, port="val_messages"
+            inputs["validation_dataset"] = (
+                _input(_VAL_ROWS, kind="literal", value=context.training_validation)
+                if context.training_validation
+                else _input(
+                    _VAL_ROWS,
+                    kind="node_output",
+                    node_id=dataset.id,
+                    port="val_messages",
+                )
             )
         return inputs, {"trained_model": _TRAINED_MODEL}
     inputs = {
@@ -520,7 +530,11 @@ def compile_consolidation(
         raise ValueError(
             "The approved training plan requires all batch samples for training."
         )
-    if context.train_uses_validation and proposal.batch_validation_source == "none":
+    if (
+        context.train_uses_validation
+        and not context.training_validation
+        and proposal.batch_validation_source == "none"
+    ):
         raise ValueError("The approved training plan requires a validation input.")
     stage_nodes = _stages(project)
     configs = {
